@@ -68,13 +68,17 @@ struct IOMemoryDescriptor: OSObject {
 struct IOBufferMemoryDescriptor: IOMemoryDescriptor {
     using IOMemoryDescriptor::IOMemoryDescriptor;
     static bool failAllocation;
+    static int failAfterAllocations;
     static IOBufferMemoryDescriptor *withBytes(const void *p,size_t n,int) {
         if (failAllocation) { failAllocation=false; return nullptr; }
+        if (failAfterAllocations == 0) { failAfterAllocations=-1; return nullptr; }
+        if (failAfterAllocations > 0) --failAfterAllocations;
         return new IOBufferMemoryDescriptor(p,n);
     }
     void *getBytesNoCopy(size_t offset=0,size_t n=0) { assert(offset+n<=memory.size()); return memory.data()+offset; }
 };
 bool IOBufferMemoryDescriptor::failAllocation=false;
+int IOBufferMemoryDescriptor::failAfterAllocations=-1;
 namespace StandardUSB { struct DeviceRequest {
     uint8_t bmRequestType=0x20,bRequest=0;
     uint16_t wValue=0,wIndex=0,wLength=0;
@@ -91,7 +95,11 @@ static CIntelBTPatcher *callbackIBTPatcher=&mockPatcher;
 #define FunctionCast(function, address) (address)
 enum class KernelVersion { Tahoe=25 };
 inline KernelVersion getKernelVersion() { return KernelVersion::Tahoe; }
-inline bool checkKernelArgument(const char *arg) { return !std::strcmp(arg,"-qcaadv"); }
+static std::vector<std::string> bootArguments {"-qcaadv"};
+inline bool checkKernelArgument(const char *arg) {
+    for (const auto &argument : bootArguments) if (argument == arg) return true;
+    return false;
+}
 struct KernelPatcher {
     static constexpr size_t KernelID=0;
     uintptr_t solveSymbol(size_t,const char *) { return reinterpret_cast<uintptr_t>("25G342"); }
@@ -103,6 +111,7 @@ struct MockTransfer { IOMemoryDescriptor *buffer; IOUSBHostCompletion completion
 static std::deque<MockTransfer> pending;
 static std::vector<std::vector<uint8_t>> submissions;
 static uint16_t rejectOpcode=0;
+static IOReturn rejectStatus=kIOReturnError;
 static bool inlineCompletion=false;
 static void drainOne(IOReturn status=0,int byteOverride=-1) {
     assert(!pending.empty());
@@ -119,7 +128,7 @@ static IOReturn mockUsb(void *,IOService *,StandardUSB::DeviceRequest &request,v
     else { assert(descriptor && descriptor->prepares>0); bytes=descriptor->memory; }
     assert(bytes.size()==request.wLength);
     const uint16_t op=uint16_t(bytes[0])|(uint16_t(bytes[1])<<8);
-    if (rejectOpcode==op) return kIOReturnError;
+    if (rejectOpcode==op) return rejectStatus;
     submissions.push_back(bytes);
     if (completion) {
         descriptor->retain();

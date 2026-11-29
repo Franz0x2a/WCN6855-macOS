@@ -16,6 +16,12 @@ The two companions are fetched at the commits pinned in `dependencies.lock.json`
 
 The advertising path is experimental and restricted to Tahoe builds 25G332 and 25G342: see [docs/continuity-experimental.md](docs/continuity-experimental.md) and the two `experimental-*.md` notes for what it changes, how it was validated and its limits.
 
+[Experimental.10](docs/experimental-10-advertising.md), shipped in release 1.0.0 beta 3, adds an address retry before advertising starts and an opt-in discovery comparison. It replaces only IntelBTPatcher and keeps BlueToolFixup experimental.9's sleep guards. Hardware verification is partial; the new switches and rollback are documented in that note.
+
+The [2026-11-29 Bluetooth handoff](docs/CLAUDE-HANDOFF-sleep-airdrop.md) records the partial hardware results and the prepared sleep/AirDrop test protocol. Hotspot, sleep and controlled timing checks remain pending on that boot.
+
+Native Apple Watch application approval passed one hardware test with the installed Bluetooth builds. Lock-screen unlock remains under investigation; see the [Watch handoff](docs/CLAUDE-HANDOFF-apple-watch.md) and [native diagnostic tools](docs/apple-watch-diagnostics.md). Approval success does not establish screen unlock or recovery after sleep.
+
 ## Install
 
 **Before anything else: USB port mapping.** macOS only uses the first 15 ports of each USB controller, and on this board the Bluetooth controller sits on port 17 of the chipset controller (`XH00`), so without a port map the device does not even appear in `ioreg`. Make a map with [USBToolBox](https://github.com/USBToolBox/tool) (or USBMap) that includes the Bluetooth port; check with `ioreg -p IOUSB` that a device `0489:e10a` is listed before installing anything from here.

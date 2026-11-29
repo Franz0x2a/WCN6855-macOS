@@ -24,4 +24,5 @@ done
 rm -rf "$OUT/IntelBTPatcher.kext" "$OUT/IntelBTPatcher-debug.kext"
 cp -R build/Release/IntelBTPatcher.kext "$OUT/IntelBTPatcher.kext"
 cp -R build/Debug/IntelBTPatcher.kext "$OUT/IntelBTPatcher-debug.kext"
+xcrun strip -S "$OUT/IntelBTPatcher.kext/Contents/MacOS/IntelBTPatcher"
 echo "IntelBTPatcher $(plutil -extract CFBundleVersion raw "$OUT/IntelBTPatcher.kext/Contents/Info.plist") ($(git rev-parse --short HEAD), Lilu $(git -C "$DEPS/Lilu" rev-parse --short HEAD)) -> $OUT/IntelBTPatcher.kext, -debug.kext"

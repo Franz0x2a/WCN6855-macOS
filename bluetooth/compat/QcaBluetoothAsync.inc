@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Native asynchronous USB requests, with copied OUT buffers and exactly one
 // original completion. Never issue a synchronous USB request from a completion.
-enum class QcaAsyncPhase { ScanAddress, Original, SetAddress };
+enum class QcaAsyncPhase { ScanAddress, Original, SetAddress, EnableAddress };
 struct QcaAsyncRequest {
     volatile SInt32 references;
     volatile UInt32 finished;
@@ -11,16 +11,21 @@ struct QcaAsyncRequest {
     StandardUSB::DeviceRequest request;
     IOBufferMemoryDescriptor *mainBuffer;
     IOBufferMemoryDescriptor *extraBuffer;
-    uint8_t command[32];
+    uint8_t command[QcaBluetooth::MaxCommandBytes];
     size_t size;
     unsigned int timeout;
     QcaAsyncPhase phase;
     IOReturn originalStatus;
     uint32_t originalBytes;
     uint32_t generation;
+    uint32_t advertisingEpoch;
     uint64_t owner;
     QcaBluetooth::Action address;
+    QcaBluetooth::EnablePlan enable;
+    size_t enableIndex;
+    uint32_t enablePrepared;
     bool maskChanged;
+    bool duplicateChanged;
 };
 static void qcaAsyncFailure(QcaAsyncRequest *context, IOReturn status, uint32_t bytes) {
     if (qcaCount(qcaAsyncFailures)) {
@@ -28,7 +33,8 @@ static void qcaAsyncFailure(QcaAsyncRequest *context, IOReturn status, uint32_t 
         qcaNote("QcaContinuityLastAsyncStatus", uint32_t(status));
         qcaNote("QcaContinuityLastAsyncBytes", bytes);
         qcaNote("QcaContinuityLastAsyncExpected", uint32_t(context->phase == QcaAsyncPhase::Original ?
-            context->size : context->phase == QcaAsyncPhase::ScanAddress ? 9 : context->address.size));
+            context->size : context->phase == QcaAsyncPhase::ScanAddress ? 9 :
+            context->phase == QcaAsyncPhase::EnableAddress ? 10 : context->address.size));
     }
 }
 static void qcaAsyncRelease(QcaAsyncRequest *context) {
@@ -89,11 +95,44 @@ static IOReturn qcaAsyncIssue(QcaAsyncRequest *context, QcaAsyncPhase phase,
     return result;
 }
 
+static IOReturn qcaAsyncAdvanceEnable(QcaAsyncRequest *context) {
+    while (context->enableIndex < context->enable.count) {
+        if (context->device->isInactive() || context->provider->isInactive() ||
+            !qcaReplayCurrent(context->owner, context->generation, context->advertisingEpoch))
+            return kIOReturnAborted;
+        const auto &address = context->enable.addresses[context->enableIndex];
+        const auto result = qcaAsyncIssue(context, QcaAsyncPhase::EnableAddress, address.bytes, address.size);
+        if (result == kIOReturnSuccess) return result;
+        qcaCount(qcaEnableFailures);
+        if (qcaSessionClosed(result)) return result;
+        ++context->enableIndex;
+    }
+    if (context->device->isInactive() || context->provider->isInactive() ||
+        !qcaReplayCurrent(context->owner, context->generation, context->advertisingEpoch))
+        return kIOReturnAborted;
+    return qcaAsyncIssue(context, QcaAsyncPhase::Original);
+}
+
 static void qcaAsyncComplete(void *owner, void *, IOReturn status, uint32_t bytes) {
     auto *context = static_cast<QcaAsyncRequest *>(owner);
     qcaCount(qcaAsyncCompletions);
     const auto phase = context->phase;
-    if (phase == QcaAsyncPhase::ScanAddress) {
+    if (phase == QcaAsyncPhase::EnableAddress) {
+        if (status == kIOReturnSuccess && bytes == 10) {
+            const auto &address = context->enable.addresses[context->enableIndex];
+            context->enablePrepared |= uint32_t(1) << address.bytes[3];
+            qcaCount(qcaEnableAddresses);
+        } else {
+            qcaAsyncFailure(context, status, bytes);
+            qcaCount(qcaEnableFailures);
+        }
+        ++context->enableIndex;
+        if (qcaSessionClosed(status)) qcaAsyncFinish(context, status, 0);
+        else {
+            const auto result = qcaAsyncAdvanceEnable(context);
+            if (result != kIOReturnSuccess) qcaAsyncFinish(context, result, 0);
+        }
+    } else if (phase == QcaAsyncPhase::ScanAddress) {
         const bool sent = status == kIOReturnSuccess && bytes == 9;
         qcaCount(qcaScanInitCommands);
         if (!sent) qcaCount(qcaScanInitFailures);
@@ -102,7 +141,7 @@ static void qcaAsyncComplete(void *owner, void *, IOReturn status, uint32_t byte
             qcaState.scanInitialized = sent;
         IOLockUnlock(qcaStateLock);
         // An abort must not enqueue new I/O into a closing session.
-        if (status == kIOReturnAborted || status == kIOReturnNotOpen || status == kIOReturnNoDevice) {
+        if (qcaSessionClosed(status)) {
             qcaAsyncFinish(context, status, 0);
         } else {
             const auto result = qcaAsyncIssue(context, QcaAsyncPhase::Original);
@@ -114,12 +153,18 @@ static void qcaAsyncComplete(void *owner, void *, IOReturn status, uint32_t byte
         QcaBluetooth::Action action {};
         if (status == kIOReturnSuccess && bytes == context->size) {
             if (context->maskChanged) qcaCount(qcaAsyncMasks);
+            if (context->duplicateChanged) qcaCount(qcaDuplicateRewrites);
             IOLockLock(qcaStateLock);
-            if (qcaOwner == context->owner) {
+            if (qcaOwner == context->owner && qcaGeneration == context->generation) {
                 const uint16_t op = QcaBluetooth::opcode(context->command);
+                if (context->advertisingEpoch == qcaAdvertisingEpoch)
+                    QcaBluetooth::enableSubmitted(qcaState, context->enable, context->enablePrepared);
                 if (op == 0x0c03 || op == 0x203c || op == 0x203d) ++qcaGeneration;
                 action = QcaBluetooth::submitted(qcaState, context->command, context->size);
+                if (context->advertisingEpoch != qcaAdvertisingEpoch) action = QcaBluetooth::Action{};
                 context->generation = qcaGeneration;
+            } else if (qcaOwner == context->owner && QcaBluetooth::changesAdvertising(context->command, context->size)) {
+                qcaState = QcaBluetooth::State{};
             }
             IOLockUnlock(qcaStateLock);
         } else qcaAsyncFailure(context, status, bytes);
@@ -134,7 +179,8 @@ static void qcaAsyncComplete(void *owner, void *, IOReturn status, uint32_t byte
         if (status == kIOReturnSuccess && bytes == context->address.size) {
             qcaCount(qcaAsyncAddresses);
             IOLockLock(qcaStateLock);
-            if (qcaOwner == context->owner && qcaGeneration == context->generation)
+            if (qcaOwner == context->owner && qcaGeneration == context->generation &&
+                qcaAdvertisingEpoch == context->advertisingEpoch)
                 QcaBluetooth::addressSubmitted(qcaState, context->address);
             IOLockUnlock(qcaStateLock);
         } else qcaAsyncFailure(context, status, bytes);
@@ -149,7 +195,8 @@ static IOReturn qcaAsyncStart(void *that, IOService *provider,
                               const StandardUSB::DeviceRequest &request,
                               const uint8_t *hci, size_t size,
                               const IOUSBHostCompletion &completion, unsigned int timeout) {
-    if (!provider) return kIOReturnBadArgument;
+    if (!that || !provider || size > QcaBluetooth::MaxCommandBytes ||
+        size != request.wLength || !QcaBluetooth::command(hci, size)) return kIOReturnBadArgument;
     auto *context = static_cast<QcaAsyncRequest *>(IOMalloc(sizeof(QcaAsyncRequest)));
     if (!context) return kIOReturnNoMemory;
     bzero(context, sizeof(*context));
@@ -163,9 +210,10 @@ static IOReturn qcaAsyncStart(void *that, IOService *provider,
     context->size = size;
     context->timeout = timeout;
     lilu_os_memcpy(context->command, hci, size);
-    uint8_t outgoing[32] {};
+    uint8_t outgoing[QcaBluetooth::MaxCommandBytes] {};
     lilu_os_memcpy(outgoing, hci, size);
     context->maskChanged = QcaBluetooth::widenEventMask(outgoing, size);
+    context->duplicateChanged = qcaNoDuplicateFilter && QcaBluetooth::disableDuplicateFilter(outgoing, size);
     auto *buffer = IOBufferMemoryDescriptor::withBytes(outgoing, size, kIODirectionOut);
     if (!buffer) { qcaAsyncRelease(context); return kIOReturnNoMemory; }
     const auto prepared = buffer->prepare(kIODirectionOut);
@@ -181,10 +229,13 @@ static IOReturn qcaAsyncStart(void *that, IOService *provider,
         ++qcaGeneration;
     }
     context->generation = qcaGeneration;
+    context->advertisingEpoch = qcaAdvertisingEpoch;
     const bool scan = QcaBluetooth::needsScanAddress(qcaState, hci, size);
+    if (qcaEnableRetry) context->enable = QcaBluetooth::beforeEnable(qcaState, hci, size);
     IOLockUnlock(qcaStateLock);
     const uint8_t fixed[] = {0x05,0x20,0x06,0x94,0x50,0x64,0xd0,0x78,0x6b};
-    auto result = scan ? qcaAsyncIssue(context, QcaAsyncPhase::ScanAddress, fixed, sizeof(fixed)) :
+    auto result = context->enable.count ? qcaAsyncAdvanceEnable(context) :
+                  scan ? qcaAsyncIssue(context, QcaAsyncPhase::ScanAddress, fixed, sizeof(fixed)) :
                          qcaAsyncIssue(context, QcaAsyncPhase::Original);
     // If the preliminary shim could not even be submitted, preserve the caller's
     // original request. An accepted request always completes through our callback.

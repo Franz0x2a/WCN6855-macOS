@@ -5,6 +5,7 @@
 #include <stddef.h>
 
 namespace QcaBluetooth {
+static constexpr size_t MaxCommandBytes = 258;
 inline bool supportedBuild(const char *build) {
     const char *known[] = {"25G332", "25G342"};
     if (!build) return false;
@@ -68,12 +69,19 @@ struct State {
     uint8_t addresses[32][6] {};
     uint32_t knownSets {};
     uint32_t addressedSets {};
+    uint32_t existingSets {};
+    uint32_t randomSets {};
+    uint32_t pendingEnable {};
     bool haveGeneral {};
     bool scanInitialized {};
 };
 struct Action {
     uint8_t bytes[10] {};
     size_t size {};
+};
+struct EnablePlan {
+    Action addresses[32] {};
+    size_t count {};
 };
 inline void copyAddress(uint8_t *to, const uint8_t *from) {
     for (size_t i = 0; i < 6; ++i) to[i] = from[i];
@@ -98,9 +106,20 @@ inline Action submitted(State &state, const uint8_t *bytes, size_t size) {
         if (size == 10 && bytes[3] < 32 && !scanAddress(bytes + 4)) {
             copyAddress(state.addresses[bytes[3]], bytes + 4);
             state.knownSets |= uint32_t(1) << bytes[3];
+            if (state.existingSets & (uint32_t(1) << bytes[3]))
+                state.pendingEnable &= ~(uint32_t(1) << bytes[3]);
         }
         break;
     case 0x2036: // LE Set Extended Advertising Parameters
+        if (size == 28 && bytes[3] < 32) {
+            const uint32_t bit = uint32_t(1) << bytes[3];
+            state.existingSets |= bit;
+            if (bytes[13] == 1) state.randomSets |= bit;
+            else {
+                state.randomSets &= ~bit;
+                state.pendingEnable &= ~bit;
+            }
+        }
         if (size == 28 && bytes[3] < 32 && bytes[13] == 1) {
             const uint32_t bit = uint32_t(1) << bytes[3];
             if (!(state.addressedSets & bit) && ((state.knownSets & bit) || state.haveGeneral)) {
@@ -110,6 +129,7 @@ inline Action submitted(State &state, const uint8_t *bytes, size_t size) {
                 action.bytes[3] = bytes[3];
                 copyAddress(action.bytes + 4, (state.knownSets & bit) ? state.addresses[bytes[3]] : state.general);
                 action.size = 10;
+                state.pendingEnable |= bit;
             }
         }
         break;
@@ -118,11 +138,15 @@ inline Action submitted(State &state, const uint8_t *bytes, size_t size) {
             const uint32_t bit = uint32_t(1) << bytes[3];
             state.knownSets &= ~bit;
             state.addressedSets &= ~bit;
+            state.existingSets &= ~bit;
+            state.randomSets &= ~bit;
+            state.pendingEnable &= ~bit;
             for (auto &b : state.addresses[bytes[3]]) b = 0;
         }
         break;
     case 0x203d: // LE Clear Advertising Sets
         state.knownSets = state.addressedSets = 0;
+        state.existingSets = state.randomSets = state.pendingEnable = 0;
         for (auto &address : state.addresses)
             for (auto &b : address) b = 0;
         break;
@@ -133,6 +157,74 @@ inline Action submitted(State &state, const uint8_t *bytes, size_t size) {
 inline void addressSubmitted(State &state, const Action &action) {
     if (action.size == 10 && action.bytes[3] < 32)
         state.addressedSets |= uint32_t(1) << action.bytes[3];
+}
+inline bool changesAdvertising(const uint8_t *bytes, size_t size) {
+    if (!command(bytes, size)) return false;
+    switch (opcode(bytes)) {
+    case 0x0c03: return size == 3;
+    case 0x2005: return size == 9;
+    case 0x2035: return size == 10;
+    case 0x2036: return size == 28;
+    case 0x203c: return size == 4;
+    case 0x203d: return size == 3;
+    default: return false;
+    }
+}
+inline EnablePlan beforeEnable(const State &state, const uint8_t *bytes, size_t size) {
+    EnablePlan plan {};
+    if (!command(bytes, size) || opcode(bytes) != 0x2039 || size < 5 ||
+        bytes[3] != 1 || !bytes[4] || size != size_t(5) + size_t(bytes[4]) * 4)
+        return plan;
+    uint32_t seen = 0;
+    for (size_t index = 0; index < bytes[4]; ++index) {
+        const uint8_t handle = bytes[5 + index * 4];
+        if (handle > 0xef) return EnablePlan{};
+        for (size_t previous = 0; previous < index; ++previous)
+            if (bytes[5 + previous * 4] == handle) return EnablePlan{};
+        if (handle >= 32) continue;
+        const uint32_t bit = uint32_t(1) << handle;
+        if ((seen & bit) || !(state.pendingEnable & state.existingSets & state.randomSets & bit))
+            continue;
+        seen |= bit;
+        if (!(state.knownSets & bit) && !state.haveGeneral) continue;
+        auto &action = plan.addresses[plan.count++];
+        action.bytes[0] = 0x35;
+        action.bytes[1] = 0x20;
+        action.bytes[2] = 7;
+        action.bytes[3] = handle;
+        copyAddress(action.bytes + 4, (state.knownSets & bit) ? state.addresses[handle] : state.general);
+        action.size = 10;
+    }
+    return plan;
+}
+inline void enableSubmitted(State &state, const EnablePlan &plan, uint32_t prepared) {
+    for (size_t index = 0; index < plan.count; ++index) {
+        const auto &action = plan.addresses[index];
+        const uint8_t handle = action.bytes[3];
+        if (action.size != 10 || handle >= 32) continue;
+        const uint32_t bit = uint32_t(1) << handle;
+        if (!(prepared & state.pendingEnable & state.existingSets & state.randomSets & bit)) continue;
+        const uint8_t *current = state.knownSets & bit ? state.addresses[handle] : state.general;
+        if (!(state.knownSets & bit) && !state.haveGeneral) continue;
+        bool same = true;
+        for (size_t addressByte = 0; addressByte < 6; ++addressByte)
+            if (current[addressByte] != action.bytes[4 + addressByte]) same = false;
+        if (same) {
+            state.pendingEnable &= ~bit;
+            state.addressedSets |= bit;
+        }
+    }
+}
+inline bool disableDuplicateFilter(uint8_t *bytes, size_t size) {
+    if (!command(bytes, size) || opcode(bytes) != 0x2042 || size != 9 ||
+        bytes[3] != 1 || !bytes[4] || bytes[4] > 2)
+        return false;
+    const uint32_t duration = uint32_t(bytes[5]) | uint32_t(bytes[6]) << 8;
+    const uint32_t period = uint32_t(bytes[7]) | uint32_t(bytes[8]) << 8;
+    if ((bytes[4] == 2 && (!duration || !period)) ||
+        (period && duration >= period * 128U)) return false;
+    bytes[4] = 0;
+    return true;
 }
 inline bool needsScanAddress(const State &state, const uint8_t *bytes, size_t size) {
     return command(bytes, size) && opcode(bytes) == 0x200b && size == 10 && !state.scanInitialized;

@@ -9,11 +9,13 @@ extern "C" const char version[];
 #include "QcaBluetoothHci.hpp"
 
 static bool qcaContinuityEnabled {};
+static bool qcaEnableRetry {}, qcaNoDuplicateFilter {};
 static const char *qcaOsBuild {};
 static IOLock *qcaStateLock {};
 static QcaBluetooth::State qcaState {};
 static uint64_t qcaOwner {};
 static uint32_t qcaGeneration {};
+static uint32_t qcaAdvertisingEpoch {};
 static bool qcaBusy {};
 static uint32_t qcaAddresses {}, qcaMasks {}, qcaFailures {}, qcaBypasses {};
 
@@ -44,12 +46,19 @@ static QcaCounter qcaAsyncCompletions {"QcaContinuityAsyncCompletions", 0};
 static QcaCounter qcaAsyncFailures {"QcaContinuityAsyncFailures", 0};
 static QcaCounter qcaAsyncAddresses {"QcaContinuityAddressSubmissions", 0};
 static QcaCounter qcaAsyncMasks {"QcaContinuityMaskSubmissions", 0};
+static QcaCounter qcaEnableAddresses {"QcaContinuityEnableAddressSubmissions", 0};
+static QcaCounter qcaEnableFailures {"QcaContinuityEnableAddressFailures", 0};
+static QcaCounter qcaEnableStale {"QcaContinuityEnableRetryStale", 0};
+static QcaCounter qcaScanEnableCommands {"QcaContinuityExtendedScanEnableCommands", 0};
+static QcaCounter qcaDuplicateRewrites {"QcaContinuityDuplicateFilterSubmissions", 0};
 static QcaCounter *qcaCounters[] = {&qcaTargetRequests, &qcaAsyncRequests, &qcaSyncRequests,
     &qcaOtherRequests, &qcaInvalidRequests, &qcaMissingBuffers, &qcaPrepareFailures,
     &qcaShortReads, &qcaMalformedCommands, &qcaCommands, &qcaGeneralAddresses,
     &qcaSetAddresses, &qcaParams, &qcaEnableCommands, &qcaMaskCommands,
     &qcaScanInitCommands, &qcaScanInitFailures, &qcaAsyncCompletions,
-    &qcaAsyncFailures, &qcaAsyncAddresses, &qcaAsyncMasks};
+    &qcaAsyncFailures, &qcaAsyncAddresses, &qcaAsyncMasks,
+    &qcaEnableAddresses, &qcaEnableFailures, &qcaEnableStale,
+    &qcaScanEnableCommands, &qcaDuplicateRewrites};
 static bool qcaCount(QcaCounter &counter) {
     const uint32_t count = uint32_t(OSIncrementAtomic(&counter.value)) + 1;
     if (count <= 4 || (count & (count - 1)) == 0) {
@@ -77,9 +86,26 @@ static void qcaInit(KernelPatcher &patcher) {
         qcaStateLock = IOLockAlloc();
         qcaContinuityEnabled = qcaStateLock != nullptr;
     }
+    qcaEnableRetry = qcaContinuityEnabled && !checkKernelArgument("-qcaadvretryoff");
+    qcaNoDuplicateFilter = qcaContinuityEnabled && checkKernelArgument("-qcanodupfilter") &&
+        !checkKernelArgument("-qcadupfilteroff");
+    qcaNote("QcaContinuityEnableRetryRequested", qcaEnableRetry);
+    qcaNote("QcaContinuityNoDuplicateFilterRequested", qcaNoDuplicateFilter);
     qcaNote("QcaContinuityHciEnabled", qcaContinuityEnabled);
     for (auto *counter : qcaCounters) qcaNote(counter->key, 0);
-    root->setProperty("QcaContinuityRevision", "1.1.0-experimental.6");
+    root->setProperty("QcaContinuityRevision", "1.1.0-experimental.10");
+}
+
+static bool qcaSessionClosed(IOReturn status) {
+    return status == kIOReturnAborted || status == kIOReturnNotOpen || status == kIOReturnNoDevice;
+}
+
+static bool qcaReplayCurrent(uint64_t owner, uint32_t generation, uint32_t epoch) {
+    IOLockLock(qcaStateLock);
+    const bool current = owner == qcaOwner && generation == qcaGeneration && epoch == qcaAdvertisingEpoch;
+    IOLockUnlock(qcaStateLock);
+    if (!current) qcaCount(qcaEnableStale);
+    return current;
 }
 
 static IOReturn qcaSend(void *that, IOService *provider, const StandardUSB::DeviceRequest &original,
@@ -118,7 +144,7 @@ static IOReturn qcaRequest(void *that, IOService *provider, StandardUSB::DeviceR
         return original(that, provider, request, data, descriptor, length, completion, timeout);
     }
     // Inspect synchronous and asynchronous HCI OUT requests alike.
-    uint8_t hci[32] {};
+    uint8_t hci[QcaBluetooth::MaxCommandBytes] {};
     const size_t size = request.wLength;
     if (request.bmRequestType != 0x20 && request.bmRequestType != 0x21) {
         qcaCount(qcaOtherRequests);
@@ -175,7 +201,21 @@ static IOReturn qcaRequest(void *that, IOService *provider, StandardUSB::DeviceR
         break;
     case 0x2039: qcaCount(qcaEnableCommands); break;
     case 0x2001: qcaCount(qcaMaskCommands); break;
+    case 0x2042:
+        if (qcaCount(qcaScanEnableCommands) && size == 9) {
+            qcaNote("QcaContinuityLastScanEnable", hci[3]);
+            qcaNote("QcaContinuityLastScanFilterRequested", hci[4]);
+            qcaNote("QcaContinuityLastScanDuration", uint32_t(hci[5]) | uint32_t(hci[6]) << 8);
+            qcaNote("QcaContinuityLastScanPeriod", uint32_t(hci[7]) | uint32_t(hci[8]) << 8);
+        }
+        break;
     default: break;
+    }
+
+    if (QcaBluetooth::changesAdvertising(hci, size)) {
+        IOLockLock(qcaStateLock);
+        ++qcaAdvertisingEpoch;
+        IOLockUnlock(qcaStateLock);
     }
 
     if (completion)
@@ -195,10 +235,43 @@ static IOReturn qcaRequest(void *that, IOService *provider, StandardUSB::DeviceR
     const uint64_t owner = static_cast<IORegistryEntry *>(that)->getRegistryEntryID();
     if (qcaOwner != owner) { qcaState = QcaBluetooth::State{}; qcaOwner = owner; }
     const uint32_t generation = qcaGeneration;
+    const uint32_t epoch = qcaAdvertisingEpoch;
     auto state = qcaState;
     IOLockUnlock(qcaStateLock);
 
     bool failed = false;
+    const auto enable = qcaEnableRetry ? QcaBluetooth::beforeEnable(state, hci, size) : QcaBluetooth::EnablePlan{};
+    uint32_t prepared = 0;
+    for (size_t index = 0; index < enable.count; ++index) {
+        if (static_cast<IOService *>(that)->isInactive() || !provider || provider->isInactive() ||
+            !qcaReplayCurrent(owner, generation, epoch)) {
+            IOLockLock(qcaStateLock);
+            qcaBusy = false;
+            IOLockUnlock(qcaStateLock);
+            return kIOReturnAborted;
+        }
+        const auto &address = enable.addresses[index];
+        const auto status = qcaSend(that, provider, request, address.bytes, address.size, timeout);
+        if (status == kIOReturnSuccess) {
+            qcaCount(qcaEnableAddresses);
+            prepared |= uint32_t(1) << address.bytes[3];
+        } else {
+            qcaCount(qcaEnableFailures);
+            failed = true;
+            if (qcaSessionClosed(status)) {
+                IOLockLock(qcaStateLock);
+                qcaBusy = false;
+                IOLockUnlock(qcaStateLock);
+                return status;
+            }
+        }
+    }
+    if (enable.count && !qcaReplayCurrent(owner, generation, epoch)) {
+        IOLockLock(qcaStateLock);
+        qcaBusy = false;
+        IOLockUnlock(qcaStateLock);
+        return kIOReturnAborted;
+    }
     if (QcaBluetooth::needsScanAddress(state, hci, size)) {
         // Preserve IntelBTPatcher's legacy scan workaround; never cache it for advertising.
         const uint8_t fixed[] = {0x05,0x20,0x06,0x94,0x50,0x64,0xd0,0x78,0x6b};
@@ -209,11 +282,15 @@ static IOReturn qcaRequest(void *that, IOService *provider, StandardUSB::DeviceR
         failed = status != kIOReturnSuccess;
     }
     const bool maskChanged = QcaBluetooth::widenEventMask(hci, size);
-    const IOReturn result = maskChanged ? qcaSend(that, provider, request, hci, size, timeout) :
+    const bool duplicateChanged = qcaNoDuplicateFilter && QcaBluetooth::disableDuplicateFilter(hci, size);
+    const IOReturn result = maskChanged || duplicateChanged ? qcaSend(that, provider, request, hci, size, timeout) :
         original(that, provider, request, data, descriptor, length, completion, timeout);
-    if (maskChanged && result == kIOReturnSuccess) length = unsigned(size);
+    if ((maskChanged || duplicateChanged) && result == kIOReturnSuccess) length = unsigned(size);
+    if (duplicateChanged && result == kIOReturnSuccess) qcaCount(qcaDuplicateRewrites);
     bool addressSent = false;
-    if (result == kIOReturnSuccess) {
+    if (result == kIOReturnSuccess && length == size) {
+        if (enable.count && qcaReplayCurrent(owner, generation, epoch))
+            QcaBluetooth::enableSubmitted(state, enable, prepared);
         const auto action = QcaBluetooth::submitted(state, hci, size);
         if (action.size) {
             addressSent = qcaSend(that, provider, request, action.bytes, action.size, timeout) == kIOReturnSuccess;
@@ -222,7 +299,7 @@ static IOReturn qcaRequest(void *that, IOService *provider, StandardUSB::DeviceR
         }
     }
     IOLockLock(qcaStateLock);
-    qcaState = generation == qcaGeneration ? state : QcaBluetooth::State{};
+    qcaState = generation == qcaGeneration && epoch == qcaAdvertisingEpoch ? state : QcaBluetooth::State{};
     qcaBusy = false;
     if (addressSent) ++qcaAddresses;
     if (maskChanged && result == kIOReturnSuccess) ++qcaMasks;
