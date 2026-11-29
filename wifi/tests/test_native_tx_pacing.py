@@ -94,6 +94,7 @@ struct MockSelf {
     void *fAWDLInterface=this;
     bool awdlNativePeerTimingEnabled=true;
     int awdlNativeTimingCell=0;
+    uint8_t awdlNativeSeqSeen[8]{};  // W6: the per-device evidence cache is cleared with the peer table
     struct Timing {
         bool hold(const uint8_t *d,uint8_t,uint64_t) {return peerHeld || d[0]==heldDest;}
         void clearPeers() {}

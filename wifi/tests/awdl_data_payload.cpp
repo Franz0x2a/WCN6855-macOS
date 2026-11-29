@@ -12,6 +12,7 @@ int main() {
     IPv6PayloadView view;
     assert(parseIPv6DataPayload(frame+1,n,&view)==ParseResult::Valid);
     assert(view.sequence==0x1234 && view.bytes==frame+17 && view.length==40);
+    assert(view.minExtension==3 && view.presence==4);
     for(size_t cap=0;cap<56;++cap) {
         memset(frame,0xa5,sizeof(frame)); n=999;
         assert(buildIPv6DataPayload(ip,40,0,frame,cap,&n)==BuildResult::NoSpace && n==999);
@@ -21,11 +22,31 @@ int main() {
     assert(buildIPv6DataPayload(ip,1500,65535,frame,1516,&n)==BuildResult::Ready && n==1516);
     assert(parseIPv6DataPayload(frame,n,&view)==ParseResult::Valid && view.length==1500);
     for(size_t len=0;len<n;++len) {
-        IPv6PayloadView rejected={ip,7,9};
+        IPv6PayloadView rejected={ip,7,9,17,18};
         assert(parseIPv6DataPayload(frame,len,&rejected)!=ParseResult::Valid);
         assert(rejected.bytes==ip && rejected.length==7 && rejected.sequence==9);
+        assert(rejected.minExtension==17 && rejected.presence==18);
     }
-    for(unsigned offset: {0U,3U,6U,8U,12U,14U,16U,20U}) {
+    // The two timing bytes vary independently. Keep the original packet view,
+    // sequence, IPv6 length and optional legacy restriction correct for all pairs.
+    for(unsigned extension=0;extension<256;++extension) {
+        for(unsigned presence=0;presence<256;++presence) {
+            frame[8]=uint8_t(extension);frame[9]=uint8_t(presence);
+            assert(parseIPv6DataPayload(frame,n,&view)==ParseResult::Valid);
+            assert(view.minExtension==extension && view.presence==presence &&
+                   view.sequence==65535 && view.bytes==frame+16 && view.length==1500);
+            IPv6PayloadView strict={ip,7,9,17,18};
+            const auto result=parseIPv6DataPayload(frame,n,&strict,true);
+            if(extension==3 && presence==4) assert(result==ParseResult::Valid);
+            else {
+                assert(result==ParseResult::Unsupported);
+                assert(strict.bytes==ip && strict.length==7 && strict.sequence==9 &&
+                       strict.minExtension==17 && strict.presence==18);
+            }
+        }
+    }
+    frame[8]=3;frame[9]=4;
+    for(unsigned offset: {0U,3U,6U,7U,12U,13U,14U,15U,16U,20U}) {
         frame[offset]^=(offset==16 ? 0x10 : 1);
         assert(parseIPv6DataPayload(frame,n,&view)!=ParseResult::Valid);
         frame[offset]^=(offset==16 ? 0x10 : 1);
@@ -50,6 +71,11 @@ int main() {
         assert(hasOuterDataHeader(big,1521));
         assert(parseIPv6DataPayload(big,1521,&wrapped)==ParseResult::Valid);
         assert(wrapped.bytes==big+24&&wrapped.length==1497&&wrapped.sequence==0x28);
+        big[16]=0;big[17]=7;
+        assert(parseIPv6DataPayload(big,1521,&wrapped)==ParseResult::Valid &&
+               wrapped.minExtension==0 && wrapped.presence==7);
+        assert(parseIPv6DataPayload(big,1521,&wrapped,true)==ParseResult::Unsupported);
+        big[16]=3;big[17]=4;
         // The length must cover the rest exactly, so a frame with more after it is refused.
         assert(parseIPv6DataPayload(big,1520,&wrapped)==ParseResult::Unsupported);
         assert(parseIPv6DataPayload(big,1522,&wrapped)==ParseResult::Unsupported);

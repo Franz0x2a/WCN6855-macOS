@@ -50,6 +50,17 @@ int qwz_nativepeerpause = 1;
 int qwz_moncoexalign = 130;	/* AL (aligned visits): the longest visit timed to a receiver's schedule, ms; 0 = off; read live */
 int qwz_nativeresend = 6, qwz_monrate = 24, qwz_regcc = 1;	/* f2u: debug.qwz.nativeresend, debug.qwz.monrate (24 since f2v: run on hardware 2026-11-15), debug.qwz.regcc, see qwz_life.h */
 int qwz_nativescanrest = 120;	/* f2v (SD): debug.qwz.nativescanrest, see qwz_life.h */
+int qwz_celldata = 0;	/* W4 probe: debug.qwz.celldata, see qwz_life.h */
+int qwz_nativesamechan = 0;	/* W6: debug.qwz.nativesamechan (set from the qwzawdlsamechan=N boot argument at attach), see qwz_life.h */
+int qwz_nativescanpromisc = 1;	/* W7: same-channel native scan receive mode; qwzawdlscanrx=0 restores w6 */
+int qwz_nativehomelisten = 0;	/* W8: opt-in passive listens on the native home channel */
+int qwz_nativerxctl = 0; /* Qualcomm persistent RX experiment: no command by default. */
+int qwz_nativescanfix = 0;	/* W9: debug.qwz.nativescanfix (qwzawdlscanfix=N), see qwz_life.h */
+int qwz_nativescanhold = 0;	/* W9: debug.qwz.nativescanhold (qwzawdlscanhold=1), see qwz_life.h */
+unsigned int qwz_nativerxctl_generation;
+int qwz_rangedump = 0;	/* W6: debug.qwz.rangedump, see qwz_life.h */
+int qwz_he160 = 0;	/* 160 MHz (W160): debug.qwz.he160 (set from the -qwzhe160 boot argument at attach), see qwz_life.h */
+int qwz_wpa3 = 0, qwz_saehnp = 1;	/* WPA3 (W3): debug.qwz.wpa3 (set from the -itlwmwpa3 boot argument at attach), debug.qwz.saehnp, see qwz_life.h */
 int qwz_pmfstrict = 1, qwz_joinidle = 1;	/* f2v (PM, JR): debug.qwz.pmfstrict, debug.qwz.joinidle, see qwz_life.h */
 int qwz_joinhint = 1, qwz_authfast = 1;	/* JL (join lifecycle): debug.qwz.joinhint, debug.qwz.authfast */
 int qwz_nativefmt = 0;
@@ -535,6 +546,20 @@ qwz_sysctl_scanraw(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_
 	return 0;
 }
 
+static int
+qwz_sysctl_nativerxctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+	int v = __atomic_load_n(&qwz_nativerxctl, __ATOMIC_ACQUIRE);
+	int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err || req->newptr == USER_ADDR_NULL)
+		return err;
+	if (v != 0 && v != 1)
+		return EINVAL;
+	__atomic_store_n(&qwz_nativerxctl, v, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&qwz_nativerxctl_generation, 1u, __ATOMIC_RELEASE);
+	return 0;
+}
+
 /* debug.qwz.hwmode (K2 H1): the hardware mode id for the next firmware start. 0, 1 and 5 are always accepted; any other id only when the firmware offered it; else EINVAL. */
 static int
 qwz_sysctl_hwmode(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -792,6 +817,28 @@ SYSCTL_INT(_debug_qwz, OID_AUTO, regcc, CTLFLAG_RW | CTLFLAG_LOCKED,
     &qwz_regcc, 0, "CC: 1 = the itlwm_cc country is asked of the firmware with WMI_SET_CURRENT_COUNTRY first (Linux's command for WCN7850), the init form only when that is not taken (default); 0 = the init form only, as up to f2t; read at each firmware start; channel permissions always come from the firmware's reply");
 SYSCTL_INT(_debug_qwz, OID_AUTO, nativescanrest, CTLFLAG_RW | CTLFLAG_LOCKED,
     &qwz_nativescanrest, 0, "SD: while a native AirDrop transfer is running, an undirected background scan is answered at once from the list of networks already known, and a real scan takes the radio at most once in this many seconds (default 120); 0 = every scan takes the radio, as up to f2u; directed scans, join scans and scans while not associated always run; read at each scan request");
+SYSCTL_INT(_debug_qwz, OID_AUTO, wpa3, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &qwz_wpa3, 0, "W3: 1 = WPA3-Personal (SAE) with management frame protection is offered and used when macOS asks for it; 0 = every WPA2/WPA3 network is shown and joined as WPA2, as up to f2v; starts as 1 only with the -itlwmwpa3 boot argument; a change applies from the next scan result and the next join");
+SYSCTL_INT(_debug_qwz, OID_AUTO, celldata, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &qwz_celldata, 0, "W4 probe: 1 = AirDrop data frames for the device being talked to go through the firmware's data path (a firmware peer on the AirDrop vdev, associated as 802.11a), the rest as before; 2 = the same with the peer associated as 802.11n (20 MHz, 2 streams); 0 = off (default), every frame through the management path as up to w3; read per frame, the peer is set up at the first frame");
+SYSCTL_INT(_debug_qwz, OID_AUTO, nativesamechan, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &qwz_nativesamechan, 0, "W6: where the AirDrop radio starts by itself: 0 = channel 149 beside the station, visited in turns (default, as up to w5); 1 = on the station's own channel when that is 44 or 149, as a 20 MHz cell (no channel changes at all); 2 = the same with the cell on a copy of the station's channel setting; starts as the qwzawdlsamechan=N boot argument says; read at each start of the cell");
+SYSCTL_INT(_debug_qwz, OID_AUTO, nativescanpromisc, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &qwz_nativescanpromisc, 1, "W7: request action-frame receive during real scans beside a same-channel native AWDL listener; 0 restores w6, 1 on; boot argument qwzawdlscanrx=0 disables");
+SYSCTL_INT(_debug_qwz, OID_AUTO, nativescanfix, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &qwz_nativescanfix, 0, "W9: after a real station scan a native AirDrop cell on the station's own channel is put back (the firmware stops delivering broadcast AWDL frames to it after a scan): 0 = off (default), 1 = vdev up again, 2 = vdev down and up, 3 = vdev restart and up, 4 = the cell is stopped and started; a lighter step that fails is followed by 4; boot argument qwzawdlscanfix=N");
+SYSCTL_INT(_debug_qwz, OID_AUTO, nativescanhold, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &qwz_nativescanhold, 0, "W9: 1 = while a native AirDrop cell runs on the station's own channel an undirected scan is answered from the known-network list and never reaches the firmware; 0 = scans are real (default); boot argument qwzawdlscanhold=1");
+SYSCTL_INT(_debug_qwz, OID_AUTO, nativehomelisten, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &qwz_nativehomelisten, 0, "W8: passive promiscuous listens on the native listener's home channel using existing dwell/rest settings; default 0, qwzawdlhomelisten=1 opts in; 0 stops subsequent home listens, an in-flight listen finishes normally");
+SYSCTL_PROC(_debug_qwz, OID_AUTO, nativerxctl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, qwz_sysctl_nativerxctl, "I", "Qualcomm persistent home-channel RX experiment; default 0, boot qwzawdlrxctl=1; requires service 145; 0 requests restoration, writing again rearms a transport failure; RF reception remains unverified");
+SYSCTL_INT(_debug_qwz, OID_AUTO, rangedump, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &qwz_rangedump, 0, "W6 evidence: 1 = the first bytes of a ranging request from macOS (ENABLE, START, CAPS; never AUTHENTICATE) are shown in the log ring; 0 = only the line that says the request is unsupported (default). Ranging is not implemented");
+SYSCTL_INT(_debug_qwz, OID_AUTO, he160, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &qwz_he160, 0, "W160: 1 = an 802.11ax join uses the access point's 160 MHz channel when the firmware and the access point both offer it; 0 = never wider than 80 MHz, as up to w2; starts as 1 only with the -qwzhe160 boot argument; a change applies from the next join");
+SYSCTL_INT(_debug_qwz, OID_AUTO, saehnp, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &qwz_saehnp, 0, "W3: 1 = an AP that offers WPA3 without hash-to-element is joined with the older hunting-and-pecking derivation (default); 0 = hash-to-element only, such a network is shown and joined as WPA2; read with debug.qwz.wpa3");
 SYSCTL_INT(_debug_qwz, OID_AUTO, pmfstrict, CTLFLAG_RW | CTLFLAG_LOCKED,
     &qwz_pmfstrict, 0, "PM: 1 = the firmware protects management frames for a peer only when the association agreed it: the AP offers it and this station's own RSN element offers it too (default); 0 = whenever the AP offers it, as up to f2u; read at each association");
 SYSCTL_INT(_debug_qwz, OID_AUTO, joinidle, CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -988,6 +1035,17 @@ qwz_sysctl_register(qwz_sysctl_start_fn start, void *arg)
 	sysctl_register_oid(&sysctl__debug_qwz_hintfix);
 	sysctl_register_oid(&sysctl__debug_qwz_joinhint);
 	sysctl_register_oid(&sysctl__debug_qwz_pmfstrict);
+	sysctl_register_oid(&sysctl__debug_qwz_wpa3);
+	sysctl_register_oid(&sysctl__debug_qwz_saehnp);
+	sysctl_register_oid(&sysctl__debug_qwz_he160);
+	sysctl_register_oid(&sysctl__debug_qwz_celldata);
+	sysctl_register_oid(&sysctl__debug_qwz_nativesamechan);
+	sysctl_register_oid(&sysctl__debug_qwz_nativescanpromisc);
+	sysctl_register_oid(&sysctl__debug_qwz_nativehomelisten);
+	sysctl_register_oid(&sysctl__debug_qwz_nativescanfix);
+	sysctl_register_oid(&sysctl__debug_qwz_nativescanhold);
+	sysctl_register_oid(&sysctl__debug_qwz_nativerxctl);
+	sysctl_register_oid(&sysctl__debug_qwz_rangedump);
 	sysctl_register_oid(&sysctl__debug_qwz_joinidle);
 	sysctl_register_oid(&sysctl__debug_qwz_nativescanrest);
 	sysctl_register_oid(&sysctl__debug_qwz_nativeresend);
@@ -1070,6 +1128,17 @@ qwz_sysctl_unregister(void)
 	sysctl_unregister_oid(&sysctl__debug_qwz_hintfix);
 	sysctl_unregister_oid(&sysctl__debug_qwz_joinhint);
 	sysctl_unregister_oid(&sysctl__debug_qwz_pmfstrict);
+	sysctl_unregister_oid(&sysctl__debug_qwz_wpa3);
+	sysctl_unregister_oid(&sysctl__debug_qwz_saehnp);
+	sysctl_unregister_oid(&sysctl__debug_qwz_he160);
+	sysctl_unregister_oid(&sysctl__debug_qwz_celldata);
+	sysctl_unregister_oid(&sysctl__debug_qwz_nativesamechan);
+	sysctl_unregister_oid(&sysctl__debug_qwz_nativescanpromisc);
+	sysctl_unregister_oid(&sysctl__debug_qwz_nativehomelisten);
+	sysctl_unregister_oid(&sysctl__debug_qwz_nativescanfix);
+	sysctl_unregister_oid(&sysctl__debug_qwz_nativescanhold);
+	sysctl_unregister_oid(&sysctl__debug_qwz_nativerxctl);
+	sysctl_unregister_oid(&sysctl__debug_qwz_rangedump);
 	sysctl_unregister_oid(&sysctl__debug_qwz_joinidle);
 	sysctl_unregister_oid(&sysctl__debug_qwz_nativescanrest);
 	sysctl_unregister_oid(&sysctl__debug_qwz_nativeresend);

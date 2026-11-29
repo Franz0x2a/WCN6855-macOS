@@ -3,7 +3,11 @@
 #pragma once
 #include <AWDLFrameBuilder.hpp>
 namespace ItlAWDL {
-struct IPv6PayloadView { const uint8_t *bytes; size_t length; uint16_t sequence; };
+// WCN7850: port of ForbiddenItlwm ff4b4f3ea4fbcbdcb0b1aa7bd30c85d9cf4d185b
+// (GPL-2.0). These are per-frame timing fields, not a fixed protocol magic.
+// They are reported only; they do not authorize a peer or change our clock.
+struct IPv6PayloadView { const uint8_t *bytes; size_t length; uint16_t sequence;
+                         uint8_t minExtension, presence; };
 inline bool validIPv6Payload(const uint8_t *p, size_t n) {
     // Initial transport supports a 1500-byte IPv6 MTU and no jumbograms.
     return p && n >= 40 && n <= 1500 && (p[0] >> 4) == 6 &&
@@ -34,7 +38,7 @@ inline bool hasOuterDataHeader(const uint8_t *frame, size_t length) {
     return true;
 }
 inline ParseResult parseIPv6DataPayload(const uint8_t *frame, size_t length,
-                                      IPv6PayloadView *output) {
+                                      IPv6PayloadView *output, bool strictTiming = false) {
     if (!frame || !output || length<16) return ParseResult::Malformed;
     if (hasOuterDataHeader(frame,length)) {
         // A different length could mean several packets in one frame, which isn't handled.
@@ -44,10 +48,10 @@ inline ParseResult parseIPv6DataPayload(const uint8_t *frame, size_t length,
     }
     const uint8_t llc[8]={0xaa,0xaa,3,0,0x17,0xf2,8,0};
     for(unsigned i=0;i<8;++i) if(frame[i]!=llc[i]) return ParseResult::NotAWDL;
-    if (read16(frame+8)!=0x0403 || read16(frame+12)!=0 ||
+    if ((strictTiming && read16(frame+8)!=0x0403) || read16(frame+12)!=0 ||
         frame[14]!=0x86 || frame[15]!=0xdd) return ParseResult::Unsupported;
     if (!validIPv6Payload(frame+16,length-16)) return ParseResult::Malformed;
-    *output={frame+16,length-16,read16(frame+10)};
+    *output={frame+16,length-16,read16(frame+10),frame[8],frame[9]};
     return ParseResult::Valid;
 }
 }

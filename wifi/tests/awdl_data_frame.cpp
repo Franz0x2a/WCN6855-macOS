@@ -40,6 +40,17 @@ int main() {
     frame[16]=1;assert(parseDataFrame(frame,84,true,&view)==ParseResult::NotAWDL);frame[16]=0;
     uint8_t qos[86]={};memcpy(qos,frame,24);qos[0]=0x88;memcpy(qos+26,frame+24,60);
     assert(parseDataFrame(qos,86,true,&view)==ParseResult::Valid && view.ip.bytes==qos+42);
+    // Native per-frame timing survives the real QoS/FCS decoder and Ethernet
+    // reconstruction; the boot off switch restores the prior rejection.
+    qos[26+8]=0;qos[26+9]=7;
+    assert(parseDataFrame(qos,86,true,&view)==ParseResult::Valid &&
+           view.ip.minExtension==0 && view.ip.presence==7);
+    assert(copyDataEthernet(view,ethernet,sizeof(ethernet),&ethernetLength)==BuildResult::Ready &&
+           ethernetLength==54 && !memcmp(ethernet+14,ip,40));
+    assert(parseDataFrame(qos,86,true,&view,true)==ParseResult::Unsupported);
+    assert(parseDataFrame(qos,82,false,&view)==ParseResult::Valid);
+    qos[26+8]=3;qos[26+9]=4;
+    assert(parseDataFrame(qos,86,true,&view,true)==ParseResult::Valid);
     qos[24]=0x80;assert(parseDataFrame(qos,86,true,&view)==ParseResult::Unsupported);
     uint32_t random=1;
     for(unsigned i=0;i<25000;++i) {

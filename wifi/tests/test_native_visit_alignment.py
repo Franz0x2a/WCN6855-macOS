@@ -16,7 +16,7 @@ start = mon.index('#define QWZ_MON_ALIGN_LEAD_US')
 end = mon.index('\nstatic void\nqwz_mon_reap(void *arg)', start)
 planner = mon[start:end]
 tick = mon[mon.index('\tif (sc->mon_coex && qwz_moncoexdwell > 0 &&\n\t    sc->scan.state == ATH12K_SCAN_IDLE'):]
-assert 'now >= sc->mon_dwell_next_ns && qwz_mon_dwell_plan(sc, now)' in tick[:1600], 'the timer must ask the planner'
+assert '(home_listen || qwz_mon_dwell_plan(sc, now))' in tick[:2000], 'other-channel visits must still ask the planner'
 task = mon[mon.index('qwz_mon_dwell_task_fn(void *arg)\n{'):]
 assert 'sc->mon_dwell_plan_ms > 0 ? sc->mon_dwell_plan_ms' in task[:1500], 'the visit must use the planned length'
 event = mon[mon.index('qwz_mon_dwell_event(struct qwz_softc *sc, uint32_t type, uint32_t freq, uint32_t reason)\n{'):]

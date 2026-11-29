@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""WCN7850: run the host AWDL protocol checks copied from ForbiddenItlwm (tests/awdl_*.cpp) under the sanitizers.
+"""WCN7850: run the host AWDL protocol checks (tests/awdl_*.cpp) and the WCL join checks (tests/wcl_*.cpp) copied from
+ForbiddenItlwm, under the sanitizers.
 Adapted from ForbiddenItlwm tools/test_awdl.py (GPL-2.0): our include layout, Tahoe target only, no Bluetooth tests."""
 from pathlib import Path
 import subprocess, sys, tempfile
 root = Path(__file__).resolve().parents[1]
-tests = sorted(p for p in (root / "tests").glob("awdl_*.cpp"))
+tests = sorted(p for p in (root / "tests").glob("awdl_*.cpp")) + sorted(p for p in (root / "tests").glob("wcl_*.cpp"))
 failed = []
 with tempfile.TemporaryDirectory(prefix="wcn7850-awdl-tests-") as directory:
     for source in tests:

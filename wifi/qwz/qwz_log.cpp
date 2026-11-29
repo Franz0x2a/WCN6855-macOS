@@ -105,7 +105,12 @@ qwz_log_console(void)
 int
 qwz_vlog(const char *fmt, va_list ap)
 {
-	char line[384];
+	/*
+	 * W6: 640 bytes, was 384, and a line that still does not fit keeps its newline. A longer line used to be cut
+	 * without one, so the next line ran on behind it in the ring; the five-second AirDrop counter lines had grown
+	 * to that length.
+	 */
+	char line[640];
 	uint64_t ns, start;
 	int head, len, i;
 
@@ -120,8 +125,10 @@ qwz_vlog(const char *fmt, va_list ap)
 	if (len < 0)
 		return len;
 	len += head;
-	if ((size_t)len >= sizeof(line))
+	if ((size_t)len >= sizeof(line)) {
 		len = sizeof(line) - 1;
+		line[len - 1] = '\n';
+	}
 	/*
 	 * The console (IOLog) is the slow path during a verbose boot: ~60 ms a
 	 * line, enough to make firmware events miss their timeouts when a
@@ -143,7 +150,7 @@ int
 qwz_logc(const char *fmt, ...)
 {
 	va_list ap;
-	char line[384];
+	char line[640];
 	int r;
 
 	va_start(ap, fmt);

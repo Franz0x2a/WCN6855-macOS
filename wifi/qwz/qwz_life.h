@@ -58,6 +58,40 @@ extern int qwz_nativescanrest;
 /* f2v. debug.qwz.pmfstrict (PM): 1 = the firmware is told a peer uses management frame protection only when both sides offered it, the AP in its RSN capabilities and this station in the RSN element of its association request (default); 0 = whenever the AP offers it, as up to f2u; read at each association.
  * debug.qwz.joinidle (JR): 1 = leaving a BSS with no scan and no join asked by macOS starts no sweep of its own, the stack waits for the next request, so a join that follows an AP's deauthentication starts at once (default); 0 = the full sweep, as up to f2u; read at each such transition. Defined in qwz_sysctl.cpp. */
 extern int qwz_pmfstrict, qwz_joinidle;
+/* WPA3. debug.qwz.wpa3 (W3): 1 = WPA3-Personal (SAE) and management frame protection are offered: macOS is shown a network's SAE AKM and told the card can do SAE, a join macOS asks for as WPA3 runs the SAE exchange, and this station offers management frame protection to every AP that has it; 0 = off, every WPA2/WPA3 network is shown and joined as WPA2 without management frame protection, as up to f2v. Starts as 1 only with the -itlwmwpa3 boot argument; read when a scan result is published and at the start of each join (qwz_wpa3_sync), so a change applies from the next join.
+ * debug.qwz.saehnp (W3): 1 = toward an AP that offers SAE without hash-to-element the password element is derived by hunting-and-pecking (default); 0 = hash-to-element only, such a network is shown and joined as WPA2; read with debug.qwz.wpa3. Defined in qwz_sysctl.cpp. */
+extern int qwz_wpa3, qwz_saehnp;
+/* 160 MHz (W160). debug.qwz.he160: 1 = an 802.11ax join runs on the access point's 160 MHz channel when the firmware offers HE there and the access point announces one: the vdev starts in the HE 160 MHz mode and the association request offers 160 MHz in its VHT and HE elements; 0 = never wider than 80 MHz, as up to w2. Starts as 1 only with the -qwzhe160 boot argument; applied to this station's capabilities at the start of each join (qwz_he160_sync), so a change holds from the next join. Needs itlwm_he=1 and debug.qwz.he 1. Defined in qwz_sysctl.cpp. */
+extern int qwz_he160;
+/* W4 probe. debug.qwz.celldata: 1 = a unicast AirDrop data frame for the device being talked to leaves through the firmware's data path (a firmware peer on the cell's AP vdev, associated as an 802.11a station, with its receive queues set up and authorised, qwz_dp_tx), not frame by frame through the management path; 2 = the same with the peer associated as an 802.11n station (20 MHz, MCS 0 to 15); anything the data path cannot take still goes the old way; 0 = off (default), exactly as up to w3. Read per frame; a peer is set up at the first such frame and removed with the cell. Defined in qwz_sysctl.cpp. */
+extern int qwz_celldata;
+/* W6. debug.qwz.nativesamechan: where the AirDrop radio starts by itself when no channel was chosen with debug.qwz.mon. 0 (default) = channel 149, visited in turns beside the station, as up to w5; 1 = on the station's own channel when that is 44 or 149, as a 20 MHz cell on the primary channel: the radio then never changes channel and every visit is saved; 2 = the same with the cell's vdev started on a copy of the station's channel setting (the K6 form); on any other station channel 1 and 2 behave as 0. Starts as the qwzawdlsamechan=N boot argument says; read at each start of the cell. Defined in qwz_sysctl.cpp.
+ * debug.qwz.rangedump (evidence for Apple Watch unlock): 1 = the first bytes of a ranging request macOS sends (ENABLE, START, CAPS) are shown in the log ring with the line that says the request is unsupported, so that their layout can be read; never for AUTHENTICATE, which carries a key; 0 (default) = the line only. No ranging request is implemented either way. */
+extern int qwz_nativesamechan, qwz_rangedump;
+/* W7: request promiscuous management reception during real scans when native
+ * AWDL shares the associated primary channel. 0 restores w6. Boot argument
+ * qwzawdlscanrx=0 disables; debug.qwz.nativescanpromisc changes it live. */
+extern int qwz_nativescanpromisc;
+/* W8, default off: passive promiscuous listens on the native listener's home
+ * channel, using the normal dwell engine. qwzawdlhomelisten=1 opts in at boot;
+ * debug.qwz.nativehomelisten=0 turns off subsequent home listens. */
+extern int qwz_nativehomelisten;
+/* Qualcomm persistent home-channel RX control, default off. Requires firmware
+ * service 145; qwzawdlrxctl=1 opts in, debug.qwz.nativerxctl=0 restores. */
+/* W9. debug.qwz.nativescanfix (default 0 = off, as up to w8): after a real station scan a native AirDrop cell on the station's own primary channel is put back, because the firmware stops delivering the broadcast AWDL frames to it after any scan (hardware, w6 and w7). 1 = vdev up again, 2 = vdev down then up, 3 = vdev restart then up, 4 = the cell is stopped and started (the step seen to restore reception; costs an awdl0 link flap). A lighter step that fails is followed by 4. Starts as the qwzawdlscanfix=N boot argument says; read when a scan ends and when the repair runs. Nothing is done for a cell on another channel: its visits bring reception back by themselves.
+ * debug.qwz.nativescanhold (default 0): 1 = while such a cell runs, an undirected scan is answered from the list of networks already known and never reaches the firmware, the K5 rule (debug.qwz.moncoexscan) the native cell was exempt from; directed scans still stop the cell first and scan for real. Boot argument qwzawdlscanhold=1. Defined in qwz_sysctl.cpp. */
+extern int qwz_nativescanfix, qwz_nativescanhold;
+extern int qwz_nativerxctl;
+extern unsigned int qwz_nativerxctl_generation;
+#ifdef __cplusplus
+extern "C++" {
+#endif
+struct ieee80211com;
+void	qwz_wpa3_sync(struct ieee80211com *);
+void	qwz_he160_sync(struct ieee80211com *);
+#ifdef __cplusplus
+}
+#endif
 /* K4 (M1): debug.qwz.monfmt, default 0 = tx_params_valid 0 for every cell frame: 1 = user frames under 150 bytes carry a tx_params block (retry limit 2, OFDM 12 Mbit/s); 2 = also user DATA frames (retry limit 1 with the header's NO_ACK flag, else 4; rate from the header's rate byte); 3 (offchan data command) is not implemented and acts as 2 */
 extern int qwz_monfmt;
 /* K3 (docs/research-scan-rssi-2026-11-06.md F1/F2/F3, K3 diagnosis), all default 0 = the build before K3; plain globals read at call time, defined in qwz_sysctl.cpp.

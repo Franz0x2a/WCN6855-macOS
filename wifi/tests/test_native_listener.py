@@ -46,6 +46,7 @@ prefix = r'''
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #define BIT(n) (1U << (n))
 #define IEEE80211_ADDR_EQ(a,b) (memcmp((a),(b),6)==0)
 #define IEEE80211_ADDR_COPY(a,b) memcpy((a),(b),6)
@@ -62,6 +63,9 @@ struct qwz_softc {
     struct { uint8_t ic_myaddr[6]; ieee80211_node *ic_bss; bool ic_wcl_scan_requested; } sc_ic;
     qwz_vif sc_vif, sc_monvif;
     int mon_active, mon_coex, mon_coex_halt, mon_dwell_inflight, mon_dwell_onchannel;
+    struct { int busy=0; } mon_scanfix;  // W9: nothing is sent while the cell is being put back after a scan
+    int mon_radio_roc_busy=0;
+    uint32_t sc_fw_epoch=0;
     uint32_t mon_freq, mon_dwell_scan_id;
     uint64_t mon_dwell_arrived_ns, mon_dwell_next_ns, mon_dwell_ended_ns; // AL: the visit's end, read by the planner
     struct { uint32_t dwell_lastms, dwell_lastfreq, dwell_wrongfreq,
@@ -81,6 +85,8 @@ struct scan_req_params {
     uint32_t *chan_list;
 };
 static qwz_softc *qwz_mon_sc;
+static unsigned radio_invalidations;
+static void qwz_mon_radio_scan_finished(qwz_softc *) {++radio_invalidations;} // Backend state tested independently.
 static void (*qwz_mon_native_rx)();
 static int qwz_moncoexdwell=100, qwz_moncoexrest=100, qwz_moncoexdwellflags=7;
 static const uint8_t qwz_awdl_bssid[6]={0x00,0x25,0x00,0xff,0x94,0x73};
@@ -243,6 +249,8 @@ int main() {
     // failed firmware always closes admission.
     sc.mon_freq=5180; assert(qwz_mon_native_tx_ready());
     sc.mon_coex_halt=1; assert(!qwz_mon_native_tx_ready()); sc.mon_coex_halt=0;
+    sc.mon_scanfix.busy=1; assert(!qwz_mon_native_tx_ready()); sc.mon_scanfix.busy=0;  // W9
+    assert(qwz_mon_native_tx_ready());
     sc.crashed=1; assert(!qwz_mon_native_tx_ready()); sc.crashed=0;
     sc.sc_awdl_addr_valid=0; assert(!qwz_mon_native_tx_ready()); sc.sc_awdl_addr_valid=1;
     sc.sc_awdl_addr[5]^=1; assert(!qwz_mon_native_tx_ready()); sc.sc_awdl_addr[5]^=1;
@@ -250,6 +258,21 @@ int main() {
     sc.mon_dwell_inflight=1; sc.mon_dwell_onchannel=0;
     qwz_mon_dwell_event(&sc,WMI_SCAN_EVENT_FOREIGN_CHAN,5180,0);
     assert(!sc.mon_dwell_onchannel && !qwz_mon_native_tx_ready());
+    // Cancelling/stopping the host listener must not invent a firmware end.
+    sc.mon_radio_roc_busy=1;sc.mon_dwell_inflight=0;
+    const auto before=radio_invalidations;
+    for(unsigned event:{WMI_SCAN_EVENT_PREEMPTED,WMI_SCAN_EVENT_BSS_CHANNEL,WMI_SCAN_EVENT_FOREIGN_CHAN_EXIT}) {
+        qwz_mon_dwell_event(&sc,event,5180,0);
+        assert(sc.mon_radio_roc_busy && radio_invalidations==before);
+    }
+    qwz_mon_dwell_event(&sc,WMI_SCAN_EVENT_COMPLETED,5180,0);
+    assert(!sc.mon_radio_roc_busy && radio_invalidations==before+1);
+    qwz_mon_dwell_event(&sc,WMI_SCAN_EVENT_COMPLETED,5180,0);
+    assert(radio_invalidations==before+1); // duplicate terminal event doesn't rearm the controller
+    for(unsigned event:{WMI_SCAN_EVENT_DEQUEUED,WMI_SCAN_EVENT_START_FAILED}) {
+        sc.mon_radio_roc_busy=1;qwz_mon_dwell_event(&sc,event,5180,0);
+        assert(!sc.mon_radio_roc_busy);
+    }
     assert(live_alloc==0);
     puts("ok: native listener identity, transmit admission, ROC events and scan ownership");
 }

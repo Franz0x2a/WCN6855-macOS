@@ -73,6 +73,10 @@
 
 #include <net80211/ieee80211_var.h>
 #include <net80211/ieee80211_priv.h>
+#include <crypto/sha1.h>
+#include <crypto/hmac.h>
+#include <crypto/sha2.h>
+#include "qwz_log.h"	/* WPA3: the SAE evidence lines, metadata only (never a scalar, element, key or password) */
 
 int	ieee80211_mgmt_output(struct _ifnet *, struct ieee80211_node *,
 	    mbuf_t, int);
@@ -80,6 +84,10 @@ int	ieee80211_can_use_ampdu(struct ieee80211com *,
 	    struct ieee80211_node *);
 u_int8_t *ieee80211_add_rsn_body(u_int8_t *, struct ieee80211com *,
 	    const struct ieee80211_node *, int);
+u_int8_t *ieee80211_add_sae_commit(u_int8_t *, const struct ieee80211_node *);
+uint8_t *ieee80211_add_vhtcaps_ext(uint8_t *, struct ieee80211com *, uint32_t);
+uint8_t *ieee80211_add_hecaps_ext(uint8_t *, struct ieee80211com *, int);
+u_int8_t *ieee80211_add_sae_confirm(u_int8_t *, struct ieee80211_node *);
 mbuf_t ieee80211_getmgmt(int, int, u_int);
 mbuf_t ieee80211_get_probe_req(struct ieee80211com *,
 	    struct ieee80211_node *);
@@ -223,10 +231,14 @@ ieee80211_mgmt_output(struct _ifnet *ifp, struct ieee80211_node *ni,
         IEEE80211_ADDR_COPY(wh->i_addr3, ni->ni_bssid);
 
         /* check if protection is required for this mgmt frame */
+        u_int8_t category = 0;
         if ((ic->ic_caps & IEEE80211_C_MFP) &&
             (type == IEEE80211_FC0_SUBTYPE_DISASSOC ||
              type == IEEE80211_FC0_SUBTYPE_DEAUTH ||
-             type == IEEE80211_FC0_SUBTYPE_ACTION)) {
+             /* only robust action categories are protected */
+             (type == IEEE80211_FC0_SUBTYPE_ACTION &&
+              (mbuf_copydata(m, sizeof(*wh), 1, &category) != 0 ||
+               ieee80211_action_is_robust(category))))) {
             /*
              * Hack: we should not set the Protected bit in outgoing
              * group management frames, however it is used as an
@@ -1078,6 +1090,12 @@ ieee80211_add_rsn_body(u_int8_t *frm, struct ieee80211com *ic,
         *frm++ = 6;
         count++;
     }
+    if (!wpa && (ni->ni_rsnakms & IEEE80211_AKM_SAE)) {
+        /* WPA3-Personal uses the SAE AKM suite (8). */
+        memcpy(frm, oui, 3); frm += 3;
+        *frm++ = 8;
+        count++;
+    }
     /* write AKM Suite List Count field */
     LE_WRITE_2(pcount, count);
 
@@ -1089,7 +1107,13 @@ ieee80211_add_rsn_body(u_int8_t *frm, struct ieee80211com *ic,
         IEEE80211_RSNCAP_GTKSA_RCNT_MASK));
     if (ic->ic_caps & IEEE80211_C_MFP) {
         rsncaps |= IEEE80211_RSNCAP_MFPC;
-        if (ic->ic_flags & IEEE80211_F_MFPR)
+        /*
+         * SAE requires PMF, so mark it as required for an SAE join even
+         * though F_MFPR is not set globally (that would also force PMF on
+         * plain WPA2 networks).
+         */
+        if ((ic->ic_flags & IEEE80211_F_MFPR) ||
+            (ni->ni_rsnakms & IEEE80211_AKM_SAE))
             rsncaps |= IEEE80211_RSNCAP_MFPR;
     }
     if (ic->ic_flags & IEEE80211_F_PBAR)
@@ -1159,6 +1183,69 @@ ieee80211_add_wpa(u_int8_t *frm, struct ieee80211com *ic,
     /* write length field */
     *plen = frm - plen - 1;
     return frm;
+}
+
+/*
+ * Add the variable part of an SAE commit frame (802.11-2020 9.6.4.2):
+ * the group id, then the scalar and the point.  H2E peers append the
+ * anti-clogging token as an element extension; H&P peers embed it after
+ * the group id instead.  We only generate H2E commits ourselves but must
+ * reproduce a received token verbatim when retrying.
+ */
+u_int8_t *
+ieee80211_add_sae_commit(u_int8_t *frm, const struct ieee80211_node *ni)
+{
+	LE_WRITE_2(frm, IEEE80211_SAE_CURVE_ID_P256);
+	frm += 2;
+	if (ni->ni_sae.sae_token_len != 0 && ni->ni_sae.sae_h2e == 0) {
+		memcpy(frm, ni->ni_sae.sae_token, ni->ni_sae.sae_token_len);
+		frm += ni->ni_sae.sae_token_len;
+	}
+	memcpy(frm, ni->ni_sae.sae_scalar, sizeof(ni->ni_sae.sae_scalar));
+	frm += sizeof(ni->ni_sae.sae_scalar);
+	memcpy(frm, ni->ni_sae.sae_element_x, sizeof(ni->ni_sae.sae_element_x));
+	frm += sizeof(ni->ni_sae.sae_element_x);
+	memcpy(frm, ni->ni_sae.sae_element_y, sizeof(ni->ni_sae.sae_element_y));
+	frm += sizeof(ni->ni_sae.sae_element_y);
+	if (ni->ni_sae.sae_token_len != 0 && ni->ni_sae.sae_h2e) {
+		*frm++ = IEEE80211_ELEMID_EXTENSION;
+		*frm++ = ni->ni_sae.sae_token_len + 1;
+		*frm++ = IEEE80211_EID_EXT_ANTI_CLOGGING_TOKEN;
+		memcpy(frm, ni->ni_sae.sae_token, ni->ni_sae.sae_token_len);
+		frm += ni->ni_sae.sae_token_len;
+	}
+	return frm;
+}
+
+/*
+ * Add the variable part of an SAE confirm frame: send-confirm followed by
+ * the confirm hash over both commit elements.
+ */
+u_int8_t *
+ieee80211_add_sae_confirm(u_int8_t *frm, struct ieee80211_node *ni)
+{
+	HMAC_SHA256_CTX ctx;
+
+	if (ni->ni_sae.sae_send_confirm < 0xffff)
+		ni->ni_sae.sae_send_confirm++;
+	HMAC_SHA256_Init(&ctx, ni->ni_sae.sae_kck, sizeof(ni->ni_sae.sae_kck));
+	LE_WRITE_2(frm, ni->ni_sae.sae_send_confirm);
+	HMAC_SHA256_Update(&ctx, frm, 2);
+	frm += 2;
+	HMAC_SHA256_Update(&ctx, ni->ni_sae.sae_scalar,
+	    sizeof(ni->ni_sae.sae_scalar));
+	HMAC_SHA256_Update(&ctx, ni->ni_sae.sae_element_x,
+	    sizeof(ni->ni_sae.sae_element_x));
+	HMAC_SHA256_Update(&ctx, ni->ni_sae.sae_element_y,
+	    sizeof(ni->ni_sae.sae_element_y));
+	HMAC_SHA256_Update(&ctx, ni->ni_sae.sae_peer_scalar,
+	    sizeof(ni->ni_sae.sae_peer_scalar));
+	HMAC_SHA256_Update(&ctx, ni->ni_sae.sae_peer_element_x,
+	    sizeof(ni->ni_sae.sae_peer_element_x));
+	HMAC_SHA256_Update(&ctx, ni->ni_sae.sae_peer_element_y,
+	    sizeof(ni->ni_sae.sae_peer_element_y));
+	HMAC_SHA256_Final(frm, &ctx);
+	return frm + SHA256_DIGEST_LENGTH;
 }
 
 /*
@@ -1253,10 +1340,21 @@ ieee80211_add_htcaps(uint8_t *frm, struct ieee80211com *ic)
 uint8_t *
 ieee80211_add_vhtcaps(uint8_t *frm, struct ieee80211com *ic)
 {
+    return ieee80211_add_vhtcaps_ext(frm, ic, 0);
+}
+
+/*
+ * macOS (WCN7850, 160 MHz): the VHT Capabilities element with extra capability bits. The association request of a
+ * join that runs HE on a 160 MHz channel adds ic_vhtcaps_he160 (160 MHz and its short guard interval), so that
+ * the VHT and HE elements agree; every other frame carries ic_vhtcaps alone, as before.
+ */
+uint8_t *
+ieee80211_add_vhtcaps_ext(uint8_t *frm, struct ieee80211com *ic, uint32_t extra)
+{
     *frm++ = IEEE80211_ELEMID_VHT_CAP;
     *frm++ = sizeof(struct ieee80211_ie_vhtcap) - 2;
     /* 32-bit VHT capability */
-    LE_WRITE_4(frm, ic->ic_vhtcaps); frm += 4;
+    LE_WRITE_4(frm, ic->ic_vhtcaps | extra); frm += 4;
     /* suppmcs */
     LE_WRITE_2(frm, ic->ic_vht_rx_mcs_map); frm += 2;
     LE_WRITE_2(frm, ic->ic_vht_rx_highest); frm += 2;
@@ -1268,15 +1366,28 @@ ieee80211_add_vhtcaps(uint8_t *frm, struct ieee80211com *ic)
 uint8_t *
 ieee80211_add_hecaps(uint8_t *frm, struct ieee80211com *ic)
 {
+    return ieee80211_add_hecaps_ext(frm, ic, 1);
+}
+
+/*
+ * macOS (WCN7850, 160 MHz): the HE Capabilities element; with160 == 0 leaves 160 MHz out of it (the channel width
+ * bit and the 160 MHz rate maps) whatever ic_he_cap_elem holds. An association request offers 160 MHz only when
+ * the join runs on the BSS's 160 MHz channel: an AP told otherwise could send frames the 80 MHz vdev cannot hear.
+ */
+uint8_t *
+ieee80211_add_hecaps_ext(uint8_t *frm, struct ieee80211com *ic, int with160)
+{
     uint8_t *start = frm;
     *frm++ = IEEE80211_ELEMID_EXTENSION;
     frm++;
     *frm++ = IEEE80211_ELEMID_EXT_HE_CAPABILITY;
     memcpy(frm, &ic->ic_he_cap_elem, sizeof(ic->ic_he_cap_elem));
+    if (!with160)
+        ((struct ieee80211_he_cap_elem *)frm)->phy_cap_info[0] &= ~IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
     frm += sizeof(ic->ic_he_cap_elem);
     memcpy(frm, &ic->ic_he_mcs_nss_supp.rx_mcs_80, 4);
     frm += 4;
-    if (ic->ic_he_cap_elem.phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) {
+    if (with160 && (ic->ic_he_cap_elem.phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G)) {
         memcpy(frm, &ic->ic_he_mcs_nss_supp.rx_mcs_160, 4);
         frm += 4;
     }
@@ -1481,27 +1592,138 @@ ieee80211_get_auth(struct ieee80211com *ic, struct ieee80211_node *ni,
 {
 	mbuf_t m;
     u_int8_t *frm;
-    u_int16_t algo = IEEE80211_AUTH_ALG_OPEN;
+	u_int16_t alg = IEEE80211_AUTH_ALG_OPEN;
+	int sae_commit = 0, sae_confirm = 0;
+	size_t sae_len = 0;
+	u_int8_t scalar[IEEE80211_SAE_MAX_ECC_PRIME_LEN] = {0};
+	u_int8_t element_x[IEEE80211_SAE_MAX_ECC_PRIME_LEN] = {0};
+	u_int8_t element_y[IEEE80211_SAE_MAX_ECC_PRIME_LEN] = {0};
+	u_int8_t rand[IEEE80211_SAE_MAX_ECC_PRIME_LEN] = {0};
+	u_int8_t k[IEEE80211_SAE_MAX_ECC_PRIME_LEN] = {0};
+	u_int8_t kck[IEEE80211_SAE_MAX_ECC_PRIME_LEN] = {0};
+	u_int8_t pmk[IEEE80211_PMK_LEN] = {0};
+	u_int8_t pmkid[IEEE80211_PMKID_LEN] = {0};
 
-    /* Use SAE algorithm if the node's AKM includes SAE */
-    if (ni->ni_rsnakms & (IEEE80211_AKM_SAE | IEEE80211_AKM_FT_SAE))
-        algo = IEEE80211_AUTH_ALG_SAE;
+	/*
+	 * SAE auth frames replace the open/shared sequence with a commit
+	 * then a confirm.  Nothing here runs unless the -itlwmwpa3 boot
+	 * argument turned WPA3 on for this interface.
+	 */
+	if (ieee80211_node_allow_wpa3(ic, ni) && status == IEEE80211_STATUS_SUCCESS) {
+		if (!ic->ic_sae_pwe_valid ||
+		    (ic->ic_xflags & IEEE80211_F_SAE_PWE) == 0 ||
+		    !ieee80211_sae_auth_current(ic, ni))
+			return NULL;
+		if (seq == IEEE80211_AUTH_OPEN_REQUEST &&
+		    ni->ni_sae.sae_state == SAE_STATE_NOTHING) {
+			if (ieee80211_sae_derive_commit_elem(scalar, element_x,
+			    element_y, rand, ic->ic_sae_pwe) != 0)
+				goto sae_error;
+			sae_commit = 1;
+		} else if (seq == IEEE80211_AUTH_OPEN_REQUEST &&
+		    ni->ni_sae.sae_state == SAE_STATE_COMMITTED) {
+			/* Retransmit the commit without re-deriving it. */
+			sae_commit = 2;
+		} else if (seq == IEEE80211_AUTH_OPEN_RESPONSE &&
+		    ni->ni_sae.sae_state ==
+		    (SAE_EVENT_COMMIT_SENT | SAE_EVENT_PEER_COMMIT_RECEIVED)) {
+			if (ieee80211_sae_derive_shared_secret(k,
+			    ni->ni_sae.sae_peer_scalar,
+			    ni->ni_sae.sae_peer_element_x,
+			    ni->ni_sae.sae_peer_element_y, ic->ic_sae_pwe,
+			    ni->ni_sae.sae_rand) != IEEE80211_STATUS_SUCCESS ||
+			    ieee80211_sae_derive_secret_keys(kck, pmk, pmkid, k,
+			    ni->ni_sae.sae_scalar,
+			    ni->ni_sae.sae_peer_scalar) != 0)
+				goto sae_error;
+			sae_confirm = 1;
+		} else if (seq == IEEE80211_AUTH_OPEN_RESPONSE &&
+		    ni->ni_sae.sae_state == SAE_STATE_CONFIRMED) {
+			sae_confirm = 2;
+		} else {
+			goto sae_error;
+		}
+		alg = IEEE80211_AUTH_ALG_SAE;
+	}
 
-    /* SAE commit/confirm data is appended by the caller via ic_sae_tx.
-     * The base auth frame is just the 6-byte header. */
-    mbuf_gethdr(MBUF_DONTWAIT, MT_DATA, &m);
-    if (m == NULL)
-        return NULL;
-    mbuf_align_32(m, 2 * 3);
-    mbuf_pkthdr_setlen(m, 2 * 3);
-    mbuf_setlen(m, 2 * 3);
+	if (sae_commit) {
+		status = ni->ni_sae.sae_h2e ?
+		    IEEE80211_STATUS_H2E : IEEE80211_STATUS_SUCCESS;
+		sae_len = 2 + sizeof(scalar) + sizeof(element_x) + sizeof(element_y);
+		if (ni->ni_sae.sae_token_len != 0)
+			sae_len += ni->ni_sae.sae_token_len +
+			    (ni->ni_sae.sae_h2e ? 3 : 0);
+	} else if (sae_confirm) {
+		sae_len = 2 + SHA256_DIGEST_LENGTH;
+	}
+
+	if (sae_len != 0) {
+		m = ieee80211_getmgmt(MBUF_DONTWAIT, MT_DATA, 2 * 3 + sae_len);
+		if (m == NULL)
+			goto sae_error;
+		mbuf_pkthdr_setlen(m, 2 * 3 + sae_len);
+		mbuf_setlen(m, 2 * 3 + sae_len);
+	} else {
+		mbuf_gethdr(MBUF_DONTWAIT, MT_DATA, &m);
+		if (m == NULL)
+			return NULL;
+		mbuf_align_32(m, 2 * 3);
+		mbuf_pkthdr_setlen(m, 2 * 3);
+		mbuf_setlen(m, 2 * 3);
+	}
 
     frm = mtod(m, u_int8_t *);
-    LE_WRITE_2(frm, algo); frm += 2;
+    LE_WRITE_2(frm, alg); frm += 2;
     LE_WRITE_2(frm, seq); frm += 2;
     LE_WRITE_2(frm, status);
 
+	if (sae_commit) {
+		frm += 2;
+		if (sae_commit == 1) {
+			memcpy(ni->ni_sae.sae_scalar, scalar, sizeof(scalar));
+			memcpy(ni->ni_sae.sae_element_x, element_x, sizeof(element_x));
+			memcpy(ni->ni_sae.sae_element_y, element_y, sizeof(element_y));
+			memcpy(ni->ni_sae.sae_rand, rand, sizeof(rand));
+			/* These elements belong to this transmitter address only. */
+			IEEE80211_ADDR_COPY(ni->ni_sae.sae_ownaddr, ic->ic_myaddr);
+			ni->ni_sae.sae_state |= SAE_EVENT_COMMIT_SENT;
+		}
+		frm = ieee80211_add_sae_commit(frm, ni);
+		qwz_log("airport: sae: tx commit%s (%s, status %u, anti-clogging token %u bytes)\n", sae_commit == 2 ? " again" : "",
+		    ni->ni_sae.sae_h2e ? "hash-to-element" : "hunting-and-pecking", (unsigned)status, (unsigned)ni->ni_sae.sae_token_len);
+	} else if (sae_confirm) {
+		frm += 2;
+		if (sae_confirm == 1) {
+			memcpy(ni->ni_sae.sae_kck, kck, sizeof(kck));
+			memcpy(ni->ni_sae.sae_pmk, pmk, sizeof(pmk));
+			memcpy(ni->ni_sae.sae_pmkid, pmkid, sizeof(pmkid));
+			ni->ni_sae.sae_state |= SAE_EVENT_CONFIRM_SENT;
+		}
+		frm = ieee80211_add_sae_confirm(frm, ni);
+		qwz_log("airport: sae: tx confirm%s (send-confirm %u)\n", sae_confirm == 2 ? " again" : "", (unsigned)ni->ni_sae.sae_send_confirm);
+	}
+
+	explicit_bzero(scalar, sizeof(scalar));
+	explicit_bzero(element_x, sizeof(element_x));
+	explicit_bzero(element_y, sizeof(element_y));
+	explicit_bzero(rand, sizeof(rand));
+	explicit_bzero(k, sizeof(k));
+	explicit_bzero(kck, sizeof(kck));
+	explicit_bzero(pmk, sizeof(pmk));
+	explicit_bzero(pmkid, sizeof(pmkid));
 	return m;
+
+sae_error:
+	qwz_log("airport: sae: no authentication frame built (seq %u, exchange state 0x%x)\n", (unsigned)seq, (unsigned)ni->ni_sae.sae_state);
+	explicit_bzero(scalar, sizeof(scalar));
+	explicit_bzero(element_x, sizeof(element_x));
+	explicit_bzero(element_y, sizeof(element_y));
+	explicit_bzero(rand, sizeof(rand));
+	explicit_bzero(k, sizeof(k));
+	explicit_bzero(kck, sizeof(kck));
+	explicit_bzero(pmk, sizeof(pmk));
+	explicit_bzero(pmkid, sizeof(pmkid));
+	return NULL;
 }
 
 /*-
@@ -1558,6 +1780,11 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 	    (((ic->ic_flags & IEEE80211_F_RSNON) &&
 	      (ni->ni_rsnprotos & IEEE80211_PROTO_RSN)) ?
 		2 + IEEE80211_RSNIE_MAXLEN : 0) +
+	    /* RSNXE is mandatory alongside the RSN IE when SAE is offered. */
+	    ((ic->ic_flags & IEEE80211_F_RSNON) &&
+	      (ni->ni_rsnakms & IEEE80211_AKM_SAE) &&
+	      (ni->ni_rsnxecaps & IEEE80211_RSNXECAP_H2E) ?
+		2 + IEEE80211_RSNXEIE_MAXLEN : 0) +
 	    ((ni->ni_flags & IEEE80211_NODE_QOS) ? 2 + 1 : 0) +
 	    (((ic->ic_flags & IEEE80211_F_RSNON) &&
 	      (ni->ni_rsnprotos & IEEE80211_PROTO_WPA)) ?
@@ -1598,6 +1825,15 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 #endif
 		frm = ieee80211_add_rsn(frm, ic, ni);
 	}
+	/*
+	 * SAE-capable APs expect the RSNXE right after the RSN IE.  We only
+	 * ever advertise H2E, so there is a single possible element; toward an
+	 * AP without hash-to-element (hunting-and-pecking) there is none.
+	 */
+	if ((ic->ic_flags & IEEE80211_F_RSNON) &&
+	    (ni->ni_rsnakms & IEEE80211_AKM_SAE) &&
+	    (ni->ni_rsnxecaps & IEEE80211_RSNXECAP_H2E))
+		frm = ieee80211_add_rsnxe_h2e(frm);
 	if (ni->ni_flags & IEEE80211_NODE_QOS)
 		frm = ieee80211_add_qos_capability(frm, ic);
 	if ((ic->ic_flags & IEEE80211_F_RSNON) &&
@@ -1616,12 +1852,17 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 		frm = ieee80211_add_wme_info(frm, ic);
 	}
     
-    if (ic->ic_flags & IEEE80211_F_VHTON)
-        frm = ieee80211_add_vhtcaps(frm, ic);
-    
+    /*
+     * macOS (WCN7850, 160 MHz): ni_he160_cf is set when the driver started the vdev on the BSS's 160 MHz channel
+     * for an HE association. Only then do the VHT and HE elements offer 160 MHz.
+     */
     ni->ni_he_requested = ieee80211_he_supported(ic, ni);
+    const int he160 = ni->ni_he_requested && ni->ni_he160_cf != 0;
+    if (ic->ic_flags & IEEE80211_F_VHTON)
+        frm = ieee80211_add_vhtcaps_ext(frm, ic, he160 ? ic->ic_vhtcaps_he160 : 0);
+
     if (ni->ni_he_requested)
-        frm = ieee80211_add_hecaps(frm, ic);
+        frm = ieee80211_add_hecaps_ext(frm, ic, he160);
 
     size_t l = frm - mtod(m, u_int8_t *);
     mbuf_pkthdr_setlen(m, l);

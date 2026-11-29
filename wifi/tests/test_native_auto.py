@@ -48,7 +48,7 @@ struct qwz_softc {
     ieee80211com sc_ic;
     struct {int is_up=0,is_started=0;} sc_vif;
     int mon_native_auto=0,mon_native_manual=0,mon_native_owned=0;
-    int mon_native_preferred_channel=0;
+    int mon_native_preferred_channel=0,mon_native_preferred_user=0;
     int sc_awdl_addr_valid=0,attached=0,mon_active=0,mon_coex=0,mon_coex_setup=0,mon_coex_task_why=0;
     uint64_t mon_native_next_ns=0,mon_native_pause_until_ns=0;
     struct {int state=0;} scan;
@@ -58,10 +58,15 @@ struct qwz_softc {
 };
 using qwz_mon_native_rx_fn=void(*)();
 static qwz_softc *qwz_mon_sc;
+static void qwz_mon_radio_rx_tick(qwz_softc *) {} // Independently exercised by test_qualcomm_radio_backend.py.
 static qwz_mon_native_rx_fn qwz_mon_native_rx;
 static void *qwz_mon_native_rx_arg;
 static const char *qwz_mon_native_state="disabled";
 static int qwz_moncoex,qwz_moncoexmcc,qwz_moncoexjoin,qwz_moncoexquota,qwz_moncoexfilter,qwz_moncoexdwell,qwz_moncoexrest,qwz_moncoexdwellflags;
+static int qwz_nativesamechan,qwz_moncoexmode=7;  // W6: 7 = never written by the code under test
+static int ieee80211_chan2ieee(ieee80211com *,const ieee80211_channel *c) {
+    return c->ic_freq==2437?6:c->ic_freq>=5000?int((c->ic_freq-5000)/5):0;
+}
 static uint32_t qwz_mon_flags;
 static uint64_t now=10000000000ULL;
 static uint64_t getnsecuptime() {return now;}
@@ -92,7 +97,7 @@ static int rw_enter_write(rwlock *l) {if(l->held)return EBUSY;l->held=1;return 0
 
 names = ["qwz_mon_set_native_rx", "qwz_mon_native_auto_enable", "qwz_mon_native_auto_state",
          "qwz_mon_native_set_preferred_channel", "qwz_mon_native_preferred_channel",
-         "qwz_mon_native_auto_allowed", "qwz_mon_native_auto_channel", "qwz_mon_native_auto_tick",
+         "qwz_mon_native_auto_allowed", "qwz_mon_native_same_channel", "qwz_mon_native_auto_channel", "qwz_mon_native_auto_tick",
          "qwz_mon_native_auto_start", "qwz_mon_gated", "qwz_mon_native_pause"]
 main = r'''
 int main() {
@@ -246,7 +251,66 @@ int main() {
     boot.unavailable=0;
     qwz_mon_set_native_rx(rx,&boot);qwz_mon_native_auto_enable(1);
     qwz_mon_native_auto_start(&boot);assert(chosen==149 && boot.mon_native_owned);
-    puts("ok: automatic start waits for Wi-Fi, uses deferred work, respects manual stop and channel availability, cancels safely");
+    // W6, debug.qwz.nativesamechan: the station's own channel when that is 44 or 149, and the cell's form with it.
+    assert(qwz_moncoexmode==7);  // nothing above may have written the form: every start so far was a visited cell
+    qwz_softc same;qwz_mon_sc=&same;
+    same.attached=same.sc_vif.is_up=same.sc_vif.is_started=same.sc_awdl_addr_valid=1;
+    same.sc_ic.ic_state=IEEE80211_S_RUN;
+    ieee80211_channel on44{5220,0},on36{5180,0},on149{5745,0};
+    ieee80211_node sameBss{&on44};sameBss.ni_rsnprotos=0;same.sc_ic.ic_bss=&sameBss;
+    for(unsigned ch:preferredChannels) {
+        same.sc_ic.ic_channels[ch]={ch==6?2437U:ch==44?5220U:5745U,0};
+        same.sc_ic.ic_chan_active[ch/8]|=1U<<(ch%8);
+    }
+    qwz_mon_set_native_rx(rx,&same);qwz_mon_native_auto_enable(1);start_result=0;
+    qwz_mon_native_auto_start(&same);
+    assert(chosen==149 && same.mon_active && qwz_moncoexmode==7);  // switch 0: exactly as before
+    qwz_mon_stop(&same);qwz_nativesamechan=1;
+    qwz_mon_native_auto_start(&same);
+    assert(chosen==44 && same.mon_active && qwz_moncoexmode==1 && qwz_moncoexmcc==1);  // 20 MHz cell on the station's channel
+    qwz_mon_stop(&same);qwz_nativesamechan=2;qwz_moncoexmode=7;
+    qwz_mon_native_auto_start(&same);
+    assert(chosen==44 && qwz_moncoexmode==0);  // the station's channel setting
+    qwz_mon_stop(&same);qwz_nativesamechan=1;qwz_moncoexmode=7;sameBss.ni_chan=&on36;
+    same.sc_ic.ic_channels[36]={5180,0};same.sc_ic.ic_chan_active[36/8]|=1U<<(36%8);  // an allowed, active channel all the same
+    qwz_mon_native_auto_start(&same);
+    assert(chosen==149 && qwz_moncoexmode==7);  // not a channel AirDrop devices meet on: the visited cell, form untouched
+    qwz_mon_stop(&same);sameBss.ni_chan=&on149;
+    qwz_mon_native_auto_start(&same);
+    assert(chosen==149 && qwz_moncoexmode==1);  // the station itself on 149
+    qwz_mon_stop(&same);qwz_moncoexmode=7;sameBss.ni_chan=&on44;
+    same.sc_ic.ic_channels[44].ic_flags=IEEE80211_CHAN_DFS;
+    qwz_mon_native_auto_start(&same);
+    assert(chosen==149 && qwz_moncoexmode==7);  // the firmware's table forbids starting there
+    qwz_mon_stop(&same);same.sc_ic.ic_channels[44].ic_flags=0;
+    same.sc_ic.ic_chan_active[44/8]&=uint8_t(~(1U<<(44%8)));
+    qwz_mon_native_auto_start(&same);
+    assert(chosen==149 && qwz_moncoexmode==7);  // not an active channel
+    qwz_mon_stop(&same);same.sc_ic.ic_chan_active[44/8]|=1U<<(44%8);
+    // The kext's property list names 149 as the default channel (QwzAWDLPreferredChannel): that is not a choice made
+    // while running, and the switch outranks it. Without the switch it is used as before.
+    assert(qwz_mon_native_set_preferred_channel(149)==0 && !same.mon_native_preferred_user);
+    qwz_mon_native_auto_start(&same);
+    assert(chosen==44 && qwz_moncoexmode==1);
+    qwz_mon_stop(&same);qwz_nativesamechan=0;qwz_moncoexmode=7;
+    qwz_mon_native_auto_start(&same);
+    assert(chosen==149 && qwz_moncoexmode==7);
+    // A channel chosen by hand (debug.qwz.mon) comes first, keeps the form set by hand, and stays chosen across restarts.
+    qwz_mon_stop(&same);qwz_nativesamechan=1;
+    int byHand=-1;
+    qwz_mon_gated(nullptr,(void*)(intptr_t)149,&byHand,(void*)1,nullptr);
+    assert(byHand==0 && chosen==149 && same.mon_native_preferred_user && same.mon_native_preferred_channel==149 && qwz_moncoexmode==7);
+    qwz_mon_stop(&same);
+    qwz_mon_native_auto_start(&same);
+    assert(chosen==149 && qwz_moncoexmode==7);
+    // Stopping by hand (channel 0) ends that choice; the next automatic start (after a new registration) follows the switch again.
+    qwz_mon_gated(nullptr,nullptr,&byHand,(void*)1,nullptr);
+    assert(!same.mon_native_preferred_user && !same.mon_native_preferred_channel && same.mon_native_manual);
+    qwz_mon_native_auto_enable(1);
+    qwz_mon_native_auto_start(&same);
+    assert(chosen==44 && qwz_moncoexmode==1);
+    qwz_nativesamechan=0;
+    puts("ok: automatic start waits for Wi-Fi, uses deferred work, respects manual stop and channel availability, cancels safely, and takes the station's own channel only when asked");
 }
 '''
 with tempfile.TemporaryDirectory(prefix="qwz-native-auto-") as directory:

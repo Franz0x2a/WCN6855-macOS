@@ -12,6 +12,10 @@ Distributed as a whole under **GPL-2.0-or-later**: [`wifi/LICENSE`](wifi/LICENSE
 | `itl80211/`, `include/`, `controller/` | itlwm, with OpenBSD net80211 | GPL-2.0-or-later; BSD, ISC |
 | `airport/` | The AirportItlwm layer, and this project's work | GPL-2.0-or-later |
 | `airport/awdlnative/` and the files its `NOTICE` lists | ForbiddenItlwm | GPL-2.0, see [`wifi/airport/awdlnative/NOTICE`](wifi/airport/awdlnative/NOTICE) |
+| The WPA3-Personal (SAE) changes in `itl80211/openbsd/net80211/` and `airport/WCL/`, `tests/wcl_sae.cpp`, `tests/wcl_transition.cpp` | ForbiddenItlwm 0.7.0-alpha.4 (pull request 82 by ann0see, and later fixes) | GPL-2.0, see [`wifi/UPSTREAM.md`](wifi/UPSTREAM.md) |
+| `itl80211/openbsd/net80211/ieee80211_sae.c` | OpenBSD (Stefan Sperling), through ForbiddenItlwm | ISC |
+| `itl80211/openbsd/crypto/i31.c`, `i31.h`, `ec_p256_m31.c`, `ec_p256_m31.h` | BearSSL (Thomas Pornin), through OpenBSD and ForbiddenItlwm | MIT |
+| `sae/` | This project | GPL-2.0-or-later |
 | Everything else | razvanccr and this project | GPL-2.0-or-later |
 
 The revisions the upstream files were taken from are in [`wifi/UPSTREAM.md`](wifi/UPSTREAM.md).

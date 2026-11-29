@@ -434,15 +434,22 @@ public:
     static void awdlNativeTimerFired(OSObject *owner, IOTimerEventSource *sender);
     static int awdlNativeRadioPlan(void *arg, uint32_t *delayUS, uint32_t *runUS);  // AL (aligned visits), qwz_mon_set_native_plan
     int awdlNativePlanVisit(uint32_t *delayUS, uint32_t *runUS);
+    void awdlNativeSequenceEvidence(const uint8_t *address, uint8_t chan);  // W6 (evidence): a device's channel sequence, when first heard and when it changes
     IOTimerEventSource *awdlNativeTimer;
     uint8_t *awdlNativeScratch;
     uint64_t awdlNativeLastSyncUS, awdlNativeLastDataUS, awdlNativeLastPublishUS;
+    int awdlNativeDataActivePublished;  /* W4: the last value published as QwzAWDLDataActive, -1 = none yet */
     uint64_t awdlNativeLastRxBytes, awdlNativeLastAckedBytes;
     int awdlNativeRssiFallback;		/* itlawdlrssi=N (dBm) stands in when the capture path has no RSSI; default -60 */
 #if defined(ITL_AWDL_NATIVE)
     ItlAWDL::NativePeerTiming awdlNativePeerTiming;
     bool awdlNativePeerTimingEnabled;
     int awdlNativeTimingCell;
+    struct {  /* W6 (evidence): what awdlNativeSequenceEvidence last showed for the device in the same slot of awdlNativePeerTiming.peers */
+        uint8_t address[6], channels[16], channel;
+        bool valid;
+        uint64_t loggedUS;
+    } awdlNativeSeqSeen[ItlAWDL::NativePeerTiming::kPeers];
 #endif
     struct {
         uint64_t timerTicks, cellTimerTicks;

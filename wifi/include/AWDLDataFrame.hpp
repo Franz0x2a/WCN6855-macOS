@@ -22,7 +22,8 @@ inline BuildResult copyDataEthernet(const DataFrameView &p,uint8_t *out,size_t c
 // Input excludes radiotap. FCS presence is explicit; bytes are never modified.
 // Protected, fragmented, four-address, HT-control and aggregated frames remain
 // unsupported. A valid result is framing evidence, not an authorized peer.
-inline ParseResult parseDataFrame(const uint8_t *f,size_t captured,bool includesFCS,DataFrameView *out) {
+inline ParseResult parseDataFrame(const uint8_t *f,size_t captured,bool includesFCS,DataFrameView *out,
+                                 bool strictTiming = false) {
     if (!f || !out || captured < (includesFCS?28U:24U)) return ParseResult::Malformed;
     const size_t length=captured-(includesFCS?4:0);
     if(f[0]!=0x08 && f[0]!=0x88) return ParseResult::NotAWDL;
@@ -36,7 +37,7 @@ inline ParseResult parseDataFrame(const uint8_t *f,size_t captured,bool includes
     if(length<header) return ParseResult::Malformed;
     if(header==26 && (f[24]&0x80)) return ParseResult::Unsupported;
     IPv6PayloadView ip;
-    const auto result=parseIPv6DataPayload(f+header,length-header,&ip);
+    const auto result=parseIPv6DataPayload(f+header,length-header,&ip,strictTiming);
     if(result!=ParseResult::Valid) return result;
     *out={ip,f+10,f+4,uint16_t(read16(f+22)>>4)};
     return ParseResult::Valid;

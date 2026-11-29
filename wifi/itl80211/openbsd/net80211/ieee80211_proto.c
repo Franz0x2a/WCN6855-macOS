@@ -68,6 +68,8 @@
 
 #include <net80211/ieee80211_var.h>
 #include <net80211/ieee80211_priv.h>
+#include <net80211/ieee80211_bw160.h>	/* macOS (WCN7850): the 160 MHz channel of a BSS */
+#include "qwz_log.h"	/* WPA3: the SAE evidence lines, metadata only (never a scalar, element, key or password) */
 
 const char * const ieee80211_mgt_subtype_name[] = {
 	"assoc_req",	"assoc_resp",	"reassoc_req",	"reassoc_resp",
@@ -860,6 +862,42 @@ ieee80211_he_supported(struct ieee80211com *ic, struct ieee80211_node *ni)
     return 1;
 }
 
+/*
+ * macOS (WCN7850, 160 MHz): the centre in MHz of the 160 MHz channel an HE association with this AP can use, or 0.
+ * Both sides must offer HE on 160 MHz with at least one stream in each direction (this station offers it only
+ * with debug.qwz.he160 on), and the AP must announce that the BSS runs 160 MHz (ieee80211_bw160.h).
+ * The driver asks before it starts the vdev and records the answer in ni_he160_cf; ieee80211_he_negotiate
+ * follows that record.
+ */
+uint16_t
+ieee80211_he_160_center(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+    uint8_t width, ccfs0, ccfs1, ccfs2;
+
+    if (!(ic->ic_he_cap_elem.phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) ||
+        !IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) || !ieee80211_he_supported(ic, ni) ||
+        !(ni->ni_he_cap_elem.phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G))
+        return 0;
+    uint16_t tx160 = ieee80211_he_mcs_intersection(
+        le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_160), le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_160));
+    uint16_t rx160 = ieee80211_he_mcs_intersection(
+        le16toh(ic->ic_he_mcs_nss_supp.rx_mcs_160), le16toh(ni->ni_he_mcs_nss_supp.tx_mcs_160));
+    if ((tx160 & 3) == 3 || (rx160 & 3) == 3)
+        return 0;
+    if (ni->ni_he_oper_params & IEEE80211_HE_OPERATION_VHT_OPER_INFO) {
+        /* the HE Operation element carries its own VHT Operation Information: it is the one HE stations follow */
+        width = ni->ni_he_optional[0];
+        ccfs0 = ni->ni_he_optional[1];
+        ccfs1 = ni->ni_he_optional[2];
+    } else {
+        width = ni->ni_vht_chanwidth;
+        ccfs0 = ni->ni_vht_chan1;
+        ccfs1 = ni->ni_vht_chan2;
+    }
+    ccfs2 = (le16toh(ni->ni_htop1) & IEEE80211_HT_OP_MODE_CCFS2_MASK) >> IEEE80211_HT_OP_MODE_CCFS2_SHIFT;
+    return ieee80211_bss_160_center_mhz(ni->ni_vhtcaps_peer, 1, width, ccfs0, ccfs1, ccfs2, ni->ni_chan->ic_freq);
+}
+
 void
 ieee80211_he_negotiate(struct ieee80211com *ic, struct ieee80211_node *ni)
 {
@@ -873,6 +911,17 @@ ieee80211_he_negotiate(struct ieee80211com *ic, struct ieee80211_node *ni)
         le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_80));
     uint16_t rx = ieee80211_he_mcs_intersection(le16toh(ic->ic_he_mcs_nss_supp.rx_mcs_80),
         le16toh(ni->ni_he_mcs_nss_supp.tx_mcs_80));
+    /*
+     * macOS (WCN7850, 160 MHz): the VHT rules above left this at 80 MHz (the negotiated VHT capabilities never
+     * hold 160 MHz). When the driver started the vdev on the BSS's 160 MHz channel and the association response
+     * still allows it, the association is 160 MHz wide.
+     */
+    if (ni->ni_he160_cf != 0 && ni->ni_chw == IEEE80211_CHAN_WIDTH_80 &&
+        ieee80211_he_160_center(ic, ni) == ni->ni_he160_cf) {
+        ni->ni_chw = IEEE80211_CHAN_WIDTH_160;
+        ni->ni_chan->ic_center_freq1 = ni->ni_he160_cf;
+        ni->ni_chan->ic_center_freq2 = 0;
+    }
     /* Start conservatively if the selected width has no common HE rates. */
     uint8_t widths = ic->ic_he_cap_elem.phy_cap_info[0] & ni->ni_he_cap_elem.phy_cap_info[0];
     bool width_ok = ni->ni_chw == IEEE80211_CHAN_WIDTH_20;
@@ -1177,6 +1226,272 @@ ieee80211_try_another_bss(struct ieee80211com *ic)
 
 	/* Triggers an AUTH->AUTH transition, avoiding another SCAN. */
 	ieee80211_node_join_bss(ic, selbs);
+}
+
+/*
+ * Tear down a failed SAE exchange and retry from scratch.  The commit
+ * elements we sent are worthless once the state machine resets because
+ * they are bound to the scalar we just discarded.
+ */
+static void
+ieee80211_auth_sae_failure(struct ieee80211com *ic,
+    struct ieee80211_node *ni, const char *why)
+{
+	/* macOS (WCN7850): the reason, as evidence; metadata only. */
+	qwz_log("airport: sae: exchange failed: %s (exchange state 0x%x, ic state %d): another AP of the network, else a new scan\n",
+	    why, (unsigned)ni->ni_sae.sae_state, (int)ic->ic_state);
+	explicit_bzero(&ni->ni_sae, sizeof(ni->ni_sae));
+	ni->ni_sae.sae_state = SAE_STATE_NOTHING;
+	ni->ni_flags &= ~(IEEE80211_NODE_PMKID | IEEE80211_NODE_PMK |
+	    IEEE80211_NODE_RXMGMTPROT | IEEE80211_NODE_TXMGMTPROT);
+	explicit_bzero(ni->ni_pmk, sizeof(ni->ni_pmk));
+	explicit_bzero(ni->ni_pmkid, sizeof(ni->ni_pmkid));
+	explicit_bzero(&ni->ni_ptk, sizeof(ni->ni_ptk));
+	ic->ic_mgt_timer = 0;
+	ic->ic_stats.is_rx_auth_fail++;
+	/*
+	 * ni is always ic_bss here.  Try another AP of the same network; only
+	 * if none was picked (ic_bss still names the failed AP) scan again, so
+	 * the scan doesn't cancel the join ieee80211_try_another_bss started.
+	 */
+	u_int8_t failed[IEEE80211_ADDR_LEN];
+	IEEE80211_ADDR_COPY(failed, ic->ic_bss->ni_macaddr);
+	ieee80211_try_another_bss(ic);
+	if (IEEE80211_ADDR_EQ(failed, ic->ic_bss->ni_macaddr))
+		ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+}
+
+/*
+ * Drive the simultaneous authentication of equals (SAE) commit/confirm
+ * exchange for a WPA3-Personal association (802.11-2020 12.4.8).
+ * Only the non-AP STA role is implemented, which is all this driver
+ * needs; the flag gate is in ieee80211_node_allow_wpa3().
+ */
+void
+ieee80211_auth_sae(struct ieee80211com *ic, const struct ieee80211_frame *wh,
+	const uint8_t *sae_data, size_t sae_len, struct ieee80211_node *ni,
+	struct ieee80211_rxinfo *rxi, u_int16_t seq, u_int16_t status)
+{
+	const uint8_t *scalar, *element_x, *element_y;
+	uint16_t peer_send_confirm;
+
+	(void)rxi;
+	{
+		/* macOS (WCN7850): every SAE frame received leaves one line (status 0 or 126 = success, 76 = token wanted, 77 = group refused). */
+		static unsigned int saeRx;
+
+		if (qwz_log_ratelimit(&saeRx, 64, 16))
+			qwz_log("airport: sae: rx %s (seq %u) status %u, %u bytes; exchange state 0x%x, ic state %d\n",
+			    seq == IEEE80211_AUTH_OPEN_REQUEST ? "commit" : seq == IEEE80211_AUTH_OPEN_RESPONSE ? "confirm" : "?",
+			    (unsigned)seq, (unsigned)status, (unsigned)sae_len, (unsigned)ni->ni_sae.sae_state, (int)ic->ic_state);
+	}
+	if (ic->ic_opmode != IEEE80211_M_STA || ni != ic->ic_bss ||
+	    !ieee80211_node_allow_wpa3(ic, ni))
+		goto discard;
+
+	if (ic->ic_state != IEEE80211_S_AUTH &&
+	    (ic->ic_state != IEEE80211_S_ASSOC ||
+	    ni->ni_sae.sae_state != SAE_STATE_ACCEPTED))
+		goto discard;
+	if (!ieee80211_sae_auth_current(ic, ni)) {
+		ieee80211_auth_sae_failure(ic, ni, "the exchange belongs to another address pair");
+		return;
+	}
+	/*
+	 * The AP may retransmit a confirm while we are already associating.
+	 * Acknowledge it silently so the handshake is not restarted.
+	 */
+	if (ic->ic_state == IEEE80211_S_ASSOC &&
+	    ni->ni_sae.sae_state == SAE_STATE_ACCEPTED &&
+	    seq == IEEE80211_AUTH_OPEN_RESPONSE &&
+	    status == IEEE80211_STATUS_SUCCESS &&
+	    sae_len >= IEEE80211_SAE_CONFIRM_MIN_LEN) {
+		peer_send_confirm = LE_READ_2(sae_data);
+		if (peer_send_confirm == ni->ni_sae.sae_peer_send_confirm &&
+		    ieee80211_sae_verify_confirm(sae_data, sae_len,
+		    ni->ni_sae.sae_kck, ni->ni_sae.sae_scalar,
+		    ni->ni_sae.sae_element_x, ni->ni_sae.sae_element_y,
+		    ni->ni_sae.sae_peer_scalar,
+		    ni->ni_sae.sae_peer_element_x,
+		    ni->ni_sae.sae_peer_element_y) == 0) {
+			return;
+		}
+	}
+	if (ic->ic_state != IEEE80211_S_AUTH)
+		goto discard;
+
+	/*
+	 * The AP did not accept our commit and asks for a retry with an
+	 * anti-clogging token.  Copy the token and resend the same commit
+	 * with it appended; never re-derive the commit here.
+	 */
+	if (seq == IEEE80211_AUTH_OPEN_REQUEST &&
+	    status == IEEE80211_STATUS_ANTI_CLOGGING_TOKEN_REQ &&
+	    ni->ni_sae.sae_state == SAE_STATE_COMMITTED) {
+		const uint8_t *token;
+		size_t token_len;
+
+		if (sae_len < 2 || LE_READ_2(sae_data) !=
+		    IEEE80211_SAE_CURVE_ID_P256)
+			goto token_failure;
+		token = sae_data + 2;
+		token_len = sae_len - 2;
+		if (ni->ni_sae.sae_h2e) {
+			if (token_len < 3 || token[0] != IEEE80211_ELEMID_EXTENSION ||
+			    token[1] < 2 || (size_t)token[1] + 2 > token_len ||
+			    token[2] != IEEE80211_EID_EXT_ANTI_CLOGGING_TOKEN)
+				goto token_failure;
+			token_len = token[1] - 1;
+			if (token_len > IEEE80211_SAE_H2E_TOKEN_MAX_LEN)
+				goto token_failure;
+			token += 3;
+		} else if (token_len == 0) {
+			goto token_failure;
+		}
+		if (token_len > sizeof(ni->ni_sae.sae_token))
+			goto token_failure;
+		explicit_bzero(ni->ni_sae.sae_token,
+		    sizeof(ni->ni_sae.sae_token));
+		memcpy(ni->ni_sae.sae_token, token, token_len);
+		ni->ni_sae.sae_token_len = token_len;
+		ic->ic_mgt_timer = 0;
+		if (ieee80211_send_mgmt(ic, ni, IEEE80211_FC0_SUBTYPE_AUTH,
+		    IEEE80211_AUTH_OPEN_REQUEST, 0) != 0) {
+			ieee80211_auth_sae_failure(ic, ni, "the commit could not be sent again with the anti-clogging token");
+			return;
+		}
+		return;
+	token_failure:
+		ieee80211_auth_sae_failure(ic, ni, "malformed anti-clogging token request");
+		return;
+	}
+
+	/*
+	 * The AP retransmitted its commit because it lost our confirm.
+	 * Reject exact replays of our own elements (reflection attack) and
+	 * re-send the confirm; the confirm hash uses the same values so it
+	 * can be regenerated from the stored state.
+	 */
+	if (seq == IEEE80211_AUTH_OPEN_REQUEST &&
+	    ni->ni_sae.sae_state == SAE_STATE_CONFIRMED) {
+		if (status == (ni->ni_sae.sae_h2e ?
+		    IEEE80211_STATUS_H2E : IEEE80211_STATUS_SUCCESS) &&
+		    sae_len >= IEEE80211_SAE_COMMIT_MIN_LEN &&
+		    ieee80211_sae_verify_commit_elem(&scalar, &element_x,
+		    &element_y, sae_data, sae_len, ni->ni_sae.sae_scalar,
+		    ni->ni_sae.sae_element_x, ni->ni_sae.sae_element_y) ==
+		    IEEE80211_STATUS_SUCCESS &&
+		    timingsafe_bcmp(scalar, ni->ni_sae.sae_peer_scalar,
+		    IEEE80211_SAE_MAX_ECC_PRIME_LEN) == 0 &&
+		    timingsafe_bcmp(element_x, ni->ni_sae.sae_peer_element_x,
+		    IEEE80211_SAE_MAX_ECC_PRIME_LEN) == 0 &&
+		    timingsafe_bcmp(element_y, ni->ni_sae.sae_peer_element_y,
+		    IEEE80211_SAE_MAX_ECC_PRIME_LEN) == 0) {
+			ic->ic_mgt_timer = 0;
+			if (ieee80211_send_mgmt(ic, ni, IEEE80211_FC0_SUBTYPE_AUTH,
+			    IEEE80211_AUTH_OPEN_RESPONSE, 0) != 0) {
+				ieee80211_auth_sae_failure(ic, ni, "the confirm could not be sent again");
+				return;
+			}
+			return;
+		}
+		goto discard;
+	}
+
+	/* An AP commit that merely echoes our own elements is a reflection. */
+	if (seq == IEEE80211_AUTH_OPEN_REQUEST &&
+	    ni->ni_sae.sae_state == SAE_STATE_COMMITTED &&
+	    status == (ni->ni_sae.sae_h2e ?
+		IEEE80211_STATUS_H2E : IEEE80211_STATUS_SUCCESS) &&
+	    sae_len >= IEEE80211_SAE_COMMIT_MIN_LEN &&
+	    LE_READ_2(sae_data) == IEEE80211_SAE_CURVE_ID_P256 &&
+	    (timingsafe_bcmp(sae_data + 2, ni->ni_sae.sae_scalar,
+	    IEEE80211_SAE_MAX_ECC_PRIME_LEN) == 0 ||
+	    timingsafe_bcmp(sae_data + 2 + IEEE80211_SAE_MAX_ECC_PRIME_LEN,
+	    ni->ni_sae.sae_element_x, IEEE80211_SAE_MAX_ECC_PRIME_LEN) == 0 ||
+	    timingsafe_bcmp(sae_data + 2 + 2 * IEEE80211_SAE_MAX_ECC_PRIME_LEN,
+	    ni->ni_sae.sae_element_y, IEEE80211_SAE_MAX_ECC_PRIME_LEN) == 0))
+		goto discard;
+
+	/* First commit from the AP: validate it and send our confirm. */
+	if (seq == IEEE80211_AUTH_OPEN_REQUEST) {
+		if (ni->ni_sae.sae_state != SAE_STATE_COMMITTED ||
+		    status != (ni->ni_sae.sae_h2e ?
+			IEEE80211_STATUS_H2E : IEEE80211_STATUS_SUCCESS) ||
+		    sae_len < IEEE80211_SAE_COMMIT_MIN_LEN ||
+		    ieee80211_sae_verify_commit_elem(&scalar, &element_x,
+		    &element_y, sae_data, sae_len, ni->ni_sae.sae_scalar,
+		    ni->ni_sae.sae_element_x, ni->ni_sae.sae_element_y) !=
+		    IEEE80211_STATUS_SUCCESS) {
+			ieee80211_auth_sae_failure(ic, ni, "the AP's commit was refused (status, length, group, scalar or element)");
+			return;
+		}
+		memcpy(ni->ni_sae.sae_peer_scalar, scalar,
+		    sizeof(ni->ni_sae.sae_peer_scalar));
+		memcpy(ni->ni_sae.sae_peer_element_x, element_x,
+		    sizeof(ni->ni_sae.sae_peer_element_x));
+		memcpy(ni->ni_sae.sae_peer_element_y, element_y,
+		    sizeof(ni->ni_sae.sae_peer_element_y));
+		explicit_bzero(ni->ni_sae.sae_token,
+		    sizeof(ni->ni_sae.sae_token));
+		ni->ni_sae.sae_token_len = 0;
+		ni->ni_sae.sae_state |= SAE_EVENT_PEER_COMMIT_RECEIVED;
+		ic->ic_mgt_timer = 0;
+		if (ieee80211_send_mgmt(ic, ni, IEEE80211_FC0_SUBTYPE_AUTH,
+		    IEEE80211_AUTH_OPEN_RESPONSE, 0) != 0) {
+			ieee80211_auth_sae_failure(ic, ni, "the confirm could not be sent");
+			return;
+		}
+		return;
+	}
+
+	if (seq == IEEE80211_AUTH_OPEN_RESPONSE) {
+		if (sae_len < 2) {
+			ieee80211_auth_sae_failure(ic, ni, "the AP's confirm is too short");
+			return;
+		}
+		peer_send_confirm = LE_READ_2(sae_data);
+		if (ni->ni_sae.sae_state != SAE_STATE_CONFIRMED ||
+		    status != IEEE80211_STATUS_SUCCESS ||
+		    sae_len < IEEE80211_SAE_CONFIRM_MIN_LEN ||
+		    ieee80211_sae_verify_confirm(sae_data, sae_len,
+		    ni->ni_sae.sae_kck, ni->ni_sae.sae_scalar,
+		    ni->ni_sae.sae_element_x, ni->ni_sae.sae_element_y,
+		    ni->ni_sae.sae_peer_scalar,
+		    ni->ni_sae.sae_peer_element_x,
+		    ni->ni_sae.sae_peer_element_y) != 0) {
+			ieee80211_auth_sae_failure(ic, ni, "the AP's confirm does not verify (wrong password?) or came out of order");
+			return;
+		}
+		ni->ni_sae.sae_peer_send_confirm = peer_send_confirm;
+		ni->ni_sae.sae_state |= SAE_EVENT_PEER_CONFIRM_RECEIVED;
+		if (ni->ni_sae.sae_state != SAE_STATE_ACCEPTED) {
+			ieee80211_auth_sae_failure(ic, ni, "the exchange is incomplete after the confirm");
+			return;
+		}
+		/* SAE derived the PMK; let the 4-way handshake use it. */
+		memcpy(ni->ni_pmkid, ni->ni_sae.sae_pmkid,
+		    sizeof(ni->ni_pmkid));
+		ni->ni_flags |= IEEE80211_NODE_PMKID;
+		ic->ic_mgt_timer = 0;
+		qwz_log("airport: sae: accepted (%s): associating\n",
+		    ni->ni_sae.sae_h2e ? "hash-to-element" : "hunting-and-pecking");
+		ieee80211_new_state(ic, IEEE80211_S_ASSOC,
+		    wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK);
+		return;
+	}
+
+discard:
+	{
+		static unsigned int saeDiscard;
+
+		if (qwz_log_ratelimit(&saeDiscard, 32, 16))
+			qwz_log("airport: sae: rx discarded (seq %u status %u, exchange state 0x%x, ic state %d)\n",
+			    (unsigned)seq, (unsigned)status, (unsigned)ni->ni_sae.sae_state, (int)ic->ic_state);
+	}
+	DPRINTF(("discard SAE auth from %s; state %u, seq %u, status %u\n",
+	    ether_sprintf((u_int8_t *)wh->i_addr2), ic->ic_state, seq, status));
+	ic->ic_stats.is_rx_bad_auth++;
 }
 
 void

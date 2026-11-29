@@ -135,6 +135,7 @@ private:
     bool dataCopyProbeEnabled = false;
     unsigned dataCopyAttempts = 0, dataCopySuccess = 0;
     bool dataDeliverEnabled = false;
+    bool dataTimingStrict = false; // -qwzawdldatastrict restores the old 03/04 RX restriction.
     unsigned dataDelivered = 0, dataDeliverFailed = 0;
     unsigned transmitCallbacks = 0, transmitPackets = 0, receiveSupplyCallbacks = 0;
     bool transmitSampled = false;

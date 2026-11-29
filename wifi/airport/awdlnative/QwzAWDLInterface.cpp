@@ -9,6 +9,7 @@
 #if defined(ITL_AWDL_NATIVE)
 #include "QwzAWDLInterface.hpp"
 #include "qwz_mon.h"
+#include "qwz_log.h"
 #include <Airport/IO80211ManagementBuffer.h>
 #include <AWDLObservation.hpp>
 #include <AWDLManagementFrame.hpp>
@@ -57,7 +58,37 @@ IOReturn QwzAWDLInterface::setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_pee
     if (!nativeState.accept)
         return unsupported("setAWDL_PEER_TRAFFIC_REGISTRATION");
     // Acknowledged only. Its embedded pointer is neither read nor kept.
-    return data ? kIOReturnSuccess : kIOReturnBadArgument;
+    if (!data)
+        return kIOReturnBadArgument;
+    // W6, evidence only: which service asks for traffic with a peer, and whether it starts or ends (Auto Unlock asks
+    // just before it looks for the Watch). The first sixteen requests, then every sixteenth; the name is shown as
+    // printable characters, 40 at most. The request is the family's buffer and its true size is not in our headers,
+    // so nothing is read past the end of the page it starts in (a pointer the family hands over is mapped, hence so
+    // is the rest of its page); the line says when that cut something off.
+    static uint32_t calls;
+    const uint32_t count = __atomic_add_fetch(&calls, 1u, __ATOMIC_RELAXED);
+    if (count <= 16 || (count & 15) == 0) {
+        const uint8_t *d = reinterpret_cast<const uint8_t *>(data);
+        const size_t room = 0x1000 - (reinterpret_cast<uintptr_t>(d) & 0xfff);
+        const size_t nameAt = __builtin_offsetof(apple80211_awdl_peer_traffic_registration, name);
+        char name[41];
+        uint32_t nameLength = 0, active = 0, shown = 0;
+        if (room >= nameAt) {
+            memcpy(&nameLength, d + __builtin_offsetof(apple80211_awdl_peer_traffic_registration, name_len), sizeof(nameLength));
+            shown = nameLength < sizeof(name) - 1 ? nameLength : uint32_t(sizeof(name) - 1);
+            if (shown > room - nameAt)
+                shown = uint32_t(room - nameAt);
+        }
+        for (uint32_t i = 0; i < shown; i++)
+            name[i] = (d[nameAt + i] >= 0x20 && d[nameAt + i] < 0x7f) ? char(d[nameAt + i]) : '.';
+        name[shown] = '\0';
+        const bool whole = room >= sizeof(*data);
+        if (whole)
+            memcpy(&active, d + __builtin_offsetof(apple80211_awdl_peer_traffic_registration, active), sizeof(active));
+        qwz_log("airport: awdl0: peer traffic registration #%u: service \"%s\" (%u bytes), active %u%s\n", count, name,
+                nameLength, active, whole ? "" : " (cut at the page end, the flag was not read)");
+    }
+    return kIOReturnSuccess;
 }
 
 extern bool itlAWDLBuildVerified();
@@ -286,7 +317,7 @@ void QwzAWDLInterface::observeDataFrame(const uint8_t *frame, size_t length)
     if ((!dataDeliverEnabled && (!dataCopyProbeEnabled || dataCopyAttempts >= 8)) || !nativeStarted || !rxPool ||
         !queueWorkLoop || !queueWorkLoop->inGate()) return;
     ItlAWDL::DataFrameView view;
-    if (ItlAWDL::parseDataFrame(frame, length, true, &view) != ItlAWDL::ParseResult::Valid) return;
+    if (ItlAWDL::parseDataFrame(frame, length, true, &view, dataTimingStrict) != ItlAWDL::ParseResult::Valid) return;
     // Copy only multicast or our local AWDL destination; drop self echoes.
     if ((!(*view.destination & 1) && memcmp(view.destination, localFrameAddress, 6)) ||
         !memcmp(view.source, localFrameAddress, 6)) return;
@@ -792,6 +823,8 @@ IOReturn QwzAWDLInterface::initializeNetwork(IO80211Controller *controller,
     // -itlawdlcoexdata (normal Wi-Fi with the listener) needs delivery, transmit and the queues enabled too.
     const bool coexData = PE_parse_boot_argn("-itlawdlcoexdata", &dataCopyArgument, sizeof(dataCopyArgument));
     dataDeliverEnabled = coexData || PE_parse_boot_argn("-itlawdldatarx", &dataCopyArgument, sizeof(dataCopyArgument));
+    dataTimingStrict = PE_parse_boot_argn("-qwzawdldatastrict", &dataCopyArgument, sizeof(dataCopyArgument));
+    setProperty("QwzAWDLDataTiming", dataTimingStrict ? "legacy-03-04-only" : "per-frame");
     // The copy counters belong to the -itlawdldatacopy probe; published as zeros without it, they read as a
     // failure next to working delivery (#7). ItlwmAWDLTransportReady was never set true by anything and is
     // no longer published; ItlwmAWDLDataDelivered and the TX counters show the real state.

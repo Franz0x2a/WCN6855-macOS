@@ -27,6 +27,8 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "qwz_radio_rx.h"
+#include "qwz_scanfix.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -106,7 +108,18 @@ extern int qwz_moncoexdwell, qwz_moncoexrest, qwz_moncoexdwellflags;	/* F2e */
 #define QWZ_MON_DWELL_REQ_ID	2	/* the station's scans use 1 */
 int	qwz_mon_dwell_start(struct qwz_softc *, uint32_t freq, int dwell_ms);	/* qwz.c: sends the scan; may sleep for a WMI credit */
 int	qwz_mon_dwell_cancel(struct qwz_softc *);
+int	qwz_mon_scan_promisc(struct qwz_softc *); /* W7: same-channel native listener scan receive mode */
 void	qwz_mon_dwell_event(struct qwz_softc *, uint32_t type, uint32_t freq, uint32_t reason);	/* qwz_mon.c: the visit's scan events */
+/* All calls hold the driver gate. The snapshot and scan notice do no I/O. */
+void	qwz_mon_radio_scan_finished(struct qwz_softc *);
+/* W9 (qwz_scanfix.h): a station scan ended; no I/O, the repair runs later from the cell's task. In the gate or the event thread. */
+void	qwz_mon_scanfix_scan_finished(struct qwz_softc *);
+void	qwz_mon_scanfix_get(struct qwz_scanfix_state *);
+struct qwz_mon_radio_info {
+	uint32_t epoch, services, services_ready, requested;
+	struct qwz_radio_rx_state rx;
+};
+void	qwz_mon_radio_get_info(struct qwz_mon_radio_info *);
 extern int qwz_moncoexmac;	/* F2d: the ring moncoexfilter 3 swaps (-1 by band) */
 /* F2-2: debug.qwz.moncoexmcc, default 0: the coex cell on its own channel (6, 44 or 149) beside a station on another channel; read at cell start and by the probe. */
 extern int qwz_moncoexmcc;
@@ -253,6 +266,12 @@ int	qwz_mon_tx_frame(const void *buf, size_t len);
 /* debug.qwz.monpeer: "add xx:xx:xx:xx:xx:xx" or "del xx:...": a firmware peer
  * on the capture vdev, for unicast data to that station (errno). */
 int	qwz_mon_peer(const char *cmd);
+/* W4 probe (debug.qwz.celldata): the completion of a frame the cell sent through the data path, from qwz_dp_tx_complete_msdu. */
+struct qwz_softc;
+struct qwz_tx_data;
+struct hal_tx_status;
+void	qwz_mon_dp_done(struct qwz_softc *, struct qwz_tx_data *, int, struct hal_tx_status *);
+void	qwz_mon_dp_kickout(struct qwz_softc *, const uint8_t *);
 /* debug.qwz.monmac (read-only): the capture vdev's MAC while active, else the card's. */
 void	qwz_mon_mac_str(char *out, size_t len);
 struct wmi_mgmt_tx_compl_event;

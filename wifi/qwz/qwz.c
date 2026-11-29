@@ -204,6 +204,8 @@ static void qwz_apply_boot_country(struct qwz_softc *);
 int qwz_mac_start(struct qwz_softc *);
 void qwz_mac_setup_ht_vht_cap(struct qwz_softc *, struct qwz_pdev *);
 void qwz_mac_setup_he_cap(struct qwz_softc *, struct qwz_pdev *);
+uint8_t qwz_get_nss_160mhz(struct ath12k_pdev_cap *, int);	/* macOS (160 MHz) */
+#define QWZ_BW_NSS_MAP_ENABLE	(1U << 31)	/* ATH12K_BW_NSS_MAP_ENABLE; the 160 MHz stream count minus one sits in bits 0-2 */
 uint32_t qwz_vht80_center_freq(uint32_t);
 int qwz_node_ht40(struct qwz_softc *, struct ieee80211_node *);
 int qwz_vdev_width(struct qwz_vif *);
@@ -894,6 +896,52 @@ qwz_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 	return err;
 }
 
+/*
+ * macOS (WPA3/PMF): a management frame the stack marked Protected (deauthentication, disassociation or a
+ * robust action frame to a peer with management frame protection). The pairwise key lives in the firmware,
+ * which encrypts the frame; as with ath12k (the key flag GENERATE_IV_MGMT and the tail room added in
+ * ath12k_mac_mgmt_tx_wmi) the host supplies the CCMP header with the packet number and leaves room for the
+ * MIC. Group-addressed frames and anything this cannot protect go out in the clear, as before.
+ */
+static int
+qwz_mgmt_tx_protect(struct ieee80211_node *ni, struct mbuf *m)
+{
+	struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+	struct ieee80211_key *k = &ni->ni_pairwise_key;
+	const int hdrlen = sizeof(struct ieee80211_frame);
+	const int len = M_PKTLEN(m);
+	uint8_t buf[256 + IEEE80211_CCMP_HDRLEN + IEEE80211_CCMP_MICLEN];
+	uint64_t pn;
+	static unsigned int pmfTx, pmfTxClear;
+
+	if (IEEE80211_IS_MULTICAST(wh->i_addr1) || k->k_cipher != IEEE80211_CIPHER_CCMP ||
+	    len < hdrlen || len > 256) {
+		if (qwz_log_ratelimit(&pmfTxClear, 16, 32))
+			qwz_log("qwz: pmf: tx management frame subtype 0x%02x, %d bytes, goes out unprotected (group address %d, pairwise cipher %d)\n",
+			    wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK, len, IEEE80211_IS_MULTICAST(wh->i_addr1) ? 1 : 0, (int)k->k_cipher);
+		wh->i_fc[1] &= ~IEEE80211_FC1_PROTECTED;
+		return 0;
+	}
+	m_copydata(m, 0, len, buf);
+	memmove(buf + hdrlen + IEEE80211_CCMP_HDRLEN, buf + hdrlen, len - hdrlen);
+	pn = ++k->k_tsc;
+	buf[hdrlen + 0] = pn;
+	buf[hdrlen + 1] = pn >> 8;
+	buf[hdrlen + 2] = 0;
+	buf[hdrlen + 3] = (k->k_id << 6) | IEEE80211_WEP_EXTIV;
+	buf[hdrlen + 4] = pn >> 16;
+	buf[hdrlen + 5] = pn >> 24;
+	buf[hdrlen + 6] = pn >> 32;
+	buf[hdrlen + 7] = pn >> 40;
+	memset(buf + len + IEEE80211_CCMP_HDRLEN, 0, IEEE80211_CCMP_MICLEN);
+	if (m_copyback(m, 0, len + IEEE80211_CCMP_HDRLEN + IEEE80211_CCMP_MICLEN, buf, M_DONTWAIT) != 0)
+		return ENOBUFS;
+	if (qwz_log_ratelimit(&pmfTx, 24, 64))
+		qwz_log("qwz: pmf: tx protected management frame subtype 0x%02x, %d -> %d bytes, packet number %llu\n",
+		    buf[0] & IEEE80211_FC0_SUBTYPE_MASK, len, M_PKTLEN(m), (unsigned long long)pn);
+	return 0;
+}
+
 int
 qwz_tx(struct qwz_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 {
@@ -950,8 +998,17 @@ qwz_tx(struct qwz_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	}
 #endif
 
-	if (frame_type == IEEE80211_FC0_TYPE_MGT)
+	if (frame_type == IEEE80211_FC0_TYPE_MGT) {
+		if (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) {
+			int error = qwz_mgmt_tx_protect(ni, m);
+
+			if (error) {
+				m_freem(m);
+				return error;
+			}
+		}
 		return qwz_mac_mgmt_tx_wmi(sc, arvif, pdev_id, ni, m);
+	}
 
 	return qwz_dp_tx(sc, arvif, pdev_id, ni, m);
 }
@@ -1073,10 +1130,15 @@ qwz_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
 {
 	struct qwz_softc *sc = (struct qwz_softc *)(ic->ic_softc);
 
+	/* macOS (WPA3/PMF): the group management key (BIP) stays in software, as in ath12k_mac_op_set_key. */
 	if (test_bit(ATH12K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags) ||
 	    k->k_cipher == IEEE80211_CIPHER_WEP40 ||
-	    k->k_cipher == IEEE80211_CIPHER_WEP104)
+	    k->k_cipher == IEEE80211_CIPHER_WEP104 ||
+	    k->k_cipher == IEEE80211_CIPHER_BIP) {
+		if (k->k_cipher == IEEE80211_CIPHER_BIP)
+			qwz_log("qwz: pmf: group management key (BIP) id %u is kept in software\n", (unsigned)k->k_id);
 		return ieee80211_set_key(ic, ni, k);
+	}
 
 	return qwz_queue_setkey_cmd(ic, ni, k, QWZ_ADD_KEY);
 }
@@ -1089,7 +1151,8 @@ qwz_delete_key(struct ieee80211com *ic, struct ieee80211_node *ni,
 
 	if (test_bit(ATH12K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags) ||
 	    k->k_cipher == IEEE80211_CIPHER_WEP40 ||
-	    k->k_cipher == IEEE80211_CIPHER_WEP104) {
+	    k->k_cipher == IEEE80211_CIPHER_WEP104 ||
+	    k->k_cipher == IEEE80211_CIPHER_BIP) {
 		ieee80211_delete_key(ic, ni, k);
 		return;
 	}
@@ -1267,6 +1330,7 @@ qwz_add_sta_key(struct qwz_softc *sc, struct ieee80211_node *ni,
 		uint8_t pdev_id = 0; /* TODO: derive pdev ID somehow? */
 
 		/* 4-way handshake done; authorize the BSS peer now. */
+		sc->he160_strikes = 0;	/* macOS (160 MHz): this join, whatever its width, completed */
 		ret = qwz_wmi_set_peer_param(sc, ni->ni_macaddr, arvif->vdev_id,
 		    pdev_id, WMI_PEER_AUTHORIZE, 1);
 		if (ret) {
@@ -10298,6 +10362,11 @@ qwz_wmi_detach(struct qwz_softc *sc)
 int
 qwz_wmi_attach(struct qwz_softc *sc)
 {
+	static_assert(WMI_TLV_SERVICE_SCAN_OFFLOAD == 1 && WMI_TLV_SERVICE_BLOCKACK == 9 &&
+	    WMI_TLV_SERVICE_ADAPTIVE_OCS == 39 && WMI_TLV_SERVICE_DUAL_BAND_SIMULTANEOUS_SUPPORT == 70 &&
+	    WMI_TLV_SERVICE_VDEV_RX_FILTER == 105 && WMI_TLV_SERVICE_P2P_LISTEN_OFFLOAD_SUPPORT == 106 &&
+	    WMI_TLV_SERVICE_OFFCHAN_TX_WMI == 123 && WMI_TLV_SERVICE_OFFCHAN_DATA_TID_SUPPORT == 144 &&
+	    WMI_TLV_SERVICE_RX_PROMISC_ENABLE_SUPPORT == 145, "radio service numbers match WMI definitions");
 	int ret;
 
 	ret = qwz_wmi_pdev_attach(sc, 0);
@@ -10305,6 +10374,11 @@ qwz_wmi_attach(struct qwz_softc *sc)
 		return ret;
 
 	sc->wmi.sc = sc;
+	/* Radio-control observer: never carry an advertised service into a new
+	 * firmware lifetime. The existing driver's capability bitmap is untouched. */
+	sc->mon_radio_services = 0;
+	sc->mon_radio_services_epoch = sc->sc_fw_epoch;
+	sc->mon_radio_roc_busy = 0;
 	sc->wmi.preferred_hw_mode = WMI_HOST_HW_MODE_MAX;
 	sc->wmi.tx_credits = 1;
 
@@ -10338,8 +10412,10 @@ qwz_wmi_tlv_services_parser(struct qwz_softc *sc, uint16_t tag, uint16_t len,
 		    i++) {
 			do {
 				if (ev->wmi_service_segment_bitmap[i] &
-				    BIT(j % WMI_AVAIL_SERVICE_BITS_IN_SIZE32))
+				    BIT(j % WMI_AVAIL_SERVICE_BITS_IN_SIZE32)) {
 					setbit(sc->wmi.svc_map, j);
+					sc->mon_radio_services |= qwz_radio_service_bit(j);
+				}
 			} while (++j % WMI_AVAIL_SERVICE_BITS_IN_SIZE32);
 		}
 
@@ -10359,8 +10435,10 @@ qwz_wmi_tlv_services_parser(struct qwz_softc *sc, uint16_t tag, uint16_t len,
 		    i++) {
 			do {
 				if (wmi_ext2_service_bitmap[i] &
-				    BIT(j % WMI_AVAIL_SERVICE_BITS_IN_SIZE32))
+				    BIT(j % WMI_AVAIL_SERVICE_BITS_IN_SIZE32)) {
 					setbit(sc->wmi.svc_map, j);
+					sc->mon_radio_services |= qwz_radio_service_bit(j);
+				}
 			} while (++j % WMI_AVAIL_SERVICE_BITS_IN_SIZE32);
 		}
 
@@ -10562,8 +10640,10 @@ qwz_wmi_service_bitmap_copy(struct qwz_pdev_wmi *wmi,
 
 	for (i = 0; i < WMI_SERVICE_BM_SIZE && j < WMI_MAX_SERVICE; i++) {
 		do {
-			if (wmi_svc_bm[i] & BIT(j % WMI_SERVICE_BITS_IN_SIZE32))
+			if (wmi_svc_bm[i] & BIT(j % WMI_SERVICE_BITS_IN_SIZE32)) {
 				setbit(wmi->wmi->svc_map, j);
+				wmi->wmi->sc->mon_radio_services |= qwz_radio_service_bit(j);
+			}
 		} while (++j % WMI_SERVICE_BITS_IN_SIZE32);
 	}
 }
@@ -13140,6 +13220,28 @@ k5_coex_station_mgmt:	/* K5 (L1-C6) */
 		    m, BPF_DIRECTION_IN);
 	}
 #endif
+	/*
+	 * macOS (WPA3/PMF), as ath12k_mgmt_rx_event: with management frame protection the firmware delivers a
+	 * unicast protected frame already decrypted, with the Protected bit still set. A robust frame
+	 * (deauthentication, disassociation, action) keeps its CCMP header and MIC: the stack checks the packet
+	 * number and strips the header (ieee80211_input_hwdecrypt); the MIC is dropped here. Any other protected
+	 * frame arrives without either.
+	 */
+	wh = mtod(m, struct ieee80211_frame *);
+	if ((wh->i_fc[1] & IEEE80211_FC1_PROTECTED) && !IEEE80211_IS_MULTICAST(wh->i_addr1)) {
+		const uint8_t st = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
+		static unsigned int pmfRx;
+
+		if (qwz_log_ratelimit(&pmfRx, 24, 64))
+			qwz_log("qwz: pmf: rx protected unicast management frame subtype 0x%02x, %d bytes\n", st, M_PKTLEN(m));
+		rxi.rxi_flags |= IEEE80211_RXI_HWDEC;
+		if (st == IEEE80211_FC0_SUBTYPE_DEAUTH || st == IEEE80211_FC0_SUBTYPE_DISASSOC ||
+		    st == IEEE80211_FC0_SUBTYPE_ACTION) {
+			if (M_PKTLEN(m) > (int)(sizeof(*wh) + IEEE80211_CCMP_HDRLEN + IEEE80211_CCMP_MICLEN))
+				m_adj(m, -IEEE80211_CCMP_MICLEN);
+		} else
+			wh->i_fc[1] &= ~IEEE80211_FC1_PROTECTED;
+	}
 	ieee80211_input(ifp, m, ni, &rxi);
 	ieee80211_release_node(ic, ni);
 exit:
@@ -13696,15 +13798,18 @@ qwz_hwmode_map_note(struct qwz_softc *sc, struct mbuf *m)
 
 /*
  * F2d (log and evidence only): WMI_PDEV_HW_MODE_TRANSITION_EVENTID. The firmware sends it when it changes the hardware mode itself (for example a
- * vdev on another band starting beside the station). Layout as Qualcomm's fw-api: a fixed TLV (WMI_TAG_PDEV_HW_MODE_TRANSITION_EVENT: old_hw_mode_index,
- * new_hw_mode_index, num_vdev_mac_entries), then the array of entries (WMI_TAG_PDEV_SET_HW_MODE_RESPONSE_VDEV_MAC_ENTRY: vdev_id, pdev_id = the MAC).
- * Bounds-checked copies as qwz_hwmode_map_note; nothing decides on it.
+ * vdev on another band starting beside the station). A fixed TLV (WMI_TAG_PDEV_HW_MODE_TRANSITION_EVENT), then the array of entries
+ * (WMI_TAG_PDEV_SET_HW_MODE_RESPONSE_VDEV_MAC_ENTRY: vdev_id, pdev_id = the MAC). Bounds-checked copies as qwz_hwmode_map_note; nothing decides on it.
+ * W6: up to w5 the fixed TLV was read as old index, new index, entry count. Every event seen on hardware fits a four-word layout instead, pdev_id first
+ * as in the set-hw-mode response (station start: 0, 10, 0, .. and cell start: 0, 0, 5, .. read as mode 10 to 0 and mode 0 to 5 = DBS_OR_SBS, where the old
+ * reading gave "0 to 10" followed by "0 to 0 with 5 entries" and never an entry). So a body of 16 bytes or more is read that way, and the raw words are
+ * shown beside it; the reading stays unverified until a mode change with entries is seen.
  */
 static void
 qwz_hwmode_transition_note(struct qwz_softc *sc, struct mbuf *m)
 {
 	const uint8_t *p, *end;
-	uint32_t len, k;
+	uint32_t len, k, w[4] = { 0, 0, 0, 0 }, wn = 0;
 	int have_ev = 0;
 
 	sc->hwm_trans_n = 0;
@@ -13725,9 +13830,11 @@ qwz_hwmode_transition_note(struct qwz_softc *sc, struct mbuf *m)
 		if (tlen > (size_t)(end - body))
 			break;
 		if (tag == WMI_TAG_PDEV_HW_MODE_TRANSITION_EVENT && !have_ev && tlen >= 12) {
-			memcpy(&sc->hwm_trans_old, body, 4);
-			memcpy(&sc->hwm_trans_new, body + 4, 4);
-			memcpy(&sc->hwm_trans_declared, body + 8, 4);
+			wn = tlen >= 16 ? 4 : 3;
+			memcpy(w, body, wn * 4);
+			sc->hwm_trans_old = w[wn - 3];
+			sc->hwm_trans_new = w[wn - 2];
+			sc->hwm_trans_declared = w[wn - 1];
 			have_ev = 1;
 		} else if (tag == WMI_TAG_PDEV_SET_HW_MODE_RESPONSE_VDEV_MAC_ENTRY && tlen >= 8 && sc->hwm_trans_n < nitems(sc->hwm_trans)) {
 			memcpy(&sc->hwm_trans[sc->hwm_trans_n].vdev_id, body, 4);
@@ -13744,8 +13851,9 @@ qwz_hwmode_transition_note(struct qwz_softc *sc, struct mbuf *m)
 		qwz_log("qwz: hwmode: transition event without its fixed TLV (len %u)\n", len);
 		return;
 	}
-	qwz_log("qwz: hwmode: transition %u: old index %u (%s) -> new index %u (%s), %u vdev-mac entries\n", sc->hwm_trans_seen,
-	    sc->hwm_trans_old, qwz_hwm_idname(sc->hwm_trans_old), sc->hwm_trans_new, qwz_hwm_idname(sc->hwm_trans_new), sc->hwm_trans_declared);
+	qwz_log("qwz: hwmode: transition %u: mode %u (%s) -> mode %u (%s), %u vdev-mac entries declared, %u read (words %u %u %u %u, %u of them in the event)\n",
+	    sc->hwm_trans_seen, sc->hwm_trans_old, qwz_hwm_idname(sc->hwm_trans_old), sc->hwm_trans_new, qwz_hwm_idname(sc->hwm_trans_new),
+	    sc->hwm_trans_declared, (unsigned int)sc->hwm_trans_n, w[0], w[1], w[2], w[3], wn);
 	for (k = 0; k < sc->hwm_trans_n; k++)
 		qwz_log("qwz: hwmode: transition entry %u: vdev %u -> mac %u\n", k, sc->hwm_trans[k].vdev_id, sc->hwm_trans[k].mac_id);
 }
@@ -13818,6 +13926,20 @@ qwz_wmi_tlv_op_rx(struct qwz_softc *sc, struct mbuf *m)
 	case WMI_PEER_STA_KICKOUT_EVENTID:
 		/* M0 (C27): log-only; the host never acted on a kickout (it was #if 0 here) and M0 does not either */
 		qwz_evt_note(sc, id, m, "STA_KICKOUT");
+		{
+			/*
+			 * W5 probe: the one exception. The firmware kicks out a station of the AirDrop cell's AP vdev
+			 * that it finds inactive, and until the host removes that peer it discards every frame the vdev
+			 * sends (w4 hardware, 2026-11-29: AirDrop dead from the kickout on). Event: TLV header, then the
+			 * peer's address.
+			 */
+			uint8_t ev[12];
+
+			if (M_LEN(m) >= (int)sizeof(ev)) {
+				memcpy(ev, mtod(m, const uint8_t *), sizeof(ev));
+				qwz_mon_dp_kickout(sc, ev + 4);
+			}
+		}
 		break;
 	case WMI_ROAM_EVENTID:
 		qwz_roam_event(sc, m);
@@ -14142,6 +14264,7 @@ qwz_htc_send(struct qwz_htc *htc, enum ath12k_htc_ep_id eid, struct mbuf *m)
 	struct qwz_ce_pipe *pipe = &sc->ce.ce_pipe[ep->ul_pipe_id];
 	void *ctx;
 	struct qwz_tx_data *tx_data;
+	struct mbuf *stale;
 	int credits = 0;
 	int ret;
 
@@ -14208,6 +14331,21 @@ qwz_htc_send(struct qwz_htc *htc, enum ath12k_htc_ep_id eid, struct mbuf *m)
 	ret = qwz_ce_send(htc->sc, m, ep->ul_pipe_id, ep->eid);
 	if (ret)
 		goto err_unmap;
+	/*
+	 * W10: the message belongs to its send completion from here on. qwz_ce_send_done_cb and qwz_ce_cleanup_pipes have always
+	 * freed tx_data->m, but since the import nothing stored the mbuf there, so every HTC message (each WMI command, each HTT
+	 * request) stayed allocated with its 2 KB cluster. With the AirDrop cell running that is about 14 a second (a scan command
+	 * per visit, a command per frame it sends); on 2026-11-29 it emptied the kernel's cluster pool after 3 h 14 min of uptime
+	 * (168,559 of 172,038 clusters held against some 166,000 commands sent), the firmware then crashed for want of buffers and
+	 * no restart could allocate its receive buffers.
+	 * Stored only now that the send is on its way: until then the mbuf is the caller's, who frees it on every error as before,
+	 * and qwz_ce_send may itself reap completed slots first. The ring hands a slot out again only once it was reaped, where the
+	 * completion freed and cleared it, so a pointer still found here is left from before a ring reset and is freed.
+	 */
+	stale = tx_data->m;
+	tx_data->m = m;
+	if (stale != NULL)
+		m_freem(stale);
 
 	return 0;
 
@@ -16059,6 +16197,8 @@ qwz_dp_tx_free_txbuf(struct qwz_softc *sc, int msdu_id,
 		qwz_eapol_tx_done(tx_data, -1);	/* JL: released through an HTT completion, no TQM status */
 	}
 
+	if (tx_data->ni != NULL && tx_data->ni == sc->mon_dp_ni)	/* W5 probe: no status on this path: counted as not acknowledged */
+		qwz_mon_dp_done(sc, tx_data, msdu_id, NULL);
 	if (tx_data->ni) {
 		ieee80211_release_node(ic, tx_data->ni);
 		tx_data->ni = NULL;
@@ -16237,6 +16377,8 @@ qwz_dp_tx_complete_msdu(struct qwz_softc *sc, struct dp_tx_ring *tx_ring,
 		return;
 
 	qwz_awdl_tx_done_note(sc, tx_data, ts);
+	if (tx_data->ni == sc->mon_dp_ni)	/* W4 probe: a frame of the AirDrop cell's data path */
+		qwz_mon_dp_done(sc, tx_data, (int)msdu_id, ts);
 	pkt_type = FIELD_GET(HAL_TX_RATE_STATS_INFO0_PKT_TYPE, ts->rate_stats);
 	mcs = FIELD_GET(HAL_TX_RATE_STATS_INFO0_MCS, ts->rate_stats);
 	if (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11A ||
@@ -17632,8 +17774,11 @@ qwz_dp_rx_process_received_packets(struct qwz_softc *sc,
 			 * below; every other frame is the station's and takes the normal delivery, so the download keeps flowing while the cell runs.
 			 */
 			if (M_LEN(msdu->m) >= 24 && qwz_mon_claims_data(sc, mtod(msdu->m, const uint8_t *) + 4, mtod(msdu->m, const uint8_t *) + 10,
-			    mtod(msdu->m, const uint8_t *) + 16))
+			    mtod(msdu->m, const uint8_t *) + 16)) {
 				sc->mon_stats.coex_cell_data++;
+				if (sc->mon_dp_state == 2 && IEEE80211_ADDR_EQ(mtod(msdu->m, const uint8_t *) + 10, sc->mon_dp_addr))
+					sc->mon_dp_rx++;	/* W5 probe: a data frame from the data path's peer, received as a known station's */
+			}
 			else if (sc->mon_coex_swapped == 2 &&
 			    !(M_LEN(msdu->m) >= 24 && qwz_mon_is_station_frame(sc, mtod(msdu->m, const uint8_t *), (size_t)M_LEN(msdu->m)))) {
 				/* F2d: one ring carries the monitor filter, so other networks' frames reach this path too; neither the station's nor the cell's: dropped, never delivered */
@@ -20338,7 +20483,8 @@ qwz_wmi_mgmt_send(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 	frame_tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_BYTE) |
 	    FIELD_PREP(WMI_TLV_LEN, buf_len_aligned);
 
-	memcpy(frame_tlv->value, mtod(frame, void *), buf_len);
+	/* macOS (WPA3/PMF): by copy, not from the first mbuf's data: a protected frame was lengthened and may be a chain. */
+	m_copydata(frame, 0, buf_len, frame_tlv->value);
 #if 0 /* Not needed on OpenBSD? */
 	ath12k_ce_byte_swap(frame_tlv->value, buf_len);
 #endif
@@ -23962,6 +24108,54 @@ qwz_gen_ppe_thresh(struct ath12k_ppe_threshold *fw_ppet, uint8_t *he_ppet)
  * The stream count is popcount(chain mask): sc->num_tx_chains is only set
  * later, in qwz_set_antenna().
  */
+/* ath12k_get_nss_160mhz(): how many of max_nss streams the firmware runs on a 160 MHz channel. */
+uint8_t
+qwz_get_nss_160mhz(struct ath12k_pdev_cap *cap, int max_nss)
+{
+	switch (cap->nss_ratio_info) {
+	case WMI_NSS_RATIO_1BY2_NSS:
+		return (uint8_t)(max_nss >> 1);
+	case WMI_NSS_RATIO_1_NSS:
+		return (uint8_t)max_nss;
+	case WMI_NSS_RATIO_3BY4_NSS:	/* not supported by ath12k either */
+	case WMI_NSS_RATIO_2_NSS:
+	default:
+		return 0;
+	}
+}
+
+/*
+ * macOS (160 MHz): bring this station's HE capabilities in line with debug.qwz.he160. With it on, and a firmware
+ * that offers HE on 160 MHz, the capabilities hold the 160 MHz channel width and the rate maps for the streams
+ * the firmware runs there, and ic_vhtcaps_he160 the VHT bits that go with them; otherwise none of it, as up to
+ * w2. Called when the capabilities are set up and at the start of every join macOS asks for, never during an
+ * association. The association request offers 160 MHz only to a BSS the join runs it on (ni_he160_cf).
+ */
+void
+qwz_he160_sync(struct ieee80211com *ic)
+{
+	struct qwz_softc *sc = (struct qwz_softc *)ic->ic_softc;
+	struct ieee80211_he_cap_elem *he = &ic->ic_he_cap_elem;
+	uint16_t tx = 0xffff, rx = 0xffff;
+	int i;
+
+	if (qwz_he160 != 0 && sc->he160_fw && (ic->ic_flags & IEEE80211_F_HEON)) {
+		for (tx = 0, rx = 0, i = 0; i < 8; i++) {
+			tx |= (i < sc->he160_txnss ? IEEE80211_HE_MCS_SUPPORT_0_11 :
+			    IEEE80211_HE_MCS_NOT_SUPPORTED) << (i * 2);
+			rx |= (i < sc->he160_rxnss ? IEEE80211_HE_MCS_SUPPORT_0_11 :
+			    IEEE80211_HE_MCS_NOT_SUPPORTED) << (i * 2);
+		}
+		he->phy_cap_info[0] |= IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
+		ic->ic_vhtcaps_he160 = sc->vht160_bits;
+	} else {
+		he->phy_cap_info[0] &= ~IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
+		ic->ic_vhtcaps_he160 = 0;
+	}
+	ic->ic_he_mcs_nss_supp.rx_mcs_160 = htole16(rx);
+	ic->ic_he_mcs_nss_supp.tx_mcs_160 = htole16(tx);
+}
+
 void
 qwz_mac_setup_he_cap(struct qwz_softc *sc, struct qwz_pdev *pdev)
 {
@@ -24027,11 +24221,20 @@ qwz_mac_setup_he_cap(struct qwz_softc *sc, struct qwz_pdev *pdev)
 	he->phy_cap_info[9] |=
 	    IEEE80211_HE_PHY_CAP9_TX_1024_QAM_LESS_THAN_242_TONE_RU;
 
-	/* First build: no 160 MHz (ath12k advertises it where the firmware does). */
-	he->phy_cap_info[0] &=
-	    ~IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
+	/*
+	 * 160 MHz, as current ath12k (ath12k_mac_set_hemcsmap, ath12k_get_nss_160mhz): offered where the firmware's
+	 * HE capabilities have it, with the stream count its NSS ratio gives. Recorded here; whether it is offered
+	 * to an AP is debug.qwz.he160's decision (qwz_he160_sync, below and at the start of every join).
+	 */
+	sc->he160_txnss = qwz_get_nss_160mhz(cap, ntx);
+	sc->he160_rxnss = qwz_get_nss_160mhz(cap, nrx);
+	sc->he160_fw = (he->phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) != 0 &&
+	    (cap->supported_bands & WMI_HOST_WLAN_5G_CAP) != 0 && sc->he160_txnss > 0 && sc->he160_rxnss > 0;
+	sc->vht160_bits = cap->vht_cap & (IEEE80211_VHTCAP_SUPP_CHAN_WIDTH_160MHZ | IEEE80211_VHTCAP_SHORT_GI_160);
+	if ((sc->vht160_bits & IEEE80211_VHTCAP_SUPP_CHAN_WIDTH_160MHZ) == 0)
+		sc->vht160_bits = 0;	/* the short guard interval bit alone means nothing */
 
-	/* ath12k_mac_set_hemcsmap(): MCS 0-11 per chain; no 160 / 80+80 maps. */
+	/* ath12k_mac_set_hemcsmap(): MCS 0-11 per chain; the 160 MHz maps are set by qwz_he160_sync. */
 	for (i = 0; i < 8; i++) {
 		txmcs_map |= (i < ntx ? IEEE80211_HE_MCS_SUPPORT_0_11 :
 		    IEEE80211_HE_MCS_NOT_SUPPORTED) << (i * 2);
@@ -24050,11 +24253,16 @@ qwz_mac_setup_he_cap(struct qwz_softc *sc, struct qwz_pdev *pdev)
 		qwz_gen_ppe_thresh(&band->he_ppet, ic->ic_ppe_thres);
 
 	ic->ic_flags |= IEEE80211_F_HEON;
+	qwz_he160_sync(ic);
+	qwz_log("%s: 802.11ax: 160 MHz: firmware %s it (HE phy cap0 0x%02x, VHT cap 0x%08x, nss ratio enabled %d info %u): %u tx / %u rx streams at 160 MHz; debug.qwz.he160 %d -> %s\n",
+	    sc->sc_dev.dv_xname, sc->he160_fw ? "offers" : "does not offer", (unsigned)(band->he_cap_phy_info[0] & 0xff),
+	    cap->vht_cap, cap->nss_ratio_enabled, (unsigned)cap->nss_ratio_info, sc->he160_txnss, sc->he160_rxnss,
+	    qwz_he160, (he->phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) ? "offered to access points that run it" : "not offered");
 
 	qwz_log("%s: 802.11ax: fw bands 0x%x he mac 0x%x/0x%x phy 0x%x/0x%x/0x%x "
 	    "mcs5g 0x%x ppet nss-1 %u ru 0x%x svc11ax %d -> mac %02x%02x%02x%02x%02x%02x "
 	    "phy %02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x mcs rx 0x%04x tx 0x%04x, "
-	    "%d tx / %d rx chains, no TWT/160\n", sc->sc_dev.dv_xname,
+	    "%d tx / %d rx chains, no TWT\n", sc->sc_dev.dv_xname,
 	    cap->supported_bands, band->he_cap_info[0], band->he_cap_info[1],
 	    band->he_cap_phy_info[0], band->he_cap_phy_info[1],
 	    band->he_cap_phy_info[2], cap->he_mcs, band->he_ppet.numss_m1,
@@ -24417,6 +24625,8 @@ qwz_vdev_width(struct qwz_vif *arvif)
 	if (!arvif->is_started)
 		return 0;
 	switch (arvif->chan_mode) {
+	case MODE_11AX_HE160:		/* macOS (160 MHz): the only 160 MHz mode a vdev is started in */
+		return 160;
 	case MODE_11AC_VHT80:
 	case MODE_11AC_VHT80_2G:
 	case MODE_11AC_VHT80_80:
@@ -24424,7 +24634,6 @@ qwz_vdev_width(struct qwz_vif *arvif)
 	case MODE_11AX_HE80:
 	case MODE_11AX_HE80_2G:
 	case MODE_11AX_HE80_80:
-	case MODE_11AX_HE160:
 		return 80;
 	case MODE_11NA_HT40:
 	case MODE_11NG_HT40:
@@ -24573,6 +24782,16 @@ qwz_mac_vdev_chan_args(struct qwz_softc *sc, struct ieee80211_node *ni,
 			break;
 		default:
 			break;
+		}
+		/*
+		 * macOS (160 MHz): qwz_auth found that this HE join runs on the BSS's 160 MHz channel. The centre
+		 * given here is the 160 MHz one; qwz_wmi_put_wmi_channel derives the primary 80 MHz centre from it,
+		 * as ath12k does.
+		 */
+		if (ni->ni_he160_cf != 0 && ni->ni_chw == IEEE80211_CHAN_WIDTH_160 &&
+		    IEEE80211_IS_CHAN_5GHZ(chan) && arg->channel.mode == MODE_11AX_HE80) {
+			arg->channel.mode = MODE_11AX_HE160;
+			arg->channel.band_center_freq1 = ni->ni_he160_cf;
 		}
 		if (arg->channel.mode >= MODE_11AX_HE20 &&
 		    arg->channel.mode <= MODE_11AX_HE80_2G) {
@@ -25196,6 +25415,8 @@ qwz_mac_scan_finish(struct qwz_softc *sc)
 		sc->scan.state = ATH12K_SCAN_IDLE;
 		sc->scan_channel = 0;
 		sc->scan.roc_freq = 0;
+		qwz_mon_radio_scan_finished(sc);
+		qwz_mon_scanfix_scan_finished(sc);	/* W9: a same-channel AirDrop cell is put back after this scan */
 
 		timeout_del(&sc->scan.timeout);
 		wakeup(&sc->scan.state);
@@ -26419,6 +26640,7 @@ qwz_dp_tx(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 	tx_data->m = m;
 	tx_data->ni = ni;
 	tx_data->t_ms = (uint32_t)(getnsecuptime() / 1000000ULL);	/* M0 (C20): submit time, for the slot age of the health line */
+	sc->sc_dp_last_slot = (int)msdu_id;	/* W5 probe: the slot this frame took, for the caller's own bookkeeping */
 	if (arvif != &sc->sc_vif) {		/* M0 (C20): the AWDL listen vif; the infra path never sets the tag */
 		tx_data->flags |= QWZ_TXF_AWDL;
 		sc->sc_awdl_inflight++;
@@ -26932,7 +27154,10 @@ qwz_mon_dwell_start(struct qwz_softc *sc, uint32_t freq, int dwell_ms)
 		return ENOMEM;
 	}
 	arg->chan_list[0] = freq;
+	const uint32_t radio_epoch = sc->sc_fw_epoch;
 	ret = qwz_wmi_send_scan_start_cmd(sc, arg);
+	if (ret == 0 && radio_epoch == sc->sc_fw_epoch)
+		sc->mon_radio_roc_busy = 1;
 	free(arg->chan_list, M_DEVBUF, sizeof(*arg->chan_list));
 	free(arg, M_DEVBUF, sizeof(*arg));
 	return ret;
@@ -27205,6 +27430,11 @@ qwz_scan(struct qwz_softc *sc)
 	/* Add a margin to account for event/command processing */
 	scan_timeout += ATH12K_MAC_SCAN_CMD_EVT_OVERHEAD;
 
+	/* W7: request action frames too, without suppressing or extending scans. */
+	if (qwz_mon_scan_promisc(sc)) {
+		arg->scan_f_promisc_mode = 1;
+		qwz_log("qwz: mon: native scan: retain action-frame receive on home channel %u MHz\n", sc->mon_freq);
+	}
 	ret = qwz_start_scan(sc, arg);
 	if (QWZ_JOINLOG(5))
 		qwz_log("qwz: join: hw scan start -> %d (%u channels, vdev %u, ic state %d)\n",
@@ -27418,11 +27648,47 @@ qwz_auth(struct qwz_softc *sc)
 	arvif->he_bss = (ic->ic_flags & IEEE80211_F_HEON) &&
 	    (ni->ni_flags & IEEE80211_NODE_HT) &&
 	    ieee80211_he_supported(ic, ni);
-	if (ic->ic_flags & IEEE80211_F_HEON)
+	/*
+	 * macOS (160 MHz): an HE join runs on the BSS's 160 MHz channel when both sides offer HE there
+	 * (debug.qwz.he160 for this station) and the AP announces one. The vdev then starts 160 MHz wide, and the
+	 * association request and ieee80211_he_negotiate follow ni_he160_cf.
+	 */
+	ni->ni_he160_cf = 0;
+	if (sc->he160_seen != qwz_he160) {
+		sc->he160_seen = qwz_he160;
+		sc->he160_strikes = 0;
+	}
+	if (arvif->he_bss) {
+		uint16_t cf160 = ieee80211_he_160_center(ic, ni);
+
+		if (cf160 != 0 && sc->he160_strikes >= 3)
+			qwz_log("%s: HE160: the last %u joins on a 160 MHz channel did not complete: this one stays at 80 MHz (write debug.qwz.he160 again to retry)\n",
+			    sc->sc_dev.dv_xname, sc->he160_strikes);
+		else if (cf160 != 0) {
+			ni->ni_he160_cf = cf160;
+			ni->ni_chw = IEEE80211_CHAN_WIDTH_160;
+			ni->ni_chan->ic_center_freq1 = cf160;
+			ni->ni_chan->ic_center_freq2 = 0;
+			sc->he160_strikes++;
+		}
+	}
+	if (ic->ic_flags & IEEE80211_F_HEON) {
 		qwz_log("%s: HE: bss %s chan %d flags 0x%x chw %d -> vdev %s\n",
 		    sc->sc_dev.dv_xname, ether_sprintf(ni->ni_bssid),
 		    ieee80211_chan2ieee(ic, ni->ni_chan), ni->ni_flags,
 		    ni->ni_chw, arvif->he_bss ? "HE" : "HT/VHT");
+		/* What the AP announces about its width, and what this station offers: the evidence for the line above. */
+		qwz_log("%s: HE160: AP VHT caps 0x%08x (width set %u, ext NSS BW %u), VHT op width %u ccfs0 %u ccfs1 %u, HT op ccfs2 %u, HE op 0x%08x (own VHT info %s: %u %u %u), HE phy cap0 0x%02x, 160 MHz maps rx 0x%04x tx 0x%04x | this station: debug.qwz.he160 %d, HE phy cap0 0x%02x, maps rx 0x%04x tx 0x%04x -> %s (centre %u MHz)\n",
+		    sc->sc_dev.dv_xname, ni->ni_vhtcaps_peer, (ni->ni_vhtcaps_peer >> 2) & 3, (ni->ni_vhtcaps_peer >> 30) & 3,
+		    ni->ni_vht_chanwidth, ni->ni_vht_chan1, ni->ni_vht_chan2,
+		    (le16toh(ni->ni_htop1) & IEEE80211_HT_OP_MODE_CCFS2_MASK) >> IEEE80211_HT_OP_MODE_CCFS2_SHIFT,
+		    ni->ni_he_oper_params, (ni->ni_he_oper_params & IEEE80211_HE_OPERATION_VHT_OPER_INFO) ? "yes" : "no",
+		    ni->ni_he_optional[0], ni->ni_he_optional[1], ni->ni_he_optional[2],
+		    ni->ni_he_cap_elem.phy_cap_info[0], le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_160),
+		    le16toh(ni->ni_he_mcs_nss_supp.tx_mcs_160), qwz_he160, ic->ic_he_cap_elem.phy_cap_info[0],
+		    le16toh(ic->ic_he_mcs_nss_supp.rx_mcs_160), le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_160),
+		    ni->ni_he160_cf != 0 ? "160 MHz" : "not 160 MHz", (unsigned)ni->ni_he160_cf);
+	}
 
 	/*
 	 * Start vdev BEFORE creating the peer.  Linux ath12k starts the
@@ -27433,6 +27699,21 @@ qwz_auth(struct qwz_softc *sc)
 	 * function pointer in dlpager and crashes.
 	 */
 	ret = qwz_mac_vdev_start(sc, arvif, pdev->pdev_id);
+	if (ret && ni->ni_he160_cf != 0) {
+		/*
+		 * macOS (160 MHz): the firmware did not start the vdev 160 MHz wide. This join goes on at 80 MHz,
+		 * on the half of the channel that holds the primary, as up to w2.
+		 */
+		const uint16_t cf160 = ni->ni_he160_cf;
+
+		qwz_log("%s: HE160: the vdev did not start on the 160 MHz channel (centre %u MHz, error %d): this join stays at 80 MHz\n",
+		    sc->sc_dev.dv_xname, (unsigned)cf160, ret);
+		ni->ni_he160_cf = 0;
+		ni->ni_chw = IEEE80211_CHAN_WIDTH_80;
+		ni->ni_chan->ic_center_freq1 = ni->ni_chan->ic_freq > cf160 ? cf160 + 40 : cf160 - 40;
+		ni->ni_chan->ic_center_freq2 = 0;
+		ret = qwz_mac_vdev_start(sc, arvif, pdev->pdev_id);
+	}
 	if (ret) {
 		printf("%s: failed to start MAC for VDEV: %d\n",
 		    sc->sc_dev.dv_xname, arvif->vdev_id);
@@ -27645,9 +27926,12 @@ qwz_peer_assoc_h_phymode(struct qwz_softc *sc, struct ieee80211_node *ni,
 	/* The width net80211 negotiated, never wider than the running vdev. */
 	if (ni->ni_flags & (IEEE80211_NODE_HT | IEEE80211_NODE_VHT)) {
 		switch (ni->ni_chw) {
+		case IEEE80211_CHAN_WIDTH_160:
+			/* macOS (160 MHz): only an HE association on the BSS's 160 MHz channel (qwz_auth) is that wide */
+			width = ((ni->ni_flags & IEEE80211_NODE_HE) && ni->ni_he160_cf != 0) ? 160 : 80;
+			break;
 		case IEEE80211_CHAN_WIDTH_80:
 		case IEEE80211_CHAN_WIDTH_80P80:
-		case IEEE80211_CHAN_WIDTH_160:
 			width = 80;	/* VHT160/80+80 are not advertised */
 			break;
 		case IEEE80211_CHAN_WIDTH_40:
@@ -27667,6 +27951,8 @@ qwz_peer_assoc_h_phymode(struct qwz_softc *sc, struct ieee80211_node *ni,
 		if (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan))
 			phymode = width >= 40 ? MODE_11AX_HE40_2G :
 			    MODE_11AX_HE20_2G;
+		else if (width >= 160)
+			phymode = MODE_11AX_HE160;
 		else if (width >= 80)
 			phymode = MODE_11AX_HE80;
 		else if (width >= 40)
@@ -27874,8 +28160,16 @@ qwz_peer_assoc_h_vht(struct qwz_softc *sc, struct ieee80211_node *ni,
 	case IEEE80211_CHAN_WIDTH_80:
 	case IEEE80211_CHAN_WIDTH_80P80:
 	case IEEE80211_CHAN_WIDTH_160:
-		/* 80 MHz in all three cases, if the vdev runs that wide. */
-		if (qwz_vdev_width(&sc->sc_vif) == 0 ||
+		/*
+		 * 80 MHz in all three cases, if the vdev runs that wide. macOS (160 MHz): an HE peer on a 160 MHz
+		 * vdev gets the 160 MHz flag instead (ath12k_peer_assoc_h_vht sets one of the two), and the
+		 * firmware is given the AP's own width bits, which the negotiated value never holds.
+		 */
+		if (arg->peer_phymode == MODE_11AX_HE160) {
+			arg->bw_160 = true;
+			arg->peer_vht_caps |= ni->ni_vhtcaps_peer & (IEEE80211_VHTCAP_SUPP_CHAN_WIDTH_MASK |
+			    IEEE80211_VHTCAP_SHORT_GI_160 | IEEE80211_VHTCAP_EXT_NSS_BW_MASK);
+		} else if (qwz_vdev_width(&sc->sc_vif) == 0 ||
 		    qwz_vdev_width(&sc->sc_vif) >= 80)
 			arg->bw_80 = true;
 		break;
@@ -28150,14 +28444,22 @@ qwz_peer_assoc_h_he(struct qwz_softc *sc, struct ieee80211_node *ni,
 	if (!user_rate_valid)
 		he_mcs_mask[rx_nss - 1] = he_mcs_mask[he_nss - 1];
 
-	switch (ni->ni_chw) {
+	/* macOS (160 MHz): the 160 MHz sets go to the firmware only for a peer in the 160 MHz mode. */
+	switch (arg->peer_phymode == MODE_11AX_HE160 ? IEEE80211_CHAN_WIDTH_160 : IEEE80211_CHAN_WIDTH_80) {
 	case IEEE80211_CHAN_WIDTH_160:
 	case IEEE80211_CHAN_WIDTH_80P80:
-		v = le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_160);
+		/*
+		 * macOS (160 MHz): what both sides can do, as mac80211 hands it to ath12k (it intersects the peer's
+		 * maps with the local ones, ieee80211_he_cap_ie_to_sta_he_cap): the AP may run more streams at
+		 * 160 MHz than this station does.
+		 */
+		v = ieee80211_he_mcs_intersection(le16toh(sc->sc_ic.ic_he_mcs_nss_supp.tx_mcs_160),
+		    le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_160));
 		v = qwz_peer_assoc_h_he_limit(v, he_mcs_mask);
 		arg->peer_he_rx_mcs_set[WMI_HECAP_TXRX_MCS_NSS_IDX_160] = v;
 
-		v = le16toh(ni->ni_he_mcs_nss_supp.tx_mcs_160);
+		v = ieee80211_he_mcs_intersection(le16toh(sc->sc_ic.ic_he_mcs_nss_supp.rx_mcs_160),
+		    le16toh(ni->ni_he_mcs_nss_supp.tx_mcs_160));
 		arg->peer_he_tx_mcs_set[WMI_HECAP_TXRX_MCS_NSS_IDX_160] = v;
 
 		arg->peer_he_mcs_count++;
@@ -28198,6 +28500,16 @@ qwz_peer_assoc_h_he(struct qwz_softc *sc, struct ieee80211_node *ni,
 
 	max_nss = (uint8_t)MIN((int)max_nss, (int)sc->num_tx_chains);
 	arg->peer_nss = (uint32_t)MIN(rx_nss, (int)max_nss);
+
+	/* macOS (160 MHz), ath12k_peer_assoc_h_he(): the streams at 160 MHz go in the bandwidth/NSS override. */
+	if (arg->peer_phymode == MODE_11AX_HE160) {
+		int tx_nss = sc->he160_txnss;
+		int nss_160 = MIN((int)arg->peer_nss, tx_nss);
+
+		arg->peer_nss = (uint32_t)MIN(rx_nss, (int)sc->num_rx_chains);
+		if (nss_160 > 0)
+			arg->peer_bw_rxnss_override = QWZ_BW_NSS_MAP_ENABLE | (uint32_t)(nss_160 - 1);
+	}
 
 	DNPRINTF(QWZ_D_MAC, "%s: he peer %s nss %d mcs cnt %d\n", __func__,
 	    ether_sprintf(arg->peer_mac), arg->peer_nss,
@@ -28511,6 +28823,9 @@ qwz_run(struct qwz_softc *sc)
 	 * width the peer is capped to the vdev's (qwz_vdev_width); the vdev
 	 * is not restarted.
 	 */
+	/* macOS (160 MHz): a network without keys has no handshake to wait for: reaching RUN completes the join. */
+	if ((ic->ic_flags & IEEE80211_F_RSNON) == 0)
+		sc->he160_strikes = 0;
 	if (arvif->is_started) {
 		struct wmi_vdev_start_req_arg chk = {};
 
@@ -28541,7 +28856,7 @@ qwz_run(struct qwz_softc *sc)
 
 		qwz_log("%s: HE assoc: peer %s phymode %s nss %u chw %d "
 		    "he mcs cnt %u rx 0x%04x/0x%04x tx 0x%04x/0x%04x "
-		    "hemode 0x%x max_mpdu %u ops 0x%x twt req %d resp %d\n",
+		    "hemode 0x%x max_mpdu %u ops 0x%x twt req %d resp %d; 160 MHz flag %d nss override 0x%x vht caps 0x%08x\n",
 		    sc->sc_dev.dv_xname, ether_sprintf(ni->ni_macaddr),
 		    qwz_wmi_phymode_str((enum wmi_phy_mode)peer_arg.peer_phymode),
 		    peer_arg.peer_nss, ni->ni_chw, peer_arg.peer_he_mcs_count,
@@ -28550,7 +28865,8 @@ qwz_run(struct qwz_softc *sc)
 		    peer_arg.peer_he_tx_mcs_set[WMI_HECAP_TXRX_MCS_NSS_IDX_80],
 		    peer_arg.peer_he_tx_mcs_set[WMI_HECAP_TXRX_MCS_NSS_IDX_160],
 		    hemode, peer_arg.peer_max_mpdu, peer_arg.peer_he_ops,
-		    peer_arg.twt_requester, peer_arg.twt_responder);
+		    peer_arg.twt_requester, peer_arg.twt_responder,
+		    peer_arg.bw_160 ? 1 : 0, peer_arg.peer_bw_rxnss_override, peer_arg.peer_vht_caps);
 
 		ret = qwz_wmi_vdev_set_param_cmd(sc, arvif->vdev_id, pdev_id,
 		    WMI_VDEV_PARAM_SET_HEMU_MODE, hemode);

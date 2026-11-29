@@ -643,8 +643,15 @@ void AirportItlwmSkywalkInterface::publishWCLBeacon(const ieee80211_node *node, 
         }
     }
     memcpy(metadata + 1, ies, length);
-    metadata->ieLength = uint32_t(AirportWCL::selectWPA2TransitionMode(
-        reinterpret_cast<uint8_t *>(metadata + 1), length));
+    /*
+     * With WPA3 on (debug.qwz.wpa3, 1 at start with -itlwmwpa3), keep the real AKMs so macOS can select SAE: where
+     * the AP offers hash-to-element, and, with debug.qwz.saehnp 1, also where it does not (hunting-and-pecking).
+     * Otherwise a transition network is shown as WPA2, as before.
+     */
+    if (!AirportWCL::showsSAE(qwz_wpa3 != 0, qwz_saehnp != 0,
+                              AirportWCL::advertisesSAEH2E(reinterpret_cast<const uint8_t *>(metadata + 1), length)))
+        metadata->ieLength = uint32_t(AirportWCL::selectWPA2TransitionMode(
+            reinterpret_cast<uint8_t *>(metadata + 1), length));
     size_t messageSize = sizeof(*metadata) + metadata->ieLength;
     if (assocNotified && IEEE80211_ADDR_EQ(node->ni_bssid, joinBSSID)) {
         wclBssValid = messageSize <= sizeof(wclBssInfo);
@@ -830,8 +837,8 @@ void AirportWCL::logJoinRaw(const void *buffer, size_t length)
         verdict = "REJECT candidate count";
     else if (!ssidLength || ssidLength > 32)
         verdict = "REJECT ssid length";
-    else if (keyLength > 32)
-        verdict = "REJECT keyLength > 32";
+    else if (keyLength > 64)
+        verdict = "REJECT keyLength > 64";
     else if (rsnLength > 257)
         verdict = "REJECT rsnLength > 257";
     else if (length < 0x218 + size_t(count) * 18)
@@ -920,6 +927,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
           AirportWCL::legacyAuthName(auth), join.keyLength, join.keyCipher,
           AirportWCL::isPassphrase(join) ? " (passphrase)" : "", join.rsnLength);
     bool personal = auth == AirportWCL::LegacyAuth::Personal;
+    bool sae = auth == AirportWCL::LegacyAuth::PersonalSAE;
     bool enterprise = auth == AirportWCL::LegacyAuth::Enterprise;
     bool supported = auth != AirportWCL::LegacyAuth::Invalid;
     ieee80211com *ic = fHalService->get80211Controller();
@@ -967,6 +975,11 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     }
     if (ic->ic_state == IEEE80211_S_RUN || ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC)
         leaveWCLNetwork();
+    // WPA3: debug.qwz.wpa3 takes effect here, after the previous association was left (its goodbye still goes out
+    // under that association's rules) and before anything of the new join is set up.
+    qwz_wpa3_sync(ic);
+    // 160 MHz: debug.qwz.he160 takes effect here in the same way (this station's HE capabilities).
+    qwz_he160_sync(ic);
     ieee80211_disable_rsn(ic);
     ieee80211_disable_wep(ic);
     explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
@@ -974,13 +987,14 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     ic->ic_flags &= ~(IEEE80211_F_AUTO_JOIN | IEEE80211_F_PSK);
     ic->ic_wcl_enterprise = enterprise;
 
-    if (personal || enterprise) {
+    /* SAE uses the WPA path with AKM SAE and a password token instead of a PSK. */
+    if (personal || sae || enterprise) {
         ieee80211_wpaparams wpa = {};
         wpa.i_enabled = 1;
         if (join.upperAuth & (APPLE80211_AUTHTYPE_WPA | APPLE80211_AUTHTYPE_WPA_PSK))
             wpa.i_protos |= IEEE80211_WPA_PROTO_WPA1;
-        if (join.upperAuth & (APPLE80211_AUTHTYPE_WPA2 | APPLE80211_AUTHTYPE_WPA2_PSK |
-                              APPLE80211_AUTHTYPE_SHA256_PSK | APPLE80211_AUTHTYPE_SHA256_8021X))
+        if ((join.upperAuth & (APPLE80211_AUTHTYPE_WPA2 | APPLE80211_AUTHTYPE_WPA2_PSK |
+                              APPLE80211_AUTHTYPE_SHA256_PSK | APPLE80211_AUTHTYPE_SHA256_8021X)) || sae)
             wpa.i_protos |= IEEE80211_WPA_PROTO_WPA2;
         if (join.upperAuth & (APPLE80211_AUTHTYPE_WPA_PSK | APPLE80211_AUTHTYPE_WPA2_PSK))
             wpa.i_akms |= IEEE80211_WPA_AKM_PSK;
@@ -990,15 +1004,11 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
             wpa.i_akms |= IEEE80211_WPA_AKM_SHA256_PSK;
         if (join.upperAuth & APPLE80211_AUTHTYPE_SHA256_8021X)
             wpa.i_akms |= IEEE80211_WPA_AKM_SHA256_8021X;
-        if (join.upperAuth & APPLE80211_AUTHTYPE_WPA3_SAE) {
-            wpa.i_protos |= IEEE80211_WPA_PROTO_WPA2;
-            wpa.i_akms |= IEEE80211_WPA_AKM_PSK;  /* SAE falls back to PSK AKM for now */
-        }
-        if (join.upperAuth & APPLE80211_AUTHTYPE_WPA3_FT_SAE) {
-            wpa.i_protos |= IEEE80211_WPA_PROTO_WPA2;
-            wpa.i_akms |= IEEE80211_WPA_AKM_PSK;
-        }
-        wpa.i_ciphers = IEEE80211_WPA_CIPHER_CCMP | IEEE80211_WPA_CIPHER_TKIP;
+        if (sae)
+            wpa.i_akms |= IEEE80211_WPA_AKM_SAE;
+        /* SAE only permits CCMP, never TKIP. */
+        wpa.i_ciphers = sae ? IEEE80211_WPA_CIPHER_CCMP :
+            IEEE80211_WPA_CIPHER_CCMP | IEEE80211_WPA_CIPHER_TKIP;
         if (join.rsnLength >= 8 && join.rsn[0] == IEEE80211_ELEMID_RSN &&
             join.rsn[4] == 0 && join.rsn[5] == 0x0f && join.rsn[6] == 0xac) {
             if (join.rsn[7] == 2) wpa.i_groupcipher = IEEE80211_WPA_CIPHER_TKIP;
@@ -1009,9 +1019,34 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
             explicit_bzero(&join, sizeof(join));
             return kIOReturnBadArgument;
         }
-        if (personal) {
+        if (sae) {
+            /*
+             * Derive the token from the raw SAE password; net80211 derives the password element per peer.
+             * Fail cleanly on an invalid password or network name, or a join racing the boot argument.
+             */
+            if (!ic->ic_wpa3 ||
+                ieee80211_sae_password_to_pt(ic->ic_sae_pt, join.key, join.keyLength,
+                                             join.ssid, join.ssidLength) != 0) {
+                qwz_log("airport: WCL join: WPA3-Personal refused (wpa3 %d, password length %u)\n",
+                        ic->ic_wpa3, join.keyLength);
+                ieee80211_disable_rsn(ic);
+                explicit_bzero(&join, sizeof(join));
+                return kIOReturnUnsupported;
+            }
+            ic->ic_sae_pt_valid = 1;
+            /*
+             * Hunting-and-pecking (an AP without hash-to-element) works on the password itself: keep it for the
+             * join when debug.qwz.saehnp allows that method. ieee80211_disable_rsn erases it with the token.
+             */
+            if (qwz_saehnp != 0 && join.keyLength <= sizeof(ic->ic_sae_password)) {
+                memcpy(ic->ic_sae_password, join.key, join.keyLength);
+                ic->ic_sae_password_len = uint8_t(join.keyLength);
+            }
+            qwz_log("airport: WCL join: WPA3-Personal (SAE), password length %u; hunting-and-pecking %s\n", join.keyLength,
+                    ic->ic_sae_password_len ? "allowed for an AP without hash-to-element" : "off (debug.qwz.saehnp 0)");
+        } else if (personal) {
             if (AirportWCL::isPassphrase(join)) {
-                char passphrase[33] = {};
+                char passphrase[64] = {};
                 memcpy(passphrase, join.key, join.keyLength);
                 pbkdf2_sha1(passphrase, join.ssid, join.ssidLength, 4096,
                             ic->ic_psk, sizeof(ic->ic_psk));

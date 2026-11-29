@@ -1303,7 +1303,10 @@ getCARD_CAPABILITIES(OSObject *object,
     // bits make macOS issue it). 0 leaves the blob byte-identical; read at every call and applied after the assignments above.
     // 1: the Ersiter route (caps[6] 0x01, caps[9] 0x08), 2: the MtkWireless route (caps[2] 0x01, caps[5] 0x08), 3: both.
     // Reset to 0 after each cell (T9).
-    if (qwz_capsae == 1 || qwz_capsae == 3) {
+    // WPA3 (-itlwmwpa3): Apple80211Associate2 filters SAE on the MFP bit and WCL requires capability byte 9 bit 3
+    // for SAE; airportd rejects the join otherwise (from ForbiddenItlwm, where this is proven on Tahoe).
+    // debug.qwz.wpa3 is the switch (1 at start only with the boot argument); read at every call like the matrix above.
+    if (qwz_capsae == 1 || qwz_capsae == 3 || qwz_wpa3 != 0) {
         cd->capabilities[6] |= 0x01;
         cd->capabilities[9] |= 0x08;
     }

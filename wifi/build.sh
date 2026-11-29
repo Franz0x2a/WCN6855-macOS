@@ -18,7 +18,7 @@ VERSION=$(cat VERSION)
 PRODUCT=${PRODUCT:-all}
 
 COMMON=(-arch x86_64 -mmacosx-version-min=13.0 -fapple-kext -mkernel -nostdinc
-  -isystem "$MKSDK/Headers" -isystem itl80211/openbsd -isystem itl80211 -isystem include -iquote itl80211/linux -I qwz -I controller -I firmware
+  -isystem "$MKSDK/Headers" -isystem itl80211/openbsd -isystem itl80211 -isystem include -iquote itl80211/linux -I qwz -I controller -I firmware -I sae
   -include controller/PrivateSPI.pch
   -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -D__PRIVATE_SPI__ -DIEEE80211_STA_ONLY
   -DITLWM_VERSION=\"$VERSION\" -DGIT_COMMIT=\"$(git rev-parse --short HEAD 2>/dev/null || echo none)\"
@@ -39,7 +39,7 @@ build_kext() {
   local fail=0 pids=() s o p l
   for s in $SRCS; do
     o=$OBJ/${s//\//_}.o
-    if [ ! -f "$o" ] || [ "$s" -nt "$o" ] || [ VERSION -nt "$o" ] || [ -n "$(find qwz include controller airport itl80211 firmware -name '*.h*' -newer "$o" 2>/dev/null | head -1)" ]; then
+    if [ ! -f "$o" ] || [ "$s" -nt "$o" ] || [ VERSION -nt "$o" ] || [ -n "$(find qwz include controller airport itl80211 firmware sae -name '*.h*' -newer "$o" 2>/dev/null | head -1)" ]; then
       ( xcrun clang++ "${FLAGS[@]}" -c "$s" -o "$o" 2> "$o.log" || { echo "FAIL $s"; exit 1; } ) &
       pids+=($!)
       if [ ${#pids[@]} -ge 10 ]; then wait "${pids[0]}" || fail=1; pids=("${pids[@]:1}"); fi
@@ -87,7 +87,8 @@ build_kext() {
   echo "$NAME $VERSION $(shasum -a 256 "$KEXT/Contents/MacOS/$NAME" | cut -c1-8) $(stat -f %z "$KEXT/Contents/MacOS/$NAME") B -> $KEXT"
 }
 
-CORE=$(find itl80211 include/HAL qwz firmware -name '*.c' -o -name '*.cpp' | sort)
+# sae/: the SAE password element by hunting-and-pecking (WPA3 toward an AP without hash-to-element)
+CORE=$(find itl80211 include/HAL qwz firmware sae -name '*.c' -o -name '*.cpp' | sort)
 
 if [ "$PRODUCT" = all ] || [ "$PRODUCT" = QwzMac ]; then
   build_kext QwzMac Info.plist qwzmac "$CORE $(find controller -name '*.cpp' | sort)"

@@ -402,13 +402,12 @@ ieee80211_kdf(const u_int8_t *key, size_t key_len, const u_int8_t *label,
 /*
  * Derive Pairwise Transient Key (PTK) (see 8.5.1.2).
  */
+#define IEEE80211_PTK_LEN_CCMP	48	/* KCK 16 + KEK 16 + TK 16 */
 void
 ieee80211_derive_ptk(enum ieee80211_akm akm, const u_int8_t *pmk,
     const u_int8_t *aa, const u_int8_t *spa, const u_int8_t *anonce,
     const u_int8_t *snonce, struct ieee80211_ptk *ptk)
 {
-	void (*kdf)(const u_int8_t *, size_t, const u_int8_t *, size_t,
-        const u_int8_t *, size_t, u_int8_t *, size_t);
     u_int8_t buf[2 * IEEE80211_ADDR_LEN + 2 * EAPOL_KEY_NONCE_LEN];
     int ret;
 
@@ -422,9 +421,21 @@ ieee80211_derive_ptk(enum ieee80211_akm akm, const u_int8_t *pmk,
     memcpy(&buf[12], ret ? anonce : snonce, EAPOL_KEY_NONCE_LEN);
     memcpy(&buf[44], ret ? snonce : anonce, EAPOL_KEY_NONCE_LEN);
 
-    kdf = ieee80211_is_sha256_akm(akm) ? ieee80211_kdf : ieee80211_prf;
-    (*kdf)(pmk, IEEE80211_PMK_LEN, (const u_int8_t *)"Pairwise key expansion", 23,
-        buf, sizeof buf, (u_int8_t *)ptk, sizeof(*ptk));
+    /*
+     * macOS (WCN7850, WPA3), after ForbiddenItlwm's PTKDerivation: a SHA-256 AKM (SAE, PSK-SHA256,
+     * 802.1X-SHA256) derives exactly the 384 bits of a CCMP PTK with KDF-SHA-256, and the label goes in
+     * without its terminating NUL (IEEE Std 802.11-2020 12.7.1.3 and 12.7.1.6.2). The length is part of
+     * what is hashed: asking for the whole 512-bit structure, with the NUL, gave other keys, and the
+     * access point ignored message 2 (w1 hardware, 2026-11-29). The SHA-1 PRF is as before: its label
+     * includes the NUL, and its first 384 bits do not depend on the length asked for.
+     */
+    if (ieee80211_is_sha256_akm(akm)) {
+        memset(ptk, 0, sizeof(*ptk));
+        ieee80211_kdf(pmk, IEEE80211_PMK_LEN, (const u_int8_t *)"Pairwise key expansion", 22,
+            buf, sizeof buf, (u_int8_t *)ptk, IEEE80211_PTK_LEN_CCMP);
+    } else
+        ieee80211_prf(pmk, IEEE80211_PMK_LEN, (const u_int8_t *)"Pairwise key expansion", 23,
+            buf, sizeof buf, (u_int8_t *)ptk, sizeof(*ptk));
 }
 
 static void
@@ -507,6 +518,12 @@ ieee80211_eapol_key_mic(struct ieee80211_eapol_key *key, const u_int8_t *kck)
         memcpy(key->mic, digest, EAPOL_KEY_MIC_LEN);
         break;
     case EAPOL_KEY_DESC_V3:
+    case EAPOL_KEY_DESC_USE_AKM:
+        /*
+         * SAE uses descriptor version 0 ("use the AKM") and AES-CMAC for
+         * the MIC, just like V3.  OWE is not supported here, and it is the
+         * only other AKM that selects version 0.
+         */
         AES_CMAC_Init(&ctx.cmac);
         AES_CMAC_SetKey(&ctx.cmac, kck);
         AES_CMAC_Update(&ctx.cmac, (u_int8_t *)key, len);
@@ -573,6 +590,7 @@ ieee80211_eapol_key_encrypt(struct ieee80211com *ic,
         break;
     case EAPOL_KEY_DESC_V2:
     case EAPOL_KEY_DESC_V3:
+    case EAPOL_KEY_DESC_USE_AKM:
         if (len < 16 || (len & 7) != 0) {
             /* insert padding */
             n = (len < 16) ? 16 - len : 8 - (len & 7);
@@ -626,6 +644,7 @@ ieee80211_eapol_key_decrypt(struct ieee80211_eapol_key *key,
         return 0;
     case EAPOL_KEY_DESC_V2:
     case EAPOL_KEY_DESC_V3:
+    case EAPOL_KEY_DESC_USE_AKM:
         /* Key Data Length must be a multiple of 8 */
         if (len < 16 + 8 || (len & 7) != 0)
             return 1;

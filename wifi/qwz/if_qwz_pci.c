@@ -680,6 +680,21 @@ qwz_pci_disestablish_all(struct qwz_pci_softc *psc)
 }
 #endif
 
+/*
+ * macOS (WPA3): bring the stack's switch in line with debug.qwz.wpa3. Called at attach and at the start of every join
+ * macOS asks for, never during an association: the capability bit below also decides whether this station offers
+ * management frame protection in its RSN element and marks robust management frames for protection.
+ */
+void
+qwz_wpa3_sync(struct ieee80211com *ic)
+{
+	ic->ic_wpa3 = qwz_wpa3 != 0;
+	if (ic->ic_wpa3)
+		ic->ic_caps |= IEEE80211_C_MFP;
+	else
+		ic->ic_caps &= ~IEEE80211_C_MFP;
+}
+
 void
 qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 {
@@ -989,6 +1004,43 @@ qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 #endif
 	    IEEE80211_C_SHSLOT |	/* short slot time supported */
 	    IEEE80211_C_SHPREAMBLE;	/* short preamble supported */
+
+	/*
+	 * macOS: WPA3-Personal (SAE) is opt-in with the -itlwmwpa3 boot argument (the name ForbiddenItlwm uses,
+	 * whose implementation this is). It changes the RSN element this station sends (management frame
+	 * protection, the RSN extension element) and replaces the open authentication with the SAE commit and
+	 * confirm exchange. Without it SAE is off and WPA2 joins are exactly as before. Management frame
+	 * protection is needed for SAE; the group key (BIP) is handled in software, the firmware does the rest.
+	 */
+	{
+		int wpa3 = 0;
+
+		/* debug.qwz.wpa3 starts as the boot argument says and can be changed while running (qwz_wpa3_sync). */
+		qwz_wpa3 = PE_parse_boot_argn("-itlwmwpa3", &wpa3, sizeof(wpa3)) ? 1 : 0;
+		qwz_wpa3_sync(ic);
+		qwz_log("qwz: wpa3: %s at start (boot argument -itlwmwpa3 %s); debug.qwz.wpa3 changes it for the next join\n",
+		    qwz_wpa3 ? "on" : "off", qwz_wpa3 ? "given" : "not given");
+		/* macOS (160 MHz): debug.qwz.he160 starts as the -qwzhe160 boot argument says; the capabilities follow it once the firmware has reported them (qwz_mac_setup_he_cap) and at every join. */
+		qwz_he160 = PE_parse_boot_argn("-qwzhe160", &wpa3, sizeof(wpa3)) ? 1 : 0;
+		/* macOS (W6): debug.qwz.nativesamechan starts as qwzawdlsamechan=N says (1 or 2; anything else leaves it 0): the AirDrop radio on the station's own channel when that is 44 or 149. */
+		wpa3 = 0;
+		if (PE_parse_boot_argn("qwzawdlsamechan", &wpa3, sizeof(wpa3)) && (wpa3 == 1 || wpa3 == 2)) {
+			qwz_nativesamechan = wpa3;
+			qwz_log("qwz: awdl: the AirDrop radio starts on the station's own channel when that is 44 or 149 (boot argument qwzawdlsamechan=%d)\n", wpa3);
+		}
+		wpa3 = 1;
+		qwz_nativescanpromisc = !(PE_parse_boot_argn("qwzawdlscanrx", &wpa3, sizeof(wpa3)) && wpa3 == 0);
+		wpa3 = 0;
+		qwz_nativehomelisten = PE_parse_boot_argn("qwzawdlhomelisten", &wpa3, sizeof(wpa3)) && wpa3 == 1;
+		wpa3 = 0;
+		qwz_nativerxctl = PE_parse_boot_argn("qwzawdlrxctl", &wpa3, sizeof(wpa3)) && wpa3 == 1;
+		/* macOS (W9): the repair of a same-channel AirDrop cell after a station scan (qwzawdlscanfix=1..4) and the scan hold (qwzawdlscanhold=1); both off unless given. */
+		wpa3 = 0;
+		if (PE_parse_boot_argn("qwzawdlscanfix", &wpa3, sizeof(wpa3)) && wpa3 >= 1 && wpa3 <= 4)
+			qwz_nativescanfix = wpa3;
+		wpa3 = 0;
+		qwz_nativescanhold = PE_parse_boot_argn("qwzawdlscanhold", &wpa3, sizeof(wpa3)) && wpa3 == 1;
+	}
 
 	ic->ic_sup_rates[IEEE80211_MODE_11A] = ieee80211_std_rateset_11a;
 	ic->ic_sup_rates[IEEE80211_MODE_11B] = ieee80211_std_rateset_11b;

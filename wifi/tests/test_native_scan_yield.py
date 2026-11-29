@@ -46,6 +46,8 @@ struct qwz_softc {
 };
 static qwz_softc *qwz_mon_sc;
 static int qwz_moncoexscan=1,qwz_moncoexdwell=100,qwz_moncoexrest=100;
+static int qwz_nativescanhold=0,same_channel_up=0;  // W9: the scan hold for a native cell on the station's own channel
+static int qwz_mon_native_same_channel_up(qwz_softc *) {return same_channel_up;}
 static uint64_t now;
 static uint64_t getnsecuptime(){return now;}
 static int qwz_mon_fw_unavail(qwz_softc *sc){return sc->dead;}
@@ -150,6 +152,11 @@ int main() {
     assert(!qwz_mon_scan_hold(&sc.sc_ic)); // native scans must reach firmware
     sc.mon_native_owned=0; assert(qwz_mon_scan_hold(&sc.sc_ic));
     sc.mon_native_owned=1; sc.hold=1; assert(qwz_mon_scan_hold(&sc.sc_ic)); sc.hold=0;
+    // W9: the native cell keeps real scans unless the hold is asked for AND it sits on the station's own channel.
+    same_channel_up=1; assert(!qwz_mon_scan_hold(&sc.sc_ic));
+    qwz_nativescanhold=1; assert(qwz_mon_scan_hold(&sc.sc_ic));
+    same_channel_up=0; assert(!qwz_mon_scan_hold(&sc.sc_ic));
+    qwz_nativescanhold=0;
     assert(qwz_mon_scan_drain(&sc)==0 && sleeps==0);
     // Pending but unsent visit withdraws; no WMI command goes out.
     sc.mon_dwell_inflight=1;

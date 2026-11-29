@@ -30,7 +30,7 @@ rates = reg[reg.index('\tATH12K_HW_RATE_OFDM_48M = 0,'):]
 rates = 'enum {\n' + rates[:rates.index('};') + 2]
 rc = reg[reg.index('#define ATH12K_RC_VERSION_OFFSET'):reg.index('/* Preamble types to be used with VDEV fixed rate configuration */')]
 # The cell applies the rate where its start already set the K1 parameters, and the visit task carries a later change.
-start = mon[mon.index('qwz_mon_vdev_start(struct qwz_softc *sc, int chan, uint32_t freq)\n{'):]
+start = mon[mon.index('qwz_mon_vdev_start(struct qwz_softc *sc, int chan, uint32_t freq, int restart)\n{'):]  # W9: also the restart of a running cell
 assert 'qwz_mon_cell_params(sc);' in start[:6000]
 task = mon[mon.index('qwz_mon_dwell_task_fn(void *arg)\n{'):]
 assert 'if (sc->mon_rate_applied != qwz_monrate)' in task[:1500] and 'qwz_mon_cell_rate(sc);' in task[:1500]

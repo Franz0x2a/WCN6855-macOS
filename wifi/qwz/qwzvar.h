@@ -34,6 +34,8 @@
  */
 
 #include "QwzSignal.hpp"
+#include "qwz_radio_rx.h"
+#include "qwz_scanfix.h"
 
 #ifdef QWZ_DEBUG
 #define DPRINTF(x...)		do { if (qwz_debug) printf(x); } while(0)
@@ -2204,6 +2206,22 @@ struct qwz_softc {
 	uint32_t			cfg_tx_chainmask;
 	uint32_t			cfg_rx_chainmask;
 	int				num_tx_chains;
+	/*
+	 * macOS (160 MHz): what the firmware offers for HE on a 160 MHz channel, from its capabilities at start
+	 * (qwz_mac_setup_he_cap): whether at all, with how many streams each way (ath12k_get_nss_160mhz), and the
+	 * VHT capability bits that go with it. debug.qwz.he160 decides whether it is used (qwz_he160_sync).
+	 */
+	int				he160_fw;
+	/*
+	 * Joins started on a 160 MHz channel that did not get as far as the key handshake (cleared when the peer
+	 * is authorised, and when debug.qwz.he160 is written with another value, he160_seen). After two in a row
+	 * joins stay at 80 MHz, so a 160 MHz channel that does not work cannot keep the station off the network.
+	 */
+	uint8_t				he160_strikes;
+	int				he160_seen;
+	uint8_t				he160_txnss;
+	uint8_t				he160_rxnss;
+	uint32_t			vht160_bits;
 	int				num_rx_chains;
 	/* Last unicast data frame received (qwz_dp_rx_h_rate), for the link display. */
 	uint32_t			sc_rx_rate_kbps;
@@ -2404,6 +2422,11 @@ struct qwz_softc {
 	/* qwz_mon.c: monitor-mode capture (debug.qwz.mon). */
 	struct qwz_vif			 sc_monvif;
 	int				 mon_active;
+	/* Qualcomm radio control: capability observer and opt-in persistent RX lease. */
+	uint32_t			 mon_radio_services, mon_radio_services_epoch;
+	int				 mon_radio_roc_busy; /* Cleared only by a real terminal event or a new epoch. */
+	struct qwz_radio_rx_state	 mon_radio_rx;
+	struct qwz_scanfix_state	 mon_scanfix;	/* W9: the cell on the station's channel is repaired after a station scan (qwz_scanfix.h) */
 	/*
 	 * K5 (L1-C1, debug.qwz.moncoex): the cell that shares the radio with the running station. mon_coex is 1 only while a coex cell runs (every K5 branch
 	 * tests it, never the sysctl, so a live write cannot flip a running cell); mon_coex_setup is 1 while qwz_mon_start of a coex cell is in progress
@@ -2414,9 +2437,45 @@ struct qwz_softc {
 	int				 mon_coex, mon_coex_setup, mon_coex_base_vdevs, mon_coex_base_peers, mon_coex_halt, mon_coex_swapped, mon_coex_probe;
 	int				 mon_native_auto, mon_native_manual, mon_native_owned;
 	int				 mon_native_preferred_channel;
+	int				 mon_native_preferred_user;	/* W6: 1 = the preferred channel was chosen while running (debug.qwz.mon), not by the kext's property list: only that outranks debug.qwz.nativesamechan */
 	uint64_t			 mon_native_next_ns, mon_native_pause_until_ns;
 	/* F2e: host-paced visits to the cell's channel (debug.qwz.moncoexdwell): one single-channel passive scan at a time on the station vdev */
 	struct task			 mon_dwell_task;
+	/*
+	 * W4 probe (debug.qwz.celldata, qwz_mon.c): the AirDrop device served through the firmware's data path.
+	 * state: 0 none, 1 set-up asked (mon_dp_task), 2 ready, -1 failed until celldata is written again or the
+	 * cell restarts; gen: bumped by every cell teardown, so a set-up that slept across one stops.
+	 */
+	struct task			 mon_dp_task;
+	int				 mon_dp_state;
+	int				 mon_dp_seen;
+	uint32_t			 mon_dp_gen;
+	uint8_t				 mon_dp_addr[IEEE80211_ADDR_LEN];
+	struct ieee80211_node		*mon_dp_ni;
+	uint32_t			 mon_dp_sub, mon_dp_suberr, mon_dp_other, mon_dp_done, mon_dp_acked;
+	uint32_t			 mon_dp_status[8];
+	uint32_t			 mon_dp_rate, mon_dp_agesum, mon_dp_agemax;
+	/*
+	 * W5: state 3 = removal asked (mon_dp_task; mon_dp_why says why). epoch: the firmware start the peer belongs to.
+	 * last_ms: the last data frame handed to the data path (an idle peer is removed). Per slot of the data
+	 * transmit ring: the frame as the cell built it, kept until its completion so that an unacknowledged one
+	 * joins the re-send list exactly as a management-path frame does. sc_dp_last_slot: the slot qwz_dp_tx used.
+	 */
+	const char			*mon_dp_why;
+	uint32_t			 mon_dp_epoch, mon_dp_last_ms, mon_dp_rx, mon_dp_kept, mon_dp_removed;
+	/*
+	 * W6: the data path follows the transfer. alt_addr is the other device unicast data frames were addressed to while
+	 * the peer was someone else, alt_n how many of them since alt_ms; mon_dp_switched counts the peers given up for it.
+	 */
+	uint8_t				 mon_dp_alt_addr[IEEE80211_ADDR_LEN];
+	uint32_t			 mon_dp_alt_n, mon_dp_alt_ms, mon_dp_switched;
+	int				 sc_dp_last_slot;
+	struct {
+		struct mbuf	*orig;
+		uint64_t	 first_ns;
+		uint32_t	 serial;
+		uint8_t		 tries;
+	}				 mon_dp_slot[512];
 	int				 mon_dwell_inflight, mon_dwell_onchannel;
 	int				 mon_dwell_submitting;	/* a WMI sender may sleep while a scan waits */
 	uint32_t			 mon_dwell_scan_id;	/* changes each visit, survives cell stop/restart */
@@ -2428,7 +2487,7 @@ struct qwz_softc {
 	uint8_t				 mon_coex_sta_addr[IEEE80211_ADDR_LEN];
 	uint64_t			 mon_coex_stopped_ns;
 	struct task			 mon_coex_task;	/* K5 (L1-C13, C14): runs in the gate on systq (the 1 s watchdog tick runs on the workloop thread, which may not sleep); NOT reference-counted */
-	int				 mon_coex_task_why;	/* bit 1 stop the cell, 2 restore the RX filter, 4 restart the station vdev; set by the tick, taken by the task */
+	int				 mon_coex_task_why;	/* bit 1 stop the cell, 2 restore the RX filter, 4 restart the station vdev, 8 start the native cell, 16 repair the cell after a scan (W9); set by the tick, taken by the task */
 	int				 mon_fw_dirty;	/* a cell ran: restart the firmware before the station */
 	int				 mon_chan;
 	uint32_t			 mon_freq;

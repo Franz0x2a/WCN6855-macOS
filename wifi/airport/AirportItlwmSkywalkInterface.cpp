@@ -9,6 +9,7 @@
 #include "AirportItlwmSkywalkInterface.hpp"
 #include "awdlnative/QwzAWDLInterface.hpp"	/* F1 (native AWDL) */
 #include "qwz_log.h"
+#include "qwz_life.h"	/* W6: qwz_rangedump */
 
 /* The first few calls of a link getter go to the log ring: what is asked, what is answered. */
 #define LINK_TRACE(fmt, ...) do { \
@@ -340,14 +341,34 @@ getSSID(struct apple80211_ssid_data *sd)
     return 6;
 }
 
-IOReturn AirportItlwmSkywalkInterface::noteRangingUnsupported(const char *operation)
+/*
+ * Ranging (macOS asks for it to unlock with an Apple Watch: a keyed distance measurement over the AirDrop radio) is not
+ * implemented, and every request answers unsupported. W6, evidence only: each of the first sixteen requests is logged,
+ * then every power of two; with debug.qwz.rangedump at 1 the line is followed by the first bytes of the request, so that
+ * the layout macOS uses can be read. At most 32 bytes, never past the end of the page the request starts in (a pointer
+ * the family hands over is mapped, hence so is the rest of its page), and never for AUTHENTICATE, which carries a key.
+ */
+IOReturn AirportItlwmSkywalkInterface::noteRangingUnsupported(const char *operation, const void *request, bool secret)
 {
     static uint32_t calls;
     const uint32_t count = __atomic_add_fetch(&calls, 1u, __ATOMIC_RELAXED);
-    if (count <= 4 || (count & (count - 1)) == 0) {
+    if (count <= 16 || (count & (count - 1)) == 0) {
         setProperty("QwzRangingLastUnsupported", operation);
         setProperty("QwzRangingUnsupportedRequests", count, 32);
         qwz_log("airport: ranging: %s unsupported (request %u)\n", operation, count);
+        if (qwz_rangedump != 0 && !secret && request != nullptr && (uintptr_t)request >= 0xffffff8000000000ULL) {
+            const uint8_t *d = static_cast<const uint8_t *>(request);
+            const size_t room = 0x1000 - ((uintptr_t)d & 0xfff);
+            const size_t n = room < 32 ? room : 32;
+            char hex[3 * 32 + 1];
+            size_t o = 0;
+
+            hex[0] = '\0';
+            for (size_t i = 0; i < n && o + 4 <= sizeof(hex); i++)
+                o += snprintf(hex + o, sizeof(hex) - o, "%s%02x", i ? " " : "", d[i]);
+            qwz_log("airport: ranging: %s request %u, first %u bytes%s: %s\n", operation, count, (unsigned)n,
+                    n < 32 ? " (page end)" : "", hex);
+        }
     }
     return kIOReturnUnsupported;
 }

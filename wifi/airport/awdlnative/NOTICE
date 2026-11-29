@@ -11,3 +11,10 @@ QwzAWDLController.cpp = lines 911-1239 (the controller's AWDL methods and the it
 both renamed and otherwise unchanged; QwzAWDLRadio.cpp is ours (the radio-side answers, stubs in F1).
 Boot-args keep ForbiddenItlwm's names (-itlawdl*) so the two trees stay comparable; the one new switch is
 -qwzawdlnative, which replaces -itlawdliface as the master switch.
+
+2026-11-29: include/AWDLDataPayload.hpp also incorporates ForbiddenItlwm's
+per-frame extension/presence RX correction, commit
+ff4b4f3ea4fbcbdcb0b1aa7bd30c85d9cf4d185b (2026-11-24), GPL-2.0.
+The WCN7850 adaptation adds a strict legacy decoding option with boot off
+switch -qwzawdldatastrict, forwarded through AWDLDataFrame.hpp and the native
+interface, plus regression checks. Other framing/ownership checks remain.

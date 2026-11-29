@@ -23,6 +23,7 @@
 #include <AWDLFrameParser.hpp>
 #include <AWDLProbePolicy.hpp>
 #include "qwz_mon.h"
+#include "qwz_life.h"	/* W9: qwz_nativescanfix */
 #include <AWDLVisitPlan.hpp>
 #include "qwz_log.h"
 #include <sys/mbuf.h>
@@ -44,6 +45,13 @@ unsigned itlAWDLChannelClass()
 
 namespace {
 constexpr uint64_t kDataActiveUS = 1000000;		/* data moved in the last second: fast pacing */
+/*
+ * W4, for the Bluetooth side (which must not key anything on awdl0 existing): QwzAWDLDataActive in the I/O Registry is
+ * true from the first native AWDL unicast data frame sent or received until three seconds have passed without one,
+ * so that the gaps while the other device is on another channel do not make it flap. QwzAWDLDataActiveChanged is the
+ * uptime in milliseconds of its last change (the clock of the log ring's timestamps). Both are read-only evidence.
+ */
+constexpr uint64_t kDataActivePublishHoldUS = 3000000;
 constexpr uint64_t kSyncDataIntervalUS = 100000;	/* sync frame every 100 ms while data moves */
 constexpr unsigned kPumpBudget = 16;			/* awdl0 packets per tick at most */
 constexpr unsigned kScratchBytes = 2400 + 4;		/* QWZ_MONTX_MAXFRAME plus the four bytes the hand-off expects */
@@ -67,8 +75,10 @@ void AirportItlwm::awdlNativeRadioStart()
 		awdlNativeRssiFallback = value;
 	memset(&awdlNativeStats, 0, sizeof(awdlNativeStats));
 	awdlNativeLastSyncUS = awdlNativeLastDataUS = awdlNativeLastPublishUS = 0;
+	awdlNativeDataActivePublished = -1;
 	awdlNativeLastRxBytes = awdlNativeLastAckedBytes = 0;
 	awdlNativePeerTiming.reset();
+	memset(awdlNativeSeqSeen, 0, sizeof(awdlNativeSeqSeen));
 	awdlNativeTimingCell = 0;
 	int timingOff = 0;
 	awdlNativePeerTimingEnabled = !PE_parse_boot_argn("-qwzawdlpeerpauseoff", &timingOff, sizeof(timingOff));
@@ -92,7 +102,7 @@ void AirportItlwm::awdlNativeRadioStart()
 	qwz_mon_native_auto_enable(!PE_parse_boot_argn("-qwzawdlmanual", &manual, sizeof(manual)));
 	awdlNativeTimer->setTimeoutMS(50);
 	setProperty("QwzAWDLRadio", "started");
-	setProperty("QwzAWDLRadioBuild", "f2v-20261115");
+	setProperty("QwzAWDLRadioBuild", "w10-20261129");
 	setProperty("QwzAWDLPeerTimingEnabled", awdlNativePeerTimingEnabled);
 	qwz_log("airport: awdl0: native radio started (cell %d, rssi fallback %d)\n", qwz_mon_status(), awdlNativeRssiFallback);
 	qwz_log_publish();
@@ -143,8 +153,8 @@ void AirportItlwm::awdlNativeRadioInput(const uint8_t *frame, size_t len, uint16
 		size_t frameLength = fcs ? body : ItlAWDL::trimZeroPadding(frame, body);
 		if (frameLength != body)
 			++st.rxActionTrimmed;
-		if (awdlNativePeerTimingEnabled)
-			awdlNativePeerTiming.noteAction(frame, frameLength, chan, nowUS());
+		if (awdlNativePeerTimingEnabled && awdlNativePeerTiming.noteAction(frame, frameLength, chan, nowUS()))
+			awdlNativeSequenceEvidence(frame + 10, chan);
 		if (rssi == 0) {
 			rssi = int8_t(awdlNativeRssiFallback);
 			++st.rssiFallbacks;
@@ -201,6 +211,39 @@ void AirportItlwm::awdlNativeRadioInput(const uint8_t *frame, size_t len, uint16
 }
 
 /*
+ * W6, evidence only (in the gate, as its caller): the channel sequence a device announces in its own sync frames, sixteen
+ * entries of one extended availability window each, shown when the device is first heard on this cell and whenever the
+ * sequence changes, at most once in two seconds per device. It says on which channels that device listens and for how
+ * much of the time it is on ours, which is what decides how fast a transfer to or from it can be; an idle iPhone was on
+ * 149 in 2 to 5 of the 16 entries on 2026-11-15. Nothing reads this back.
+ */
+void AirportItlwm::awdlNativeSequenceEvidence(const uint8_t *address, uint8_t chan)
+{
+	const auto *peer = awdlNativePeerTiming.find(address);
+	if (peer == nullptr)
+		return;
+	auto &seen = awdlNativeSeqSeen[peer - awdlNativePeerTiming.peers];
+	const auto &s = peer->schedule;
+	const uint64_t now = nowUS();
+	const bool same = seen.valid && !memcmp(seen.address, address, 6);
+	if (same && seen.channel == chan && !memcmp(seen.channels, s.channels, sizeof(seen.channels)))
+		return;
+	if (same && now - seen.loggedUS < 2000000)
+		return;
+	const bool first = !same;
+	memcpy(seen.address, address, 6);
+	memcpy(seen.channels, s.channels, sizeof(seen.channels));
+	seen.channel = chan;
+	seen.valid = true;
+	seen.loggedUS = now;
+	const uint8_t *c = s.channels;
+	qwz_log("airport: awdl0: device %02x:%02x:%02x:%02x:%02x:%02x %s on channel %u: its sequence %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u "
+	    "(on our channel in %u of 16 entries of %u ms)\n", address[0], address[1], address[2], address[3], address[4], address[5],
+	    first ? "first heard" : "changed its sequence", chan, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12],
+	    c[13], c[14], c[15], s.presentEntries(), unsigned(s.eawUS / 1000));
+}
+
+/*
  * AL (aligned visits): the capture cell's timer asks, in the gate, when the receiver of the frames waiting on awdl0 is next
  * on the cell's channel (qwz_mon.h). The answer comes from the same peer schedules the per-destination holds use, for the
  * first few queued frames. Only when the holds are on and a schedule is known; otherwise 0, and the visit is the fixed one.
@@ -251,6 +294,7 @@ void AirportItlwm::awdlNativeTimerFired(OSObject *owner, IOTimerEventSource *)
 	const int cell = ready ? qwz_mon_status() : 0;
 	if (cell != self->awdlNativeTimingCell) {
 		self->awdlNativePeerTiming.clearPeers();
+		memset(self->awdlNativeSeqSeen, 0, sizeof(self->awdlNativeSeqSeen));	/* W6: a new cell shows every device again */
 		self->awdlNativeTimingCell = cell;
 	}
 	const uint64_t now = nowUS();
@@ -372,13 +416,48 @@ void AirportItlwm::awdlNativeTimerFired(OSObject *owner, IOTimerEventSource *)
 			put("peerBypasses", self->awdlNativePeerTiming.bypasses);
 			put("peerTimingEnabled", self->awdlNativePeerTimingEnabled && qwz_nativepeerpause);
 			put("nativeFormat", qwz_nativefmt);
+			{	/* W9: the repair of a same-channel cell after a station scan (qwz/qwz_scanfix.h) */
+				qwz_scanfix_state fix;
+				qwz_mon_scanfix_get(&fix);
+				put("scanRepairSwitch", uint64_t(qwz_nativescanfix < 0 ? 0 : qwz_nativescanfix));
+				put("scanRepairsAsked", fix.asked); put("scanRepairsRun1", fix.run[1]); put("scanRepairsRun2", fix.run[2]);
+				put("scanRepairsRun3", fix.run[3]); put("scanRepairsRun4", fix.run[4]); put("scanRepairsFailed", fix.failed);
+				put("scanRepairsEscalated", fix.escalated); put("scanRepairsDeferred", fix.deferred);
+				put("scanRepairLastLevel", uint64_t(fix.last_level)); put("scanRepairLastError", uint32_t(fix.last_error));
+			}
 			self->setProperty("QwzAWDLRadioStats", d);
 			self->setProperty("QwzAWDLPeerTimingEnabled", self->awdlNativePeerTimingEnabled && qwz_nativepeerpause);
 			self->setProperty("QwzAWDLRadioAuto", qwz_mon_native_auto_state());
 			d->release();
 		}
+		qwz_mon_radio_info radio = {};
+		qwz_mon_radio_get_info(&radio);
+		if (OSDictionary *control = OSDictionary::withCapacity(16)) {
+			auto put = [control](const char *k, uint64_t v) {
+				if (OSNumber *n = OSNumber::withNumber(v, 64)) { control->setObject(k, n); n->release(); }
+			};
+			put("epoch", radio.epoch); put("servicesReady", radio.services_ready);
+			put("services", radio.services); put("requested", radio.requested);
+			put("lease", radio.rx.lease); put("dirty", radio.rx.dirty);
+			put("enableSubmissions", radio.rx.enable_submissions);
+			put("disableSubmissions", radio.rx.disable_submissions);
+			put("transportErrors", radio.rx.errors); put("consecutiveFailures", radio.rx.failures);
+			put("lastError", uint32_t(radio.rx.last_error));
+			put("invalidations", radio.rx.invalidations);
+			if (OSString *s = OSString::withCString(qwz_radio_rx_status_name(radio.rx.status))) {
+				control->setObject("status", s); s->release();
+			}
+			self->setProperty("QwzAWDLRadioControl", control);
+			control->release();
+		}
 	}
 	const bool dataActive = self->awdlNativeLastDataUS != 0 && now - self->awdlNativeLastDataUS < kDataActiveUS;
+	const int dataHeld = self->awdlNativeLastDataUS != 0 && now - self->awdlNativeLastDataUS < kDataActivePublishHoldUS;
+	if (dataHeld != self->awdlNativeDataActivePublished) {	/* W4: published on change only */
+		self->awdlNativeDataActivePublished = dataHeld;
+		self->setProperty("QwzAWDLDataActive", dataHeld != 0);
+		self->setProperty("QwzAWDLDataActiveChanged", now / 1000, 64);
+	}
 	self->awdlNativeTimer->setTimeoutMS(cell <= 0 ? (pending ? 20 : 200) : (dataActive || pending) ? 1 : 20);
 }
 #else
