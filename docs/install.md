@@ -14,6 +14,8 @@ Make a map with [USBToolBox](https://github.com/USBToolBox/tool) that includes t
 ioreg -p IOUSB | grep -i -B2 -A2 e10a
 ```
 
+A port map finds each USB controller by its place on the PCI bus. Adding, removing or moving a PCIe card or an M.2 drive can renumber the buses; the map then matches nothing, and Bluetooth is gone after the next boot although nothing in the EFI changed. Run the check above after any such change, and make the map again if the device is missing.
+
 ## 2. Kexts
 
 Take the four kexts from the [latest release](https://github.com/Marc051297/WCN7850-macOS/releases), or build them (see the README), and copy them to `EFI/OC/Kexts`. In `Kernel → Add`, in this order after `Lilu.kext`:
@@ -38,6 +40,8 @@ itlwm_cc=US -qwzawdlnative -itlawdlnativeup -itlawdlcoexdata -itlawdlmitx -itlaw
 Use your own country code in `itlwm_cc`. What each argument does is in [boot-arguments.md](boot-arguments.md).
 
 For a first boot, leave out `-qcaadv` and the five AirDrop arguments. Check that plain Wi-Fi and Bluetooth work, then add them.
+
+Optional, each off unless given: `itlwm_he=1` for Wi-Fi 6 (802.11ax), `-qwzhe160` with it for 160 MHz channels, and `-itlwmwpa3` for WPA3-Personal. The tested machine boots with all three.
 
 ## 4. Bluetooth NVRAM values
 
@@ -73,7 +77,7 @@ ifconfig awdl0 | head -3
 ioreg -l -w0 -d 1 | grep QcaContinuity
 ```
 
-- The first line names the Wi-Fi build.
+- The first line names the Wi-Fi build (`w10-20261129` in 1.0.0 beta 3). It is only there with the AirDrop arguments; `kmutil showloaded | grep WCN7850` shows the loaded kexts in any case.
 - `awdl0` should exist and be up once Wi-Fi has joined a network.
 - With `-qcaadv`, `QcaContinuityBuildAllowed` should be `Yes`.
 

@@ -17,24 +17,26 @@ This is experimental software for one chip, developed and tested on one machine.
 
 ## Status
 
-Tested on the machine described under [Tested configuration](#tested-configuration), macOS 26.7.3 (25G342), on 2026-11-15.
+Tested on the machine described under [Tested configuration](#tested-configuration), macOS 26.7.3 (25G342), on 2026-11-15; the rows on WPA3, Wi-Fi 6, long uptime, AirDrop speed and the Apple Watch on 2026-11-29 with release 1.0.0 beta 3.
 
 | Feature | Status | Notes |
 |---|---|---|
 | Wi-Fi: scan, join, WPA2-Personal, 802.11ac (80 MHz, 2 streams) | Works | Joins take about 0.25 s |
 | WPA3 transition networks | Works | Joined on the WPA2 side |
 | Signal, noise and rate in macOS | Works | Noise is measured on the home channel |
-| Wi-Fi after sleep and wake, Wi-Fi off and on | Works | The firmware is reloaded on wake. Bluetooth takes longer to come back |
+| Wi-Fi after sleep and wake, Wi-Fi off and on | Works | The firmware is reloaded on wake. Bluetooth takes longer to come back. Not repeated with the beta 3 Wi-Fi build |
+| Wi-Fi over many hours of uptime | Fixed in beta 3 | Up to beta 2 Wi-Fi died after about three hours with AirDrop on, until a reboot: the driver leaked a network buffer with every command. Confirmed gone over the first 26 minutes of the fixed build, not yet over a full day |
 | Putting the Mac to sleep | Works in a first test | Fixed in Bluetooth experimental.9: a manual sleep with a Bluetooth LE mouse connected reaches sleep. Automatic sleep and a long sleep are not confirmed yet; see [Known limits](#known-limits) |
-| AirDrop, both directions (iPhone and Mac) | Works | Receive about 670 kB/s, send about 255 kB/s |
+| AirDrop, both directions (iPhone and Mac) | Works; slow to an iPhone on some networks | The speed depends on the channel of your router. With the router on channel 36 (2026-11-15): receive about 670 kB/s, send about 255 kB/s. With the router on channel 44 (2026-11-29): a file sent to an iPhone arrives at about 58 kB/s; see [Known limits](#known-limits). Between two Macs on the same network macOS uses the normal Wi-Fi network, at full speed |
 | Personal Hotspot and Instant Hotspot, 2.4 and 5 GHz | Works | Needs all three Bluetooth kexts and `-qcaadv` |
 | Bluetooth: pairing, audio (A2DP), LE mice, keyboards and game controllers | Works | LE devices need `-btlfxlemask` |
 | Handoff | Reported working | By the maintainer on the test machine; not measured |
 | Universal Clipboard, Universal Control, Sidecar | Not tested | |
-| Wi-Fi 6 (802.11ax) | Built, untested | Off unless `itlwm_he=1` |
-| WPA3-only (SAE) networks | Does not work | `wifi/sae/` is unfinished |
+| Wi-Fi 6 (802.11ax), 80 and 160 MHz | Works in a first test | Off unless `itlwm_he=1`; 160 MHz channels need `-qwzhe160` as well. On the test machine: 2 streams on a 160 MHz channel, 2161 Mbit/s link rate, steady under load. Throughput against a wired host is not measured |
+| WPA3-Personal (SAE), management frame protection | Works in a first test | Off unless `-itlwmwpa3`; without it WPA2/WPA3 networks are joined as WPA2 and WPA3-only networks cannot be joined. Tested against one WPA2/WPA3 router that offers the older password method; hash-to-element is not tested on hardware |
 | Continuity Camera | Does not work | Wireless: the iPhone is not offered. USB: the preview stays black |
-| Apple Watch unlock | Does not work | Needs secure ranging, which is not implemented |
+| Apple Watch: approving with the Watch | Works | Needs Bluetooth only |
+| Apple Watch: unlocking the screen | Does not work | macOS does not find the Watch on the AirDrop radio, and it then needs a keyed distance measurement by the Wi-Fi card (ranging), which is not implemented |
 | iPhone Mirroring | Not possible | Needs Apple security hardware |
 | 6 GHz, Wi-Fi 7, MLO | Not implemented | |
 | Headset microphones | Telephone quality | macOS enables wideband speech only for Apple and Broadcom controllers |
@@ -65,8 +67,10 @@ Do not load these next to itlwm, AirportItlwm, BTLEAdvFixup, IntelBTUnified or t
 The tested machine boots with all of these:
 
 ```
-itlwm_cc=US -qwzawdlnative -itlawdlnativeup -itlawdlcoexdata -itlawdlmitx -itlawdlelicit -btlfxboardid -btlfxlemask -qcaadv
+itlwm_cc=US -qwzawdlnative -itlawdlnativeup -itlawdlcoexdata -itlawdlmitx -itlawdlelicit -btlfxboardid -btlfxlemask -qcaadv -itlwmwpa3 itlwm_he=1 -qwzhe160
 ```
+
+The last three are optional: WPA3, Wi-Fi 6 and 160 MHz channels.
 
 ### Bluetooth
 
@@ -80,6 +84,8 @@ Off switches: `-qcaadvoff` (advertising path), `-qcarpaoff` (peer-address handli
 
 The sleep fix in experimental.9 has its own off switches: `-qcabsleepoff` (both parts), `-qcabhidoff` (the mouse and keyboard part) and `-qcabidleoff` (the idle part). See the [sleep notes](bluetooth/docs/experimental-9-sleep.md).
 
+Experimental.10 (IntelBTPatcher, release 1.0.0 beta 3) sends an advertising set's random address again before the set is first enabled; `-qcaadvretryoff` turns that off. Its optional discovery comparison is `-qcanodupfilter`. See the [experimental.10 notes](bluetooth/docs/experimental-10-advertising.md).
+
 **Boot once without `-qcaadv` before every macOS update.** With it, reads of `bluetoothd` see patched pages, which can upset the updater's integrity checks.
 
 ### Wi-Fi and AirDrop
@@ -92,6 +98,9 @@ The sleep fix in experimental.9 has its own off switches: `-qcabsleepoff` (both 
 | `-itlawdlcoexdata` | AirDrop data while the Mac stays on its Wi-Fi network |
 | `-itlawdlmitx` | Transmits the AWDL master indication frames macOS prepares |
 | `-itlawdlelicit` | Adds the peer fields to AWDL sync frames so that other devices answer |
+| `-itlwmwpa3` | Optional: WPA3-Personal (SAE) and management frame protection. Without it WPA2/WPA3 networks are joined as WPA2 |
+| `itlwm_he=1` | Optional: Wi-Fi 6 (802.11ax) |
+| `-qwzhe160` | Optional, with `itlwm_he=1`: 160 MHz channels |
 
 Without the five AirDrop arguments the kext is a plain Wi-Fi driver. The full list, including the runtime `debug.qwz.*` switches, is in [docs/boot-arguments.md](docs/boot-arguments.md).
 
@@ -101,6 +110,7 @@ Without the five AirDrop arguments the kext is a plain Wi-Fi driver. The full li
 - **Tied to macOS builds.** AirDrop depends on the layout of Apple's AWDL classes, and the Bluetooth advertising path patches `bluetoothd` in memory. Both are checked per build and must be re-verified for every macOS update.
 - **Sleep is newly fixed and lightly tested.** Up to Bluetooth experimental.8 a connected Bluetooth LE mouse cancelled sleep about a second after it began, and Bluetooth kept the Mac from sleeping on its own when idle. Experimental.9 (release 1.0.0 beta 2) fixed both in a first test on 2026-11-15: one manual sleep with the mouse connected, and no sleep-blocking request from Bluetooth while idle. Automatic sleep and a long sleep are not confirmed yet. The Wi-Fi driver itself recovers after a wake.
 - **AirDrop sending is slower than receiving.** Outgoing data goes one frame at a time through the firmware's management path.
+- **AirDrop to an iPhone is slow when the router is on channel 44.** The AirDrop radio sits on channel 149. With the router on 44, iPhones spend most of their AirDrop time on 44 and little on 149, so the radio meets them only briefly: about 58 kB/s on the test network. Moving the radio to the Wi-Fi channel is in this build behind `qwzawdlsamechan=1` and `qwzawdlscanfix=N`, but it is not yet proven on hardware; see [docs/boot-arguments.md](docs/boot-arguments.md) before trying it. On 2026-11-15, with the router on channel 36, the same devices spent more of their time on 149 and transfers were several times faster.
 - **The `bluetoothd` patches are process-wide.** Use the WCN7850 as the only Bluetooth controller.
 - **Not tested with AMFI on.** The test machine relaxes AMFI for its graphics driver.
 - **`QwzMac.kext` does not build.** The tree's second Wi-Fi product (an Ethernet-style interface) is not maintained here; build with `PRODUCT=AirportWCN7850`.
