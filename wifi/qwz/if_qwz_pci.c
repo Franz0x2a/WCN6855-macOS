@@ -480,6 +480,10 @@ static const struct qwz_pci_ops qwz_pci_ops_qcn9074 = {
 	.alloc_xfer_rings = qwz_pci_alloc_xfer_rings_qcn9074,
 };
 
+/* XXX pcidev */
+#define PCI_PRODUCT_QUALCOMM_QCA6390	0x1101
+#define PCI_PRODUCT_QUALCOMM_QCN9074	0x1104
+
 #ifndef __APPLE__
 const struct cfattach qwz_pci_ca = {
 	sizeof(struct qwz_pci_softc),
@@ -488,10 +492,6 @@ const struct cfattach qwz_pci_ca = {
 	qwz_pci_detach,
 	qwz_activate
 };
-
-/* XXX pcidev */
-#define PCI_PRODUCT_QUALCOMM_QCA6390	0x1101
-#define PCI_PRODUCT_QUALCOMM_QCN9074	0x1104
 
 static const struct pci_matchid qwz_pci_devices[] = {
 #if notyet
@@ -1107,7 +1107,9 @@ unsupported_wcn6855_soc:
 	ic->ic_newstate = qwz_newstate;
 	ic->ic_set_key = qwz_set_key;
 	ic->ic_delete_key = qwz_delete_key;
+#ifndef __APPLE__
 	ic->ic_updatechan = qwz_updatechan;
+#endif
 #if 0
 	ic->ic_updateprot = qwz_updateprot;
 	ic->ic_updateslot = qwz_updateslot;
@@ -1119,7 +1121,9 @@ unsupported_wcn6855_soc:
 	ic->ic_ampdu_tx_start = qwz_ampdu_tx_start;
 	ic->ic_ampdu_tx_stop = NULL;
 	ic->ic_bgscan_start = qwz_bgscan;
+#ifndef __APPLE__
 	ic->ic_bgscan_done = qwz_bgscan_done;
+#endif
 
 	/*
 	 * We cannot read the MAC address without loading the

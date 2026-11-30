@@ -69,7 +69,9 @@ for ln, es in edits.items():
         last = a
         n += 1
     lines[ln - 1] = s
-open(src_file, "w").write("\n".join(lines))
+text = "\n".join(lines)
+text = re.sub(r'\(\(uint8_t \*\)\s*([A-Za-z_]\w*)\)\s*\+=\s*([^;]+);', r'\1 = (uint8_t *)\1 + (\2);', text)
+open(src_file, "w").write(text)
 print(f"{src_file}: {n} casts inserted, {len(manual)} left for manual fixing")
 for d in manual:
     print("  MANUAL", d[:200])

@@ -53,6 +53,7 @@ extern uint32_t	qwz_debug;
 
 #include "qwz_life.h"
 #include "qwz_signal.h"
+#include "QwzSignal.hpp"
 #include "qwz_awdl.h"
 
 #define ath12k_peer ath11k_peer
@@ -1062,7 +1063,7 @@ struct qwz_dp_htt_wbm_tx_status {
 #define DP_TX_DESC_ID_POOL_ID GENMASK(20, 19)
 
 struct qwz_hp_update_timer {
-	struct timeout timer;
+	qwz_timeout_t timer;
 	int started;
 	int init;
 	uint32_t tx_num;
@@ -2268,6 +2269,8 @@ static inline enum ieee80211_edca_ac qwz_tid_to_ac(uint32_t tid)
 }
 
 int	qwz_init(struct ifnet *);
+void	qwz_stop(struct ifnet *);
+void	qwz_inject_quiesce(bool);
 void	qwz_dp_free(struct qwz_softc *);
 int	qwz_wmi_pdev_set_param(struct qwz_softc *, uint32_t, uint32_t, uint8_t);
 int	qwz_mac_vdev_delete_wait(struct qwz_softc *, struct qwz_vif *);
