@@ -1,0 +1,56 @@
+name: Build WCN6855 (FastConnect 6900) Kexts
+
+on:
+  push:
+    branches: [ wcn6855, main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-bluetooth:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch Bluetooth firmware (WCN6855 + WCN785x)
+        run: ./bluetooth/scripts/fetch-firmware.sh
+
+      - name: Build BluetoothWCN7850.kext
+        run: ./bluetooth/build.sh
+
+      - name: Upload BluetoothWCN7850.kext
+        uses: actions/upload-artifact@v4
+        with:
+          name: BluetoothWCN7850-wcn6855
+          path: bluetooth/build/BluetoothWCN7850.kext
+
+  build-wifi:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch Wi-Fi firmware (WCN6855)
+        run: ./wifi/scripts/fetch-firmware.sh
+
+      - name: Build QwzMac.kext
+        id: build_wifi
+        continue-on-error: true
+        run: PRODUCT=QwzMac ./wifi/build.sh
+
+      - name: Dump compiler diagnostics on failure
+        if: steps.build_wifi.outcome == 'failure'
+        run: |
+          for l in wifi/build/obj-qwzmac/*.log; do
+            if [ -s "$l" ]; then
+              echo "=== $l ==="
+              cat "$l"
+            fi
+          done
+          exit 1
+
+      - name: Upload QwzMac.kext
+        if: steps.build_wifi.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: QwzMac-wcn6855
+          path: wifi/build/QwzMac.kext

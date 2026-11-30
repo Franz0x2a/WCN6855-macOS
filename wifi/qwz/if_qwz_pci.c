@@ -1,4 +1,4 @@
-/*	$OpenBSD: if_qwz_pci.c,v 1.20 2026/10/01 10:18:14 kirill Exp $	*/
+/*	$OpenBSD: if_qwx_pci.c,v 1.40 2026/07/18 09:47:52 stsp Exp $	*/
 
 /*
  * Copyright 2023 Stefan Sperling <stsp@openbsd.org>
@@ -50,8 +50,7 @@
  * ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include "qwz_compat.h"	/* macOS: replaces the OpenBSD kernel headers */
-#define QWZ_TRACE(fmt, ...)	qwz_log("qwz: trace: " fmt "\n", ##__VA_ARGS__)
+#include "qwz_compat.h"
 
 /* XXX linux porting goo */
 #ifdef __LP64__
@@ -82,24 +81,25 @@
 #include <sys/proc.h>
 #endif
 
-#define ATH12K_PCI_IRQ_CE0_OFFSET	3
-#define ATH12K_PCI_IRQ_DP_OFFSET	14
+#define ATH11K_PCI_IRQ_CE0_OFFSET	3
+#define ATH11K_PCI_IRQ_DP_OFFSET	14
 
-#define ATH12K_PCI_CE_WAKE_IRQ		2
+#define ATH11K_PCI_CE_WAKE_IRQ		2
 
-#define ATH12K_PCI_WINDOW_ENABLE_BIT	0x40000000
-#define ATH12K_PCI_WINDOW_REG_ADDRESS	0x310c
-#define ATH12K_PCI_WINDOW_VALUE_MASK	GENMASK(24, 19)
-#define ATH12K_PCI_WINDOW_START		0x80000
-#define ATH12K_PCI_WINDOW_RANGE_MASK	GENMASK(18, 0)
-#define ATH12K_PCI_WINDOW_STATIC_MASK	GENMASK(31, 6)
+#define ATH11K_PCI_WINDOW_ENABLE_BIT	0x40000000
+#define ATH11K_PCI_WINDOW_REG_ADDRESS	0x310c
+#define ATH11K_PCI_WINDOW_VALUE_MASK	GENMASK(24, 19)
+#define ATH11K_PCI_WINDOW_START		0x80000
+#define ATH11K_PCI_WINDOW_RANGE_MASK	GENMASK(18, 0)
 
 /* BAR0 + 4k is always accessible, and no need to force wakeup. */
-#define ATH12K_PCI_ACCESS_ALWAYS_OFF	0xFE0	/* 4K - 32 = 0xFE0 */
+#define ATH11K_PCI_ACCESS_ALWAYS_OFF	0xFE0	/* 4K - 32 = 0xFE0 */
 
-#define TCSR_SOC_HW_VERSION		0x1b00000
+#define TCSR_SOC_HW_VERSION		0x0224
 #define TCSR_SOC_HW_VERSION_MAJOR_MASK	GENMASK(11, 8)
 #define TCSR_SOC_HW_VERSION_MINOR_MASK	GENMASK(7, 0)
+
+#define TCSR_SOC_HW_SUB_VER		0x1910010
 
 /*
  * pci.h
@@ -122,7 +122,7 @@
 #define PCIE_PCIE_PARF_LTSSM			0x1e081b0
 #define PARM_LTSSM_VALUE			0x111
 
-#define GCC_GCC_PCIE_HOT_RST			0x1e38338
+#define GCC_GCC_PCIE_HOT_RST			0x1e402bc
 #define GCC_GCC_PCIE_HOT_RST_VAL		0x10
 
 #define PCIE_PCIE_INT_ALL_CLEAR			0x1e08228
@@ -147,9 +147,6 @@
 #define WLAON_QFPROM_PWR_CTRL_REG		0x01f8031c
 #define QFPROM_PWR_CTRL_VDD4BLOW_MASK		0x4
 
-#define PCI_MHIREGLEN_REG			0x1e0e100
-#define PCI_MHI_REGION_END			0x1e0effc
-
 /*
  * mhi.h
  */
@@ -172,8 +169,9 @@
 #define MHI_CHAN_CTX_POLLCFG_MASK		GENMASK(15, 10)
 #define MHI_CHAN_CTX_RESERVED_MASK		GENMASK(31, 16)
 
-#define QWZ_MHI_CONFIG_WCN7850_MAX_CHANNELS	128
-#define QWZ_MHI_CONFIG_WCN7850_TIMEOUT_MS	2000
+#define QWZ_MHI_CONFIG_QCA6390_MAX_CHANNELS	128
+#define QWZ_MHI_CONFIG_QCA6390_TIMEOUT_MS	2000
+#define QWZ_MHI_CONFIG_QCA9074_MAX_CHANNELS	30
 
 #define MHI_CHAN_TYPE_INVALID		0
 #define MHI_CHAN_TYPE_OUTBOUND		1 /* to device */
@@ -309,18 +307,10 @@ struct qwz_pci_softc {
 	pcitag_t		sc_tag;
 	int			sc_cap_off;
 	int			sc_msi_off;
-#ifdef __APPLE__
-	int			sc_powered_down;	/* chip reset by power_down: keep off the bus */
-	int			sc_late_reset;		/* M0.1 (F1): the last power-down found no link and did NOT reset the chip: its firmware may still run, so the next power-up with a live link resets it first (qwz_pci_late_reset) */
-#endif
-	/* M0 (C08, C10): interrupt-handler link-loss and SYS_ERR bookkeeping, and the MMIO guard's log limiter */
-	uint32_t		sc_ones_seen;		/* consecutive interrupts whose BHI/MHI reads were all-ones */
-	uint64_t		sc_syserr_ns;		/* when MHI SYS_ERR was first seen (0: not in SYS_ERR) */
-	unsigned int		sc_mmio_blk_log;	/* blocked BAR accesses so far (qwz_log_ratelimit counter) */
 	pcireg_t		sc_msi_cap;
 	void			*sc_ih[QWZ_NUM_MSI_VEC];
 	char			sc_ivname[QWZ_NUM_MSI_VEC][16];
-	struct qwz_ext_irq_grp	ext_irq_grp[ATH12K_EXT_IRQ_GRP_NUM_MAX];
+	struct qwz_ext_irq_grp	ext_irq_grp[ATH11K_EXT_IRQ_GRP_NUM_MAX];
 	int			mhi_irq[2];
 	bus_space_tag_t		sc_st;
 	bus_space_handle_t	sc_sh;
@@ -329,7 +319,7 @@ struct qwz_pci_softc {
 
 	pcireg_t		sc_lcsr;
 	uint32_t		sc_flags;
-#define ATH12K_PCI_ASPM_RESTORE	1
+#define ATH11K_PCI_ASPM_RESTORE	1
 
 	uint32_t		register_window;
 	const struct qwz_pci_ops *sc_pci_ops;
@@ -353,7 +343,9 @@ struct qwz_pci_softc {
 	struct qwz_dmamem	 *rddm_vec;
 	struct qwz_dmamem	 *rddm_data;
 	int			 rddm_triggered;
+	int			 sc_powered_down;
 	struct task		 rddm_task;
+#define	QWZ_RDDM_DUMP_SIZE	0x420000
 
 	struct qwz_dmamem	*chan_ctxt;
 	struct qwz_dmamem	*event_ctxt;
@@ -374,7 +366,8 @@ void	qwz_pci_attach_hook(struct device *);
 void	qwz_pci_free_xfer_rings(struct qwz_pci_softc *);
 int	qwz_pci_alloc_xfer_ring(struct qwz_softc *, struct qwz_pci_xfer_ring *,
 	    uint32_t, uint32_t, uint32_t, size_t);
-int	qwz_pci_alloc_xfer_rings_wcn7850(struct qwz_pci_softc *);
+int	qwz_pci_alloc_xfer_rings_qca6390(struct qwz_pci_softc *);
+int	qwz_pci_alloc_xfer_rings_qcn9074(struct qwz_pci_softc *);
 void	qwz_pci_free_event_rings(struct qwz_pci_softc *);
 int	qwz_pci_alloc_event_ring(struct qwz_softc *,
 	    struct qwz_pci_event_ring *, uint32_t, uint32_t, uint32_t, size_t);
@@ -398,9 +391,6 @@ void	qwz_pci_aspm_disable(struct qwz_softc *);
 void	qwz_pci_aspm_restore(struct qwz_softc *);
 int	qwz_pci_power_up(struct qwz_softc *);
 void	qwz_pci_power_down(struct qwz_softc *);
-#ifdef __APPLE__
-static int	qwz_pci_late_reset(struct qwz_pci_softc *);	/* M0.1 (F1): defined above qwz_pci_power_down, where the MHI register macros exist */
-#endif
 
 int	qwz_pci_bus_wake_up(struct qwz_softc *);
 void	qwz_pci_bus_release(struct qwz_softc *);
@@ -433,7 +423,6 @@ int	qwz_mhi_fw_load_handler(struct qwz_pci_softc *);
 int	qwz_mhi_await_device_reset(struct qwz_softc *);
 int	qwz_mhi_await_device_ready(struct qwz_softc *);
 void	qwz_mhi_ready_state_transition(struct qwz_pci_softc *);
-void	qwz_pci_bhi_ready_note(struct qwz_pci_softc *);	/* M2a (WP3, I9) */
 void	qwz_mhi_mission_mode_state_transition(struct qwz_pci_softc *);
 void	qwz_mhi_low_power_mode_state_transition(struct qwz_pci_softc *);
 void	qwz_mhi_set_state(struct qwz_softc *, uint32_t);
@@ -469,15 +458,29 @@ struct qwz_pci_ops {
 };
 
 
-static const struct qwz_pci_ops qwz_pci_ops_wcn7850 = {
+static const struct qwz_pci_ops qwz_pci_ops_qca6390 = {
 	.wakeup = qwz_pci_bus_wake_up,
 	.release = qwz_pci_bus_release,
+#if notyet
+	.get_msi_irq = qwz_pci_get_msi_irq,
+#endif
 	.window_write32 = qwz_pci_window_write32,
 	.window_read32 = qwz_pci_window_read32,
-	.alloc_xfer_rings = qwz_pci_alloc_xfer_rings_wcn7850,
+	.alloc_xfer_rings = qwz_pci_alloc_xfer_rings_qca6390,
 };
 
-#ifndef __APPLE__	/* macOS: IOKit matches the device from Info.plist */
+static const struct qwz_pci_ops qwz_pci_ops_qcn9074 = {
+	.wakeup = NULL,
+	.release = NULL,
+#if notyet
+	.get_msi_irq = qwz_pci_get_msi_irq,
+#endif
+	.window_write32 = qwz_pci_window_write32,
+	.window_read32 = qwz_pci_window_read32,
+	.alloc_xfer_rings = qwz_pci_alloc_xfer_rings_qcn9074,
+};
+
+#ifndef __APPLE__
 const struct cfattach qwz_pci_ca = {
 	sizeof(struct qwz_pci_softc),
 	qwz_pci_match,
@@ -486,10 +489,19 @@ const struct cfattach qwz_pci_ca = {
 	qwz_activate
 };
 
+/* XXX pcidev */
+#define PCI_PRODUCT_QUALCOMM_QCA6390	0x1101
+#define PCI_PRODUCT_QUALCOMM_QCN9074	0x1104
+
 static const struct pci_matchid qwz_pci_devices[] = {
-	{ PCI_VENDOR_QUALCOMM, PCI_PRODUCT_QUALCOMM_WCN7850 }
-};
+#if notyet
+	{ PCI_VENDOR_QUALCOMM, PCI_PRODUCT_QUALCOMM_QCA6390 },
+	{ PCI_VENDOR_QUALCOMM, PCI_PRODUCT_QUALCOMM_QCN9074 },
 #endif
+	{ PCI_VENDOR_QUALCOMM, PCI_PRODUCT_QUALCOMM_QCNFA765 }
+};
+
+#endif /* !__APPLE__ */
 
 #ifndef __APPLE__
 int
@@ -504,8 +516,8 @@ qwz_pci_init_qmi_ce_config(struct qwz_softc *sc)
 {
 	struct qwz_qmi_ce_cfg *cfg = &sc->qmi_ce_cfg;
 
-	qwz_ce_get_shadow_config(sc, &cfg->shadow_reg_v3,
-	    &cfg->shadow_reg_v3_len);
+	qwz_ce_get_shadow_config(sc, &cfg->shadow_reg_v2,
+	    &cfg->shadow_reg_v2_len);
 }
 
 const struct qwz_msi_config qwz_msi_config_one_msi = {
@@ -521,6 +533,17 @@ const struct qwz_msi_config qwz_msi_config_one_msi = {
 
 const struct qwz_msi_config qwz_msi_config[] = {
 	{
+		.total_vectors = 32,
+		.total_users = 4,
+		.users = (struct qwz_msi_user[]) {
+			{ .name = "MHI", .num_vectors = 3, .base_vector = 0 },
+			{ .name = "CE", .num_vectors = 10, .base_vector = 3 },
+			{ .name = "WAKE", .num_vectors = 1, .base_vector = 13 },
+			{ .name = "DP", .num_vectors = 18, .base_vector = 14 },
+		},
+		.hw_rev = ATH11K_HW_QCA6390_HW20,
+	},
+	{
 		.total_vectors = 16,
 		.total_users = 3,
 		.users = (struct qwz_msi_user[]) {
@@ -528,7 +551,49 @@ const struct qwz_msi_config qwz_msi_config[] = {
 			{ .name = "CE", .num_vectors = 5, .base_vector = 3 },
 			{ .name = "DP", .num_vectors = 8, .base_vector = 8 },
 		},
-		.hw_rev = ATH12K_HW_WCN7850_HW20,
+		.hw_rev = ATH11K_HW_QCN9074_HW10,
+	},
+	{
+		.total_vectors = 32,
+		.total_users = 4,
+		.users = (struct qwz_msi_user[]) {
+			{ .name = "MHI", .num_vectors = 3, .base_vector = 0 },
+			{ .name = "CE", .num_vectors = 10, .base_vector = 3 },
+			{ .name = "WAKE", .num_vectors = 1, .base_vector = 13 },
+			{ .name = "DP", .num_vectors = 18, .base_vector = 14 },
+		},
+		.hw_rev = ATH11K_HW_WCN6855_HW20,
+	},
+	{
+		.total_vectors = 32,
+		.total_users = 4,
+		.users = (struct qwz_msi_user[]) {
+			{ .name = "MHI", .num_vectors = 3, .base_vector = 0 },
+			{ .name = "CE", .num_vectors = 10, .base_vector = 3 },
+			{ .name = "WAKE", .num_vectors = 1, .base_vector = 13 },
+			{ .name = "DP", .num_vectors = 18, .base_vector = 14 },
+		},
+		.hw_rev = ATH11K_HW_WCN6855_HW21,
+	},
+	{
+		.total_vectors = 28,
+		.total_users = 2,
+		.users = (struct qwz_msi_user[]) {
+			{ .name = "CE", .num_vectors = 10, .base_vector = 0 },
+			{ .name = "DP", .num_vectors = 18, .base_vector = 10 },
+		},
+		.hw_rev = ATH11K_HW_WCN6750_HW10,
+	},
+	{
+		.total_vectors = 32,
+		.total_users = 4,
+		.users = (struct qwz_msi_user[]) {
+			{ .name = "MHI", .num_vectors = 3, .base_vector = 0 },
+			{ .name = "CE", .num_vectors = 10, .base_vector = 3 },
+			{ .name = "WAKE", .num_vectors = 1, .base_vector = 13 },
+			{ .name = "DP", .num_vectors = 18, .base_vector = 14 },
+		},
+		.hw_rev = ATH11K_HW_QCA2066_HW21,
 	},
 };
 
@@ -538,7 +603,7 @@ qwz_pcic_init_msi_config(struct qwz_softc *sc)
 	const struct qwz_msi_config *msi_config;
 	int i;
 
-	if (!test_bit(ATH12K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags)) {
+	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags)) {
 		sc->msi_cfg = &qwz_msi_config_one_msi;
 		return 0;
 	}
@@ -664,37 +729,6 @@ qwz_pcic_get_user_msi_vector(struct qwz_softc *sc, char *user_name,
 	return EINVAL;
 }
 
-#ifdef __APPLE__
-/* Release every MSI vector that attach established, not only vector 0. */
-static void
-qwz_pci_disestablish_all(struct qwz_pci_softc *psc)
-{
-	int i;
-
-	for (i = 0; i < QWZ_NUM_MSI_VEC; i++) {
-		if (psc->sc_ih[i] != NULL) {
-			pci_intr_disestablish(psc->sc_pc, psc->sc_ih[i]);
-			psc->sc_ih[i] = NULL;
-		}
-	}
-}
-#endif
-
-/*
- * macOS (WPA3): bring the stack's switch in line with debug.qwz.wpa3. Called at attach and at the start of every join
- * macOS asks for, never during an association: the capability bit below also decides whether this station offers
- * management frame protection in its RSN element and marks robust management frames for protection.
- */
-void
-qwz_wpa3_sync(struct ieee80211com *ic)
-{
-	ic->ic_wpa3 = qwz_wpa3 != 0;
-	if (ic->ic_wpa3)
-		ic->ic_caps |= IEEE80211_C_MFP;
-	else
-		ic->ic_caps &= ~IEEE80211_C_MFP;
-}
-
 void
 qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 {
@@ -702,7 +736,7 @@ qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 	struct qwz_softc *sc = &psc->sc_sc;
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ifnet *ifp = &ic->ic_if;
-	uint32_t soc_hw_version_major, soc_hw_version_minor;
+	uint32_t soc_hw_version_major, soc_hw_version_minor, sub_version;
 	struct pci_attach_args *pa = (struct pci_attach_args *)(aux);
 	pci_intr_handle_t ih;
 	pcireg_t memtype, reg;
@@ -714,9 +748,6 @@ qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 	psc->sc_pc = pa->pa_pc;
 	psc->sc_tag = pa->pa_tag;
 
-	if (!qwz_stage_ok(4, "PCI config space and BAR mapping"))
-		return;
-
 #ifdef __HAVE_FDT
 	sc->sc_node = PCITAG_NODE(pa->pa_tag);
 #endif
@@ -724,7 +755,7 @@ qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 	rw_init(&sc->ioctl_rwl, "qwzioctl");
 
 	sreg = pci_conf_read(psc->sc_pc, psc->sc_tag, PCI_SUBSYS_ID_REG);
-	sc->id.bdf_search = ATH12K_BDF_SEARCH_DEFAULT;
+	sc->id.bdf_search = ATH11K_BDF_SEARCH_DEFAULT;
 	sc->id.vendor = PCI_VENDOR(pa->pa_id);
 	sc->id.device = PCI_PRODUCT(pa->pa_id);
 	sc->id.subsystem_vendor = PCI_VENDOR(sreg);
@@ -758,10 +789,6 @@ qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 
 	reg = pci_conf_read(pa->pa_pc, pa->pa_tag, PCI_COMMAND_STATUS_REG);
 	reg |= PCI_COMMAND_MASTER_ENABLE;
-#ifdef __APPLE__
-	/* Command half only (status bits are write-1-to-clear); MSI only. */
-	reg = (reg & 0xffff) | PCI_COMMAND_INTERRUPT_DISABLE;
-#endif
 	pci_conf_write(pa->pa_pc, pa->pa_tag, PCI_COMMAND_STATUS_REG, reg);
 
 	memtype = pci_mapreg_type(pa->pa_pc, pa->pa_tag, PCI_MAPREG_START);
@@ -780,20 +807,18 @@ qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 			printf(": can't map interrupt\n");
 			return;
 		}
-		clear_bit(ATH12K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags);
+		clear_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags);
 	} else {
 		if (pci_intr_map_msivec(pa, 0, &ih) != 0 &&
 		    pci_intr_map_msi(pa, &ih) != 0) {
 			printf(": can't map interrupt\n");
 			return;
 		}
-		set_bit(ATH12K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags);
+		set_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags);
 		psc->mhi_irq[MHI_ER_CTRL] = 1;
 		psc->mhi_irq[MHI_ER_DATA] = 2;
 	}
 
-	if (!qwz_stage_ok(5, "MSI interrupt"))
-		return;
 	intrstr = pci_intr_string(psc->sc_pc, ih);
 	snprintf(psc->sc_ivname[0], sizeof(psc->sc_ivname[0]), "%s:bhi",
 	    sc->sc_dev.dv_xname);
@@ -808,7 +833,7 @@ qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 	}
 	printf(": %s\n", intrstr);
 
-	if (test_bit(ATH12K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags)) {
+	if (test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags)) {
 		int msivec;
 
 		msivec = psc->mhi_irq[MHI_ER_CTRL];
@@ -848,29 +873,70 @@ qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 		}
 	}
 
-	if (!qwz_stage_ok(6, "power state D0 and first register reads"))
-		return;
 	pci_set_powerstate(pa->pa_pc, pa->pa_tag, PCI_PMCSR_STATE_D0);
 
+	/* register PCI ops */
+	psc->sc_pci_ops = &qwz_pci_ops_qca6390;
+
 	switch (PCI_PRODUCT(pa->pa_id)) {
-	case PCI_PRODUCT_QUALCOMM_WCN7850:
-		sc->static_window_map = 0;
-		psc->sc_pci_ops = &qwz_pci_ops_wcn7850;
-		sc->hal_rx_ops = &hal_rx_wcn7850_ops;
-		sc->id.bdf_search = ATH12K_BDF_SEARCH_BUS_AND_BOARD;
+	case PCI_PRODUCT_QUALCOMM_QCA6390:
 		qwz_pci_read_hw_version(sc, &soc_hw_version_major,
 		    &soc_hw_version_minor);
 		switch (soc_hw_version_major) {
 		case 2:
-			sc->sc_hw_rev = ATH12K_HW_WCN7850_HW20;
+			sc->sc_hw_rev = ATH11K_HW_QCA6390_HW20;
 			break;
 		default:
-			printf(": unknown hardware version found for WCN7850: "
-			    "%d\n", soc_hw_version_major);
+			printf(": unsupported QCA6390 SOC version: %d %d\n",
+				soc_hw_version_major, soc_hw_version_minor);
 			return;
 		}
 
-		psc->max_chan = QWZ_MHI_CONFIG_WCN7850_MAX_CHANNELS;
+		psc->max_chan = QWZ_MHI_CONFIG_QCA6390_MAX_CHANNELS;
+		break;
+	case PCI_PRODUCT_QUALCOMM_QCN9074:
+		psc->sc_pci_ops = &qwz_pci_ops_qcn9074;
+		sc->sc_hw_rev = ATH11K_HW_QCN9074_HW10;
+		psc->max_chan = QWZ_MHI_CONFIG_QCA9074_MAX_CHANNELS;
+		break;
+	case PCI_PRODUCT_QUALCOMM_QCNFA765:
+		sc->id.bdf_search = ATH11K_BDF_SEARCH_BUS_AND_BOARD;
+		qwz_pci_read_hw_version(sc, &soc_hw_version_major,
+		    &soc_hw_version_minor);
+		switch (soc_hw_version_major) {
+		case 2:
+			switch (soc_hw_version_minor) {
+			case 0x00:
+			case 0x01:
+				sc->sc_hw_rev = ATH11K_HW_WCN6855_HW20;
+				break;
+			case 0x10:
+			case 0x11:
+				sub_version =
+				    qwz_pcic_read32(sc, TCSR_SOC_HW_SUB_VER);
+				switch (sub_version) {
+				case 0x1019a0e1:
+				case 0x1019b0e1:
+				case 0x1019c0e1:
+				case 0x1019d0e1:
+					sc->sc_hw_rev = ATH11K_HW_QCA2066_HW21;
+					break;
+				default:
+					sc->sc_hw_rev = ATH11K_HW_WCN6855_HW21;
+				}
+				break;
+			default:
+				goto unsupported_wcn6855_soc;
+			}
+			break;
+		default:
+unsupported_wcn6855_soc:
+			printf(": unsupported WCN6855 SOC version: %d %d\n",
+				soc_hw_version_major, soc_hw_version_minor);
+			return;
+		}
+
+		psc->max_chan = QWZ_MHI_CONFIG_QCA6390_MAX_CHANNELS;
 		break;
 	default:
 		printf(": unsupported chip\n");
@@ -896,14 +962,12 @@ qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 	if (error)
 		goto err_pci_disable_msi;
 
-	if (!qwz_stage_ok(7, "DMA memory below 4 GB for MHI and rings"))
-		goto err_vif_free;
 	psc->chan_ctxt = qwz_dmamem_alloc(sc->sc_dmat,
 	    sizeof(struct qwz_mhi_chan_ctxt) * psc->max_chan, 0);
 	if (psc->chan_ctxt == NULL) {
 		printf("%s: could not allocate channel context array\n",
 		    sc->sc_dev.dv_xname);
-		goto err_vif_free;
+		goto err_pci_disable_msi;
 	}
 
 	if (psc->sc_pci_ops->alloc_xfer_rings(psc)) {
@@ -960,6 +1024,8 @@ qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 	if (sc->sc_nswq == NULL)
 		goto err_ce_free;
 
+	qwz_pci_init_qmi_ce_config(sc);
+
 	error = qwz_pcic_config_irq(sc, pa);
 	if (error) {
 		printf("%s: failed to config irq: %d\n",
@@ -967,9 +1033,9 @@ qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 		goto err_ce_free;
 	}
 #if notyet
-	ret = ath12k_pci_set_irq_affinity_hint(ab_pci, cpumask_of(0));
+	ret = ath11k_pci_set_irq_affinity_hint(ab_pci, cpumask_of(0));
 	if (ret) {
-		ath12k_err(ab, "failed to set irq affinity %d\n", ret);
+		ath11k_err(ab, "failed to set irq affinity %d\n", ret);
 		goto err_free_irq;
 	}
 
@@ -978,9 +1044,9 @@ qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 	 * So get msi_data here again to avoid spurious interrupt
 	 * as msi_data will configured to srngs.
 	 */
-	ret = ath12k_pci_config_msi_data(ab_pci);
+	ret = ath11k_pci_config_msi_data(ab_pci);
 	if (ret) {
-		ath12k_err(ab, "failed to config msi_data: %d\n", ret);
+		ath11k_err(ab, "failed to config msi_data: %d\n", ret);
 		goto err_irq_affinity_cleanup;
 	}
 #endif
@@ -994,7 +1060,7 @@ qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 	/* Set device capabilities. */
 	ic->ic_caps =
 	    IEEE80211_C_QOS | IEEE80211_C_TX_AMPDU | /* A-MPDU */
-	    IEEE80211_C_TX_AMPDU_SETUP_IN_HW | /* macOS: itl80211's name for ADDBA_OFFLOAD */
+	    IEEE80211_C_TX_AMPDU_SETUP_IN_HW | /* device sends ADDBA/DELBA frames */
 	    IEEE80211_C_WEP |		/* WEP */
 	    IEEE80211_C_RSN |		/* WPA/RSN */
 	    IEEE80211_C_SCANALL |	/* device scans all channels at once */
@@ -1003,44 +1069,8 @@ qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 	    IEEE80211_C_MONITOR |	/* monitor mode supported */
 #endif
 	    IEEE80211_C_SHSLOT |	/* short slot time supported */
-	    IEEE80211_C_SHPREAMBLE;	/* short preamble supported */
-
-	/*
-	 * macOS: WPA3-Personal (SAE) is opt-in with the -itlwmwpa3 boot argument (the name ForbiddenItlwm uses,
-	 * whose implementation this is). It changes the RSN element this station sends (management frame
-	 * protection, the RSN extension element) and replaces the open authentication with the SAE commit and
-	 * confirm exchange. Without it SAE is off and WPA2 joins are exactly as before. Management frame
-	 * protection is needed for SAE; the group key (BIP) is handled in software, the firmware does the rest.
-	 */
-	{
-		int wpa3 = 0;
-
-		/* debug.qwz.wpa3 starts as the boot argument says and can be changed while running (qwz_wpa3_sync). */
-		qwz_wpa3 = PE_parse_boot_argn("-itlwmwpa3", &wpa3, sizeof(wpa3)) ? 1 : 0;
-		qwz_wpa3_sync(ic);
-		qwz_log("qwz: wpa3: %s at start (boot argument -itlwmwpa3 %s); debug.qwz.wpa3 changes it for the next join\n",
-		    qwz_wpa3 ? "on" : "off", qwz_wpa3 ? "given" : "not given");
-		/* macOS (160 MHz): debug.qwz.he160 starts as the -qwzhe160 boot argument says; the capabilities follow it once the firmware has reported them (qwz_mac_setup_he_cap) and at every join. */
-		qwz_he160 = PE_parse_boot_argn("-qwzhe160", &wpa3, sizeof(wpa3)) ? 1 : 0;
-		/* macOS (W6): debug.qwz.nativesamechan starts as qwzawdlsamechan=N says (1 or 2; anything else leaves it 0): the AirDrop radio on the station's own channel when that is 44 or 149. */
-		wpa3 = 0;
-		if (PE_parse_boot_argn("qwzawdlsamechan", &wpa3, sizeof(wpa3)) && (wpa3 == 1 || wpa3 == 2)) {
-			qwz_nativesamechan = wpa3;
-			qwz_log("qwz: awdl: the AirDrop radio starts on the station's own channel when that is 44 or 149 (boot argument qwzawdlsamechan=%d)\n", wpa3);
-		}
-		wpa3 = 1;
-		qwz_nativescanpromisc = !(PE_parse_boot_argn("qwzawdlscanrx", &wpa3, sizeof(wpa3)) && wpa3 == 0);
-		wpa3 = 0;
-		qwz_nativehomelisten = PE_parse_boot_argn("qwzawdlhomelisten", &wpa3, sizeof(wpa3)) && wpa3 == 1;
-		wpa3 = 0;
-		qwz_nativerxctl = PE_parse_boot_argn("qwzawdlrxctl", &wpa3, sizeof(wpa3)) && wpa3 == 1;
-		/* macOS (W9): the repair of a same-channel AirDrop cell after a station scan (qwzawdlscanfix=1..4) and the scan hold (qwzawdlscanhold=1); both off unless given. */
-		wpa3 = 0;
-		if (PE_parse_boot_argn("qwzawdlscanfix", &wpa3, sizeof(wpa3)) && wpa3 >= 1 && wpa3 <= 4)
-			qwz_nativescanfix = wpa3;
-		wpa3 = 0;
-		qwz_nativescanhold = PE_parse_boot_argn("qwzawdlscanhold", &wpa3, sizeof(wpa3)) && wpa3 == 1;
-	}
+	    IEEE80211_C_SHPREAMBLE |	/* short preamble supported */
+	    IEEE80211_C_MFP;		/* management frame protection */
 
 	ic->ic_sup_rates[IEEE80211_MODE_11A] = ieee80211_std_rateset_11a;
 	ic->ic_sup_rates[IEEE80211_MODE_11B] = ieee80211_std_rateset_11b;
@@ -1067,23 +1097,18 @@ qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 	ifp->if_watchdog = qwz_watchdog;
 	memcpy(ifp->if_xname, sc->sc_dev.dv_xname, IFNAMSIZ);
 	if_attach(ifp);
-	ieee80211_ifattach(ifp, pa->pa_controller);	/* macOS: itl80211 signatures */
-	/*
-	 * macOS: install both node hooks before ieee80211_media_init allocates
-	 * ic_bss, so every node (ic_bss included) is a full struct qwz_node and
-	 * is freed by the allocator that created it.
-	 */
-	ic->ic_node_alloc = qwz_node_alloc;
-	ic->ic_node_free = qwz_node_free;
+	ieee80211_ifattach(ifp, pa->pa_controller);
 	ieee80211_media_init(ifp);
+
+	ic->ic_node_alloc = qwz_node_alloc;
 
 	/* Override 802.11 state transition machine. */
 	sc->sc_newstate = ic->ic_newstate;
 	ic->ic_newstate = qwz_newstate;
 	ic->ic_set_key = qwz_set_key;
 	ic->ic_delete_key = qwz_delete_key;
-#if 0
 	ic->ic_updatechan = qwz_updatechan;
+#if 0
 	ic->ic_updateprot = qwz_updateprot;
 	ic->ic_updateslot = qwz_updateslot;
 	ic->ic_updateedca = qwz_updateedca;
@@ -1093,19 +1118,13 @@ qwz_pci_attach(struct device *parent, struct device *self, void *aux)
 	ic->ic_ampdu_rx_stop = qwz_ampdu_rx_stop;
 	ic->ic_ampdu_tx_start = qwz_ampdu_tx_start;
 	ic->ic_ampdu_tx_stop = NULL;
-#ifdef __APPLE__
-	ic->ic_bgscan_start = qwz_bgscan;	/* scans while associated (Wi-Fi menu) */
-#endif
+	ic->ic_bgscan_start = qwz_bgscan;
+	ic->ic_bgscan_done = qwz_bgscan_done;
+
 	/*
 	 * We cannot read the MAC address without loading the
 	 * firmware from disk. Postpone until mountroot is done.
 	 */
-	if (!qwz_stage_ok(8, "attach done; next is the firmware boot")) {
-		ieee80211_ifdetach(ifp);
-		if_detach(ifp);
-		ifp->if_softc = NULL;	/* report the attach as failed */
-		return;
-	}
 	config_mountroot(self, qwz_pci_attach_hook);
 	return;
 
@@ -1128,11 +1147,9 @@ err_pci_free_xfer_rings:
 err_pci_free_chan_ctxt:
 	qwz_dmamem_free(sc->sc_dmat, psc->chan_ctxt);
 	psc->chan_ctxt = NULL;
-err_vif_free:
-	qwz_vif_free(sc);
 err_pci_disable_msi:
 err_pci_free_region:
-	qwz_pci_disestablish_all(psc);	/* macOS: detach must not release them again */
+	pci_intr_disestablish(psc->sc_pc, psc->sc_ih[0]);
 	return;
 }
 
@@ -1141,52 +1158,14 @@ qwz_pci_detach(struct device *self, int flags)
 {
 	struct qwz_pci_softc *psc = (struct qwz_pci_softc *)self;
 	struct qwz_softc *sc = &psc->sc_sc;
-	struct ifnet *ifp = &sc->sc_ic.ic_if;
 
-	/* M0 (C02): a lock that stays busy must not hang the kext unload: detach without it. */
-	int locked = rw_enter_write(&sc->ioctl_rwl) == 0;
-
-	if (!locked) {
-		/*
-		 * R1-05: a holder that kept the lock for 20 s is stuck in a firmware wait, and the softc is freed below. Declare DEAD as
-		 * sleepHardware does (the holder's waits end, the teardown is host-only), then wait for the lock again: the woken holder
-		 * cannot run while this thread keeps the gate, and rw_enter_write_grace releases it. The holder then unwinds and the
-		 * detach runs with the lock. No engine guard is needed: stop() ran quiescePM first, so the DEAD callback requests
-		 * nothing. With recover=0 or m0=0 DEAD is inert, there is no grace wait, and this is the C02 path.
-		 */
-		qwz_declare_dead(sc, QWZ_DEAD_DEADLINE, "ioctl lock");
-		if (qwz_dead_armed())
-			locked = rw_enter_write_grace(&sc->ioctl_rwl, QWZ_RWL_GRACE_MS) == 0;
-		if (locked)
-			qwz_log("qwz: detach: the ioctl lock was released after DEAD: detaching with it\n");
-		else
-			qwz_log("qwz: detach: the ioctl lock stayed busy: detaching without it\n");
+	if (psc->sc_ih[0]) {
+		pci_intr_disestablish(psc->sc_pc, psc->sc_ih[0]);
+		psc->sc_ih[0] = NULL;
 	}
-	if (ifp->if_flags & IFF_RUNNING)
-		qwz_stop(ifp);
-	if (sc->fw_initialized)
-		qwz_core_deinit(sc);
-	if (locked)
-		rw_exit(&sc->ioctl_rwl);
 
-	qwz_pci_disestablish_all(psc);
-
-#ifdef __APPLE__
-	qwz_awdl_pool_destroy(sc);	/* WP4 (M2a): the lane M maps (none unless the pool was used); qwz_core_deinit above has reaped the frames */
-#endif
 	qwz_detach(sc);
 	qwz_vif_free(sc);
-#ifdef __APPLE__
-	/* The softc is about to be freed; nothing may fire into it afterwards. */
-	timeout_del(&sc->scan.timeout);
-	qwz_timeout_free_proc(&sc->scan.timeout);
-	timeout_del(&sc->mon_reap_timer);
-	timeout_free(&sc->mon_reap_timer);
-	timeout_del(&sc->mon_cell_timer);	/* merge glue (E): the capture cell's own timer */
-	timeout_free(&sc->mon_cell_timer);
-	ieee80211_ifdetach(ifp);
-	if_detach(ifp);
-#endif
 
 	qwz_pci_free_event_rings(psc);
 	qwz_pci_free_xfer_rings(psc);
@@ -1270,7 +1249,7 @@ qwz_pci_alloc_xfer_ring(struct qwz_softc *sc, struct qwz_pci_xfer_ring *ring,
 	memset(ring->data, 0, sizeof(ring->data));
 	for (i = 0; i < ring->num_elements; i++) {
 		struct qwz_xfer_data *xfer = &ring->data[i];
-
+		
 		err = bus_dmamap_create(sc->sc_dmat, QWZ_PCI_XFER_MAX_DATA_SIZE,
 		    1, QWZ_PCI_XFER_MAX_DATA_SIZE, 0, BUS_DMA_NOWAIT,
 		    &xfer->map);
@@ -1334,7 +1313,7 @@ fail:
 }
 
 int
-qwz_pci_alloc_xfer_rings_wcn7850(struct qwz_pci_softc *psc)
+qwz_pci_alloc_xfer_rings_qca6390(struct qwz_pci_softc *psc)
 {
 	struct qwz_softc *sc = &psc->sc_sc;
 	int ret;
@@ -1348,6 +1327,30 @@ qwz_pci_alloc_xfer_rings_wcn7850(struct qwz_pci_softc *psc)
 	ret = qwz_pci_alloc_xfer_ring(sc,
 	    &psc->xfer_rings[QWZ_PCI_XFER_RING_IPCR_INBOUND],
 	    21, MHI_CHAN_TYPE_INBOUND, 1, 64);
+	if (ret)
+		goto fail;
+
+	return 0;
+fail:
+	qwz_pci_free_xfer_rings(psc);
+	return ret;
+}
+
+int
+qwz_pci_alloc_xfer_rings_qcn9074(struct qwz_pci_softc *psc)
+{
+	struct qwz_softc *sc = &psc->sc_sc;
+	int ret;
+
+	ret = qwz_pci_alloc_xfer_ring(sc,
+	    &psc->xfer_rings[QWZ_PCI_XFER_RING_IPCR_OUTBOUND],
+	    20, MHI_CHAN_TYPE_OUTBOUND, 1, 32);
+	if (ret)
+		goto fail;
+
+	ret = qwz_pci_alloc_xfer_ring(sc,
+	    &psc->xfer_rings[QWZ_PCI_XFER_RING_IPCR_INBOUND],
+	    21, MHI_CHAN_TYPE_INBOUND, 1, 32);
 	if (ret)
 		goto fail;
 
@@ -1445,54 +1448,11 @@ qwz_pci_init_cmd_ring(struct qwz_softc *sc, struct qwz_pci_cmd_ring *ring)
 	return 0;
 }
 
-/*
- * M0 (C08): the MMIO funnel guard. While QWZ_LIFE_MMIO_BLOCK is set (and
- * debug.qwz.mmioguard is 1) BAR reads answer 0xffffffff and writes are
- * dropped; the first 8 blocked accesses are logged with the caller's offset.
- * The flag is set by qwz_declare_dead(LINK), by a failed link check (C09,
- * C11), by a refused power-up and at the very end of qwz_pci_power_down
- * (nothing legitimate reads a chip that was just reset; reading one froze
- * this AMD platform). It is cleared in exactly TWO places, each directly
- * after a passed config-space link check: the dead branch of
- * qwz_pci_power_down and the top of qwz_pci_power_up (S15).
- * The helpers are static and sit above qwz_pci_read (compiled as C++14: a
- * use before the definition is an error); qwz_pci_read itself is declared
- * near the top of the file.
- */
-static void
-qwz_mmio_blocked_note(struct qwz_pci_softc *psc, uint32_t addr, int wr, void *ra)
-{
-	if (qwz_log_ratelimit(&psc->sc_mmio_blk_log, 8, 4096))
-		qwz_log("qwz: mmio: blocked %s 0x%x #%u caller +0x%lx\n", wr ? "write" : "read", addr, psc->sc_mmio_blk_log,
-		    (unsigned long)((uintptr_t)ra - (uintptr_t)&qwz_pci_read));
-}
-
-static void
-qwz_mmio_block(struct qwz_softc *sc, const char *why)
-{
-	if (!(__atomic_fetch_or(&sc->sc_life, QWZ_LIFE_MMIO_BLOCK, __ATOMIC_ACQ_REL) & QWZ_LIFE_MMIO_BLOCK))
-		qwz_log("qwz: mmio: blocked: %s\n", why);
-}
-
-static void
-qwz_mmio_unblock(struct qwz_softc *sc, const char *why)
-{
-	if (__atomic_fetch_and(&sc->sc_life, ~QWZ_LIFE_MMIO_BLOCK, __ATOMIC_ACQ_REL) & QWZ_LIFE_MMIO_BLOCK)
-		qwz_log("qwz: mmio: unblocked: %s\n", why);
-}
-
 uint32_t
 qwz_pci_read(struct qwz_softc *sc, uint32_t addr)
 {
 	struct qwz_pci_softc *psc = (struct qwz_pci_softc *)sc;
 
-	if (__builtin_expect(((sc->sc_life & QWZ_LIFE_MMIO_BLOCK) && qwz_mmio_guard) ||
-	    sc->sc_inject_ones_until_ns != 0, 0)) {
-		if (((sc->sc_life & QWZ_LIFE_MMIO_BLOCK) && qwz_mmio_guard) || qwz_inject_ones_active(sc)) {
-			qwz_mmio_blocked_note(psc, addr, 0, __builtin_return_address(0));
-			return 0xffffffff;
-		}
-	}
 	return (bus_space_read_4(psc->sc_st, psc->sc_sh, addr));
 }
 
@@ -1501,15 +1461,6 @@ qwz_pci_write(struct qwz_softc *sc, uint32_t addr, uint32_t val)
 {
 	struct qwz_pci_softc *psc = (struct qwz_pci_softc *)sc;
 
-	if (__builtin_expect(((sc->sc_life & QWZ_LIFE_MMIO_BLOCK) && qwz_mmio_guard) ||
-	    sc->sc_inject_ones_until_ns != 0, 0)) {
-		if (((sc->sc_life & QWZ_LIFE_MMIO_BLOCK) && qwz_mmio_guard) || qwz_inject_ones_active(sc)) {
-			qwz_mmio_blocked_note(psc, addr, 1, __builtin_return_address(0));
-			if (addr == ATH12K_PCI_WINDOW_REG_ADDRESS)
-				psc->register_window = 0;	/* the select did not reach the chip: forget the cached window, 0 is never a dynamic window, so the next windowed access selects again */
-			return;				/* the write is dropped */
-		}
-	}
 	bus_space_write_4(psc->sc_st, psc->sc_sh, addr, val);
 }
 
@@ -1537,12 +1488,12 @@ qwz_pcic_read32(struct qwz_softc *sc, uint32_t offset)
 	/* for offset beyond BAR + 4K - 32, may
 	 * need to wakeup the device to access.
 	 */
-	wakeup_required = test_bit(ATH12K_FLAG_DEVICE_INIT_DONE, sc->sc_flags)
-	    && offset >= ATH12K_PCI_ACCESS_ALWAYS_OFF;
+	wakeup_required = test_bit(ATH11K_FLAG_DEVICE_INIT_DONE, sc->sc_flags)
+	    && offset >= ATH11K_PCI_ACCESS_ALWAYS_OFF;
 	if (wakeup_required && psc->sc_pci_ops->wakeup)
 		ret = psc->sc_pci_ops->wakeup(sc);
 
-	if (offset < ATH12K_PCI_WINDOW_START)
+	if (offset < ATH11K_PCI_WINDOW_START)
 		val = qwz_pci_read(sc, offset);
 	else
 		val = psc->sc_pci_ops->window_read32(sc, offset);
@@ -1563,12 +1514,12 @@ qwz_pcic_write32(struct qwz_softc *sc, uint32_t offset, uint32_t value)
 	/* for offset beyond BAR + 4K - 32, may
 	 * need to wakeup the device to access.
 	 */
-	wakeup_required = test_bit(ATH12K_FLAG_DEVICE_INIT_DONE, sc->sc_flags)
-	    && offset >= ATH12K_PCI_ACCESS_ALWAYS_OFF;
+	wakeup_required = test_bit(ATH11K_FLAG_DEVICE_INIT_DONE, sc->sc_flags)
+	    && offset >= ATH11K_PCI_ACCESS_ALWAYS_OFF;
 	if (wakeup_required && psc->sc_pci_ops->wakeup)
 		ret = psc->sc_pci_ops->wakeup(sc);
 
-	if (offset < ATH12K_PCI_WINDOW_START)
+	if (offset < ATH11K_PCI_WINDOW_START)
 		qwz_pci_write(sc, offset, value);
 	else
 		psc->sc_pci_ops->window_write32(sc, offset, value);
@@ -1580,12 +1531,12 @@ qwz_pcic_write32(struct qwz_softc *sc, uint32_t offset, uint32_t value)
 void
 qwz_pcic_ext_irq_disable(struct qwz_softc *sc)
 {
-	clear_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, sc->sc_flags);
+	clear_bit(ATH11K_FLAG_EXT_IRQ_ENABLED, sc->sc_flags);
 
 	/* In case of one MSI vector, we handle irq enable/disable in a
 	 * uniform way since we only have one irq
 	 */
-	if (!test_bit(ATH12K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
+	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
 		return;
 
 	DPRINTF("%s not implemented\n", __func__);
@@ -1594,12 +1545,12 @@ qwz_pcic_ext_irq_disable(struct qwz_softc *sc)
 void
 qwz_pcic_ext_irq_enable(struct qwz_softc *sc)
 {
-	set_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, sc->sc_flags);
+	set_bit(ATH11K_FLAG_EXT_IRQ_ENABLED, sc->sc_flags);
 
 	/* In case of one MSI vector, we handle irq enable/disable in a
 	 * uniform way since we only have one irq
 	 */
-	if (!test_bit(ATH12K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
+	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
 		return;
 
 	DPRINTF("%s not implemented\n", __func__);
@@ -1608,13 +1559,11 @@ qwz_pcic_ext_irq_enable(struct qwz_softc *sc)
 void
 qwz_pcic_ce_irq_enable(struct qwz_softc *sc, uint16_t ce_id)
 {
-	/*
-	 * macOS: keep the software mask in single-vector mode too. Upstream
-	 * returned early here, so msi_ce_irqmask stayed 0 and qwz_ce_intr()
-	 * dropped every copy-engine interrupt as unexpected (the HTC connect
-	 * then timed out). The mask is bookkeeping only; nothing is masked
-	 * in hardware either way.
+	/* In case of one MSI vector, we handle irq enable/disable in a
+	 * uniform way since we only have one irq
 	 */
+	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
+		return;
 
 	/* OpenBSD PCI stack does not yet implement MSI interrupt masking. */
 	sc->msi_ce_irqmask |= (1U << ce_id);
@@ -1623,13 +1572,11 @@ qwz_pcic_ce_irq_enable(struct qwz_softc *sc, uint16_t ce_id)
 void
 qwz_pcic_ce_irq_disable(struct qwz_softc *sc, uint16_t ce_id)
 {
-	/*
-	 * macOS: keep the software mask in single-vector mode too. Upstream
-	 * returned early here, so msi_ce_irqmask stayed 0 and qwz_ce_intr()
-	 * dropped every copy-engine interrupt as unexpected (the HTC connect
-	 * then timed out). The mask is bookkeeping only; nothing is masked
-	 * in hardware either way.
+	/* In case of one MSI vector, we handle irq enable/disable in a
+	 * uniform way since we only have one irq
 	 */
+	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
+		return;
 
 	/* OpenBSD PCI stack does not yet implement MSI interrupt masking. */
 	sc->msi_ce_irqmask &= ~(1U << ce_id);
@@ -1643,7 +1590,7 @@ qwz_pcic_ext_grp_disable(struct qwz_ext_irq_grp *irq_grp)
 	/* In case of one MSI vector, we handle irq enable/disable
 	 * in a uniform way since we only have one irq
 	 */
-	if (!test_bit(ATH12K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
+	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
 		return;
 }
 
@@ -1653,12 +1600,10 @@ qwz_pcic_ext_irq_config(struct qwz_softc *sc, struct pci_attach_args *pa)
 	struct qwz_pci_softc *psc = (struct qwz_pci_softc *)sc;
 	int i, ret, num_vectors = 0;
 	uint32_t msi_data_start = 0;
-	uint32_t base_idx, base_vector = 0;
+	uint32_t base_vector = 0;
 
-	if (!test_bit(ATH12K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
+	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
 		return 0;
-
-	base_idx = ATH12K_PCI_IRQ_CE0_OFFSET + CE_COUNT_MAX;
 
 	ret = qwz_pcic_get_user_msi_vector(sc, "DP", &num_vectors,
 	    &msi_data_start, &base_vector);
@@ -1671,30 +1616,30 @@ qwz_pcic_ext_irq_config(struct qwz_softc *sc, struct pci_attach_args *pa)
 
 		irq_grp->sc = sc;
 		irq_grp->grp_id = i;
-#if 0
+#if 0	
 		init_dummy_netdev(&irq_grp->napi_ndev);
 		netif_napi_add(&irq_grp->napi_ndev, &irq_grp->napi,
-			       ath12k_pcic_ext_grp_napi_poll);
+			       ath11k_pcic_ext_grp_napi_poll);
 #endif
 		if (sc->hw_params.ring_mask->tx[i] ||
 		    sc->hw_params.ring_mask->rx[i] ||
 		    sc->hw_params.ring_mask->rx_err[i] ||
 		    sc->hw_params.ring_mask->rx_wbm_rel[i] ||
 		    sc->hw_params.ring_mask->reo_status[i] ||
+		    sc->hw_params.ring_mask->rxdma2host[i] ||
 		    sc->hw_params.ring_mask->host2rxdma[i] ||
-		    sc->hw_params.ring_mask->rx_mon_dest[i]) {
+		    sc->hw_params.ring_mask->rx_mon_status[i]) {
 			num_irq = 1;
 		}
 
 		irq_grp->num_irq = num_irq;
-		irq_grp->irqs[0] = base_idx + i;
+		irq_grp->irqs[0] = ATH11K_PCI_IRQ_DP_OFFSET + i;
 
 		if (num_irq) {
 			int irq_idx = irq_grp->irqs[0];
-			int vector = (i % num_vectors) + base_vector;
 			pci_intr_handle_t ih;
 
-			if (pci_intr_map_msivec(pa, vector, &ih) != 0 &&
+			if (pci_intr_map_msivec(pa, irq_idx, &ih) != 0 &&
 			    pci_intr_map(pa, &ih) != 0) {
 				printf("%s: can't map interrupt\n",
 				    sc->sc_dev.dv_xname);
@@ -1729,7 +1674,7 @@ qwz_pcic_config_irq(struct qwz_softc *sc, struct pci_attach_args *pa)
 	int i, ret, irq_idx;
 	pci_intr_handle_t ih;
 
-	if (!test_bit(ATH12K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
+	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
 		return 0;
 
 	ret = qwz_pcic_get_user_msi_vector(sc, "CE", (int *)&msi_data_count,
@@ -1743,7 +1688,7 @@ qwz_pcic_config_irq(struct qwz_softc *sc, struct pci_attach_args *pa)
 			continue;
 
 		ce_pipe = &sc->ce.ce_pipe[i];
-		irq_idx = ATH12K_PCI_IRQ_CE0_OFFSET + i;
+		irq_idx = ATH11K_PCI_IRQ_CE0_OFFSET + i;
 
 		if (pci_intr_map_msivec(pa, irq_idx, &ih) != 0 &&
 		    pci_intr_map(pa, &ih) != 0) {
@@ -1779,7 +1724,7 @@ qwz_pcic_ce_irqs_enable(struct qwz_softc *sc)
 {
 	int i;
 
-	set_bit(ATH12K_FLAG_CE_IRQ_ENABLED, sc->sc_flags);
+	set_bit(ATH11K_FLAG_CE_IRQ_ENABLED, sc->sc_flags);
 
 	for (i = 0; i < sc->hw_params.ce_count; i++) {
 		if (qwz_ce_get_attr_flags(sc, i) & CE_ATTR_DIS_INTR)
@@ -1793,7 +1738,7 @@ qwz_pcic_ce_irqs_disable(struct qwz_softc *sc)
 {
 	int i;
 
-	clear_bit(ATH12K_FLAG_CE_IRQ_ENABLED, sc->sc_flags);
+	clear_bit(ATH11K_FLAG_CE_IRQ_ENABLED, sc->sc_flags);
 
 	for (i = 0; i < sc->hw_params.ce_count; i++) {
 		if (qwz_ce_get_attr_flags(sc, i) & CE_ATTR_DIS_INTR)
@@ -1808,13 +1753,13 @@ qwz_pci_start(struct qwz_softc *sc)
 	/* TODO: for now don't restore ASPM in case of single MSI
 	 * vector as MHI register reading in M2 causes system hang.
 	 */
-	if (test_bit(ATH12K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
+	if (test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
 		qwz_pci_aspm_restore(sc);
 	else
 		DPRINTF("%s: leaving PCI ASPM disabled to avoid MHI M2 problems"
 		    "\n", sc->sc_dev.dv_xname);
 
-	set_bit(ATH12K_FLAG_DEVICE_INIT_DONE, sc->sc_flags);
+	set_bit(ATH11K_FLAG_DEVICE_INIT_DONE, sc->sc_flags);
 
 	qwz_ce_rx_post_buf(sc);
 	qwz_pcic_ce_irqs_enable(sc);
@@ -1827,16 +1772,15 @@ qwz_pcic_ce_irq_disable_sync(struct qwz_softc *sc)
 {
 	qwz_pcic_ce_irqs_disable(sc);
 #if 0
-	ath12k_pcic_sync_ce_irqs(ab);
-	ath12k_pcic_kill_tasklets(ab);
+	ath11k_pcic_sync_ce_irqs(ab);
+	ath11k_pcic_kill_tasklets(ab);
 #endif
 }
 
 void
 qwz_pci_stop(struct qwz_softc *sc)
 {
-	if (sc->powered)
-		qwz_pcic_ce_irq_disable_sync(sc);
+	qwz_pcic_ce_irq_disable_sync(sc);
 	qwz_ce_cleanup_pipes(sc);
 }
 
@@ -1859,54 +1803,36 @@ qwz_pci_bus_release(struct qwz_softc *sc)
 uint32_t
 qwz_pci_get_window_start(struct qwz_softc *sc, uint32_t offset)
 {
-	if (!sc->static_window_map)
-		return ATH12K_PCI_WINDOW_START;
+	if (!sc->hw_params.static_window_map)
+		return ATH11K_PCI_WINDOW_START;
 
-	if ((offset ^ HAL_SEQ_WCSS_UMAC_OFFSET) < ATH12K_PCI_WINDOW_RANGE_MASK)
+	if ((offset ^ HAL_SEQ_WCSS_UMAC_OFFSET) < ATH11K_PCI_WINDOW_RANGE_MASK)
 		/* if offset lies within DP register range, use 3rd window */
-		return 3 * ATH12K_PCI_WINDOW_START;
-	else if ((offset ^ HAL_SEQ_WCSS_UMAC_CE0_SRC_REG) <
-		 ATH12K_PCI_WINDOW_RANGE_MASK)
+		return 3 * ATH11K_PCI_WINDOW_START;
+	else if ((offset ^ HAL_SEQ_WCSS_UMAC_CE0_SRC_REG(sc)) <
+		 ATH11K_PCI_WINDOW_RANGE_MASK)
 		 /* if offset lies within CE register range, use 2nd window */
-		return 2 * ATH12K_PCI_WINDOW_START;
+		return 2 * ATH11K_PCI_WINDOW_START;
 	else
-		return ATH12K_PCI_WINDOW_START;
+		return ATH11K_PCI_WINDOW_START;
 }
 
 void
 qwz_pci_select_window(struct qwz_softc *sc, uint32_t offset)
 {
 	struct qwz_pci_softc *psc = (struct qwz_pci_softc *)sc;
-	uint32_t window = FIELD_GET(ATH12K_PCI_WINDOW_VALUE_MASK, offset);
+	uint32_t window = FIELD_GET(ATH11K_PCI_WINDOW_VALUE_MASK, offset);
 
 #if notyet
 	lockdep_assert_held(&ab_pci->window_lock);
 #endif
 
-	/*
-	 * Preserve the static window configuration and reset only
-	 * dynamic window.
-	 */
-	window |= psc->register_window & ATH12K_PCI_WINDOW_STATIC_MASK;
-
 	if (window != psc->register_window) {
-		/*
-		 * M0 (C08): the cache is stored BEFORE the write. When the MMIO funnel
-		 * drops the write (QWZ_LIFE_MMIO_BLOCK or the inject=3 window) it resets
-		 * the cache to 0 in the same branch that decides the drop, so the cache
-		 * never names a window the chip was not told to select.
-		 */
+		qwz_pci_write(sc, ATH11K_PCI_WINDOW_REG_ADDRESS,
+		    ATH11K_PCI_WINDOW_ENABLE_BIT | window);
+		(void) qwz_pci_read(sc, ATH11K_PCI_WINDOW_REG_ADDRESS);
 		psc->register_window = window;
-		qwz_pci_write(sc, ATH12K_PCI_WINDOW_REG_ADDRESS,
-		    ATH12K_PCI_WINDOW_ENABLE_BIT | window);
-		(void) qwz_pci_read(sc, ATH12K_PCI_WINDOW_REG_ADDRESS);
 	}
-}
-
-static inline bool
-qwz_pci_is_offset_within_mhi_region(uint32_t offset)
-{
-	return (offset >= PCI_MHIREGLEN_REG && offset <= PCI_MHI_REGION_END);
 }
 
 void
@@ -1916,26 +1842,19 @@ qwz_pci_window_write32(struct qwz_softc *sc, uint32_t offset, uint32_t value)
 
 	window_start = qwz_pci_get_window_start(sc, offset);
 
-	if (window_start == ATH12K_PCI_WINDOW_START) {
+	if (window_start == ATH11K_PCI_WINDOW_START) {
 #if notyet
 		spin_lock_bh(&ab_pci->window_lock);
 #endif
 		qwz_pci_select_window(sc, offset);
-
-		if (qwz_pci_is_offset_within_mhi_region(offset)) {
-			offset = offset - PCI_MHIREGLEN_REG;
-			qwz_pci_write(sc, offset & ATH12K_PCI_WINDOW_RANGE_MASK,
-			    value);
-		} else {
-			qwz_pci_write(sc, window_start +
-			    (offset & ATH12K_PCI_WINDOW_RANGE_MASK), value);
-		}
+		qwz_pci_write(sc, window_start +
+		    (offset & ATH11K_PCI_WINDOW_RANGE_MASK), value);
 #if notyet
 		spin_unlock_bh(&ab_pci->window_lock);
 #endif
 	} else {
 		qwz_pci_write(sc, window_start +
-		    (offset & ATH12K_PCI_WINDOW_RANGE_MASK), value);
+		    (offset & ATH11K_PCI_WINDOW_RANGE_MASK), value);
 	}
 }
 
@@ -1946,26 +1865,19 @@ qwz_pci_window_read32(struct qwz_softc *sc, uint32_t offset)
 
 	window_start = qwz_pci_get_window_start(sc, offset);
 
-	if (window_start == ATH12K_PCI_WINDOW_START) {
+	if (window_start == ATH11K_PCI_WINDOW_START) {
 #if notyet
 		spin_lock_bh(&ab_pci->window_lock);
 #endif
 		qwz_pci_select_window(sc, offset);
-
-		if (qwz_pci_is_offset_within_mhi_region(offset)) {
-			offset = offset - PCI_MHIREGLEN_REG;
-			val = qwz_pci_read(sc,
-			    offset & ATH12K_PCI_WINDOW_RANGE_MASK);
-		} else {
-			val = qwz_pci_read(sc, window_start +
-			    (offset & ATH12K_PCI_WINDOW_RANGE_MASK));
-		}
+		val = qwz_pci_read(sc, window_start +
+		    (offset & ATH11K_PCI_WINDOW_RANGE_MASK));
 #if notyet
 		spin_unlock_bh(&ab_pci->window_lock);
 #endif
 	} else {
 		val = qwz_pci_read(sc, window_start +
-		    (offset & ATH12K_PCI_WINDOW_RANGE_MASK));
+		    (offset & ATH11K_PCI_WINDOW_RANGE_MASK));
 	}
 
 	return val;
@@ -1978,12 +1890,12 @@ qwz_pci_select_static_window(struct qwz_softc *sc)
 	uint32_t ce_window;
 	uint32_t window;
 
-	umac_window = FIELD_GET(ATH12K_PCI_WINDOW_VALUE_MASK, HAL_SEQ_WCSS_UMAC_OFFSET);
-	ce_window = FIELD_GET(ATH12K_PCI_WINDOW_VALUE_MASK, HAL_CE_WFSS_CE_REG_BASE);
+	umac_window = FIELD_GET(ATH11K_PCI_WINDOW_VALUE_MASK, HAL_SEQ_WCSS_UMAC_OFFSET);
+	ce_window = FIELD_GET(ATH11K_PCI_WINDOW_VALUE_MASK, HAL_CE_WFSS_CE_REG_BASE);
 	window = (umac_window << 12) | (ce_window << 6);
 
-	qwz_pci_write(sc, ATH12K_PCI_WINDOW_REG_ADDRESS,
-	    ATH12K_PCI_WINDOW_ENABLE_BIT | window);
+	qwz_pci_write(sc, ATH11K_PCI_WINDOW_REG_ADDRESS,
+	    ATH11K_PCI_WINDOW_ENABLE_BIT | window);
 }
 
 void
@@ -2198,31 +2110,23 @@ qwz_pci_msi_config(struct qwz_softc *sc, bool enable)
 	struct qwz_pci_softc *psc = (struct qwz_pci_softc *)sc;
 	uint32_t val;
 
-#ifdef __APPLE__
-	/*
-	 * With MSI off the card falls back to its legacy INTx line unless
-	 * INTx is disabled in the command register. Linux and OpenBSD set
-	 * that bit when they use MSI; macOS does not. power_down clears MSI
-	 * enable, so after the chip reset an INTx assertion on the shared,
-	 * level-triggered line nobody acknowledges froze the machine.
-	 */
-	val = pci_conf_read(psc->sc_pc, psc->sc_tag, PCI_COMMAND_STATUS_REG);
-	if ((val & PCI_COMMAND_INTERRUPT_DISABLE) == 0)
-		pci_conf_write(psc->sc_pc, psc->sc_tag, PCI_COMMAND_STATUS_REG,
-		    (val & 0xffff) | PCI_COMMAND_INTERRUPT_DISABLE);
-#endif
 	val = pci_conf_read(psc->sc_pc, psc->sc_tag,
 	    psc->sc_msi_off + PCI_MSI_MC);
-	if (val == 0xffffffff)			/* M0.1 (HF-5): the link is down; writing "every bit but one" back to a device that comes back in between would set Multiple Message Enable to 7 (the chip's MMC is 5) and misroute its single MSI. A real capability dword never reads all-ones (its id byte is 0x05) */
-		return;
 
 	if (enable)
 		val |= PCI_MSI_MC_MSIE;
 	else
 		val &= ~PCI_MSI_MC_MSIE;
 
-	pci_conf_write(psc->sc_pc, psc->sc_tag, psc->sc_msi_off + PCI_MSI_MC,
+	pci_conf_write(psc->sc_pc, psc->sc_tag,  psc->sc_msi_off + PCI_MSI_MC,
 	    val);
+#ifdef __APPLE__
+	{
+		pcireg_t cmd = pci_conf_read(psc->sc_pc, psc->sc_tag, PCI_COMMAND_STATUS_REG);
+		pci_conf_write(psc->sc_pc, psc->sc_tag, PCI_COMMAND_STATUS_REG,
+		    (cmd & 0xffff) | PCI_COMMAND_INTERRUPT_DISABLE);
+	}
+#endif
 }
 
 void
@@ -2253,7 +2157,7 @@ qwz_pci_aspm_disable(struct qwz_softc *sc)
 	pci_conf_write(psc->sc_pc, psc->sc_tag, psc->sc_cap_off + PCI_PCIE_LCSR,
 	    psc->sc_lcsr & ~(PCI_PCIE_LCSR_ASPM_L0S | PCI_PCIE_LCSR_ASPM_L1));
 
-	psc->sc_flags |= ATH12K_PCI_ASPM_RESTORE;
+	psc->sc_flags |= ATH11K_PCI_ASPM_RESTORE;
 }
 
 void
@@ -2261,85 +2165,11 @@ qwz_pci_aspm_restore(struct qwz_softc *sc)
 {
 	struct qwz_pci_softc *psc = (struct qwz_pci_softc *)sc;
 
-	if (psc->sc_flags & ATH12K_PCI_ASPM_RESTORE) {
+	if (psc->sc_flags & ATH11K_PCI_ASPM_RESTORE) {
 		pci_conf_write(psc->sc_pc, psc->sc_tag,
 		    psc->sc_cap_off + PCI_PCIE_LCSR, psc->sc_lcsr);
-		psc->sc_flags &= ~ATH12K_PCI_ASPM_RESTORE;
+		psc->sc_flags &= ~ATH11K_PCI_ASPM_RESTORE;
 	}
-}
-
-/*
- * M0 (C09): the config-space link check, the bus-master rule and the power-up
- * preflight. All five helpers sit directly above qwz_pci_power_up so that
- * qwz_pci_power_down (below it) sees them as well. A config read of the
- * vendor/device word is the probe, never a BAR read: UNVERIFIED on this board
- * that a config read to a downed link completes (UR) instead of hanging; PCIe
- * root ports complete config reads with an unsupported-request status.
- */
-static pcireg_t
-qwz_pci_link_id(struct qwz_pci_softc *psc)
-{
-	pcireg_t id = pci_conf_read(psc->sc_pc, psc->sc_tag, 0);
-
-	return qwz_inject_ones_active(&psc->sc_sc) ? 0xffffffff : id;		/* inject=3 (C33) */
-}
-
-int
-qwz_pci_link_alive(struct qwz_softc *sc)			/* a config-space read: no log, no BAR access */
-{
-	pcireg_t id = qwz_pci_link_id((struct qwz_pci_softc *)sc);
-
-	return id != 0xffffffff && PCI_VENDOR(id) == PCI_VENDOR_QUALCOMM;
-}
-
-static int
-qwz_pci_link_ok(struct qwz_pci_softc *psc, const char *what)
-{
-	pcireg_t id = qwz_pci_link_id(psc);
-
-	if (id != 0xffffffff && PCI_VENDOR(id) == PCI_VENDOR_QUALCOMM)
-		return 1;
-	qwz_log("qwz: mmio: %s: config space reads %08x: the link is not usable, no BAR access\n", what, id);
-	return 0;
-}
-
-#ifdef __APPLE__
-/*
- * MS-1: sc_late_reset says "the chip may still run firmware that nobody has verified in reset". While it is set,
- * the host must not return DMA memory to the kernel: the bus-master clear of a no-link teardown cannot reach a downed
- * link, and a firmware that survived the outage has bus mastering on again when the link returns. The hold parks every
- * block qwz_free_low would free (qwz_compat.cpp) and releases them when the late reset has verified the reset.
- */
-static void
-qwz_pci_set_late_reset(struct qwz_pci_softc *psc, int v)
-{
-	psc->sc_late_reset = v;
-	qwz_dma_hold(v);
-}
-#endif
-
-static void
-qwz_pci_bme(struct qwz_pci_softc *psc, int on)
-{
-	pcireg_t v = pci_conf_read(psc->sc_pc, psc->sc_tag, PCI_COMMAND_STATUS_REG);
-
-	if (v == 0xffffffff)			/* M0.1: the link is down; writing "every command bit but one" to a device that comes back in between would enable SERR# and parity reporting */
-		return;
-	v = (v & 0xffff) | PCI_COMMAND_INTERRUPT_DISABLE;	/* command half only (status bits are write-1-to-clear); INTx stays off */
-	v = on ? (v | PCI_COMMAND_MEM_ENABLE | PCI_COMMAND_MASTER_ENABLE) : (v & ~PCI_COMMAND_MASTER_ENABLE);
-	pci_conf_write(psc->sc_pc, psc->sc_tag, PCI_COMMAND_STATUS_REG, v);
-}
-
-static void
-qwz_pci_bme_assert(struct qwz_pci_softc *psc)
-{
-	pcireg_t v;
-
-	if (!qwz_bme)
-		return;
-	v = pci_conf_read(psc->sc_pc, psc->sc_tag, PCI_COMMAND_STATUS_REG);
-	if ((v & (PCI_COMMAND_MEM_ENABLE | PCI_COMMAND_MASTER_ENABLE)) != (PCI_COMMAND_MEM_ENABLE | PCI_COMMAND_MASTER_ENABLE))
-		qwz_pci_bme(psc, 1);
 }
 
 int
@@ -2348,49 +2178,11 @@ qwz_pci_power_up(struct qwz_softc *sc)
 	struct qwz_pci_softc *psc = (struct qwz_pci_softc *)sc;
 	int error;
 
-	psc->register_window = 0;
-	clear_bit(ATH12K_FLAG_DEVICE_INIT_DONE, sc->sc_flags);
-#ifdef __APPLE__
-	/*
-	 * inject 5 (C33) first: the hold releases the gate, so an interrupt action queued while the gate
-	 * was held (the chip signals as it resets) runs during it. Until the link check below passes,
-	 * psc->sc_powered_down and the MMIO block are still set from the last power-down, which makes
-	 * qwz_pci_intr return before it reads a register of the reset chip. The link check, the unblock
-	 * and the clearing of sc_powered_down come after the hold, so the link verdict is fresh when the
-	 * reset starts. DEAD ends the hold within 100 ms and the preflight below decides as usual.
-	 */
-	QWZ_CRUMB("pu:begin");
-	qwz_inject_hold(sc, "power-up");				/* inject 5: held with the gate released, still powered down and blocked; DEAD ends it */
-	if (sc->sc_inject_powerup_fail != 0) {			/* inject 4 (C33) */
-		sc->sc_inject_powerup_fail--;
-		qwz_log("qwz: inject: power-up refused (%u more)\n", sc->sc_inject_powerup_fail);
-		psc->sc_powered_down = 1;			/* refused: the chip stays as the last power-down left it (reset), off the bus */
-		qwz_mmio_block(sc, "power-up refused");
-		return EIO;
-	}
-	if (!qwz_pci_link_ok(psc, "power-up")) {
-		psc->sc_powered_down = 1;
-		qwz_mmio_block(sc, "no link at power-up");
-		return EIO;
-	}
-	qwz_mmio_unblock(sc, "link verified at power-up");		/* clear site 2 of 2 (S15) */
-	if (psc->sc_late_reset && qwz_pci_late_reset(psc) != 0) {	/* M0.1 (F1): the first BAR access after a no-link teardown is the reset that teardown skipped; sc_powered_down is still 1, so no interrupt reads a register meanwhile */
-		psc->sc_powered_down = 1;
-		qwz_mmio_block(sc, "late reset not verified");		/* bus mastering and MSI stay off and sc_late_reset stays set: the engine's next attempt starts here again */
-		return EIO;
-	}
 	psc->sc_powered_down = 0;
-	psc->sc_ones_seen = 0;					/* a new episode: "two consecutive all-ones interrupts" never spans a power cycle */
-	psc->sc_syserr_ns = 0;
-#endif
+	psc->register_window = 0;
+	clear_bit(ATH11K_FLAG_DEVICE_INIT_DONE, sc->sc_flags);
 
-	if (!qwz_stage_ok(9, "chip reset (LTSSM, SoC global reset)"))
-		return EIO;
-	QWZ_CRUMB("pu:sw-reset");
 	qwz_pci_sw_reset(sc, true);
-#ifdef __APPLE__
-	qwz_pci_bme_assert(psc);					/* M0 (R1-02): bus mastering only after the SoC reset has stopped any firmware that survived the dead teardown; MSI is enabled below */
-#endif
 
 	/* Disable ASPM during firmware download due to problems switching
 	 * to AMSS state.
@@ -2399,17 +2191,13 @@ qwz_pci_power_up(struct qwz_softc *sc)
 
 	qwz_pci_msi_enable(sc);
 
-	if (!qwz_stage_ok(10, "MHI start (BHI registers, execution environment)"))
-		return EIO;
-	QWZ_CRUMB("pu:mhi-start");
 	error = qwz_mhi_start(psc);
 	if (error)
 		return error;
 
-	if (sc->static_window_map)
+	if (sc->hw_params.static_window_map)
 		qwz_pci_select_static_window(sc);
 
-	QWZ_CRUMB("pu:done");
 	return 0;
 }
 
@@ -2648,12 +2436,6 @@ qwz_mhi_stop_channels(struct qwz_pci_softc *psc)
 {
 	struct qwz_pci_xfer_ring *ring;
 
-	if (psc->xfer_rings[QWZ_PCI_XFER_RING_IPCR_OUTBOUND].mhi_chan_state
-	    != MHI_CH_STATE_ENABLED &&
-	    psc->xfer_rings[QWZ_PCI_XFER_RING_IPCR_INBOUND].mhi_chan_state
-	    != MHI_CH_STATE_ENABLED)
-		return;
-
 	qwz_mhi_device_wake(&psc->sc_sc);
 
 	ring = &psc->xfer_rings[QWZ_PCI_XFER_RING_IPCR_OUTBOUND];
@@ -2672,281 +2454,50 @@ qwz_mhi_flush_mhi_event_rings(struct qwz_pci_softc *psc)
 	qwz_pci_intr_data_event(psc, &psc->event_rings[1], 1);
 }
 
-#ifdef __APPLE__
-/*
- * M0.1 (F1): the late reset. A power-down that finds the PCIe link gone (the no-link branch of
- * qwz_pci_power_down) can only touch config space: it neither stops MHI nor resets the SoC, so the
- * firmware may still run when the link returns, while the host has freed the rings, link descriptors,
- * REO queues and buffers its REO, WBM, TCL and RXDMA engines address. Linux never meets this state:
- * ath12k_pci_power_down (force wake, MSI off, ath12k_mhi_stop, ath12k_pci_sw_reset(false)) precedes any
- * freeing, and ath12k_pci_sw_reset(true) runs only on a chip that was just reset or is fresh. The M0
- * build froze the machine (T3.6, 2026-11-05) at the first power-up after such a teardown, which ran
- * qwz_pci_sw_reset(true) against the live firmware, without a force wake.
- *
- * So the first BAR access after a no-link teardown is what the healthy dead power-down does to a live
- * chip: force wake, MHI reset, qwz_pci_sw_reset(false) (the SoC global reset); then BHI EXECENV and
- * MHI_STATUS are read until the EE is PBL-class (MHI_IN_PBL, qwz_mhi_start's test for "a firmware
- * download follows") and the MHI state is not running. Bus mastering and MSI stay off throughout (config
- * writes, repeated with a read-back because the write of the teardown is lost on a flapping link): with
- * Bus Master Enable clear the function cannot issue memory requests, but that holds only once the clear
- * has landed, and on a real link loss the clear of the teardown cannot reach the downed link. So the DMA
- * memory the teardown frees (DP rings, link banks, SPT pages, REO queues) is parked instead, from the
- * no-link teardown until this reset has verified the chip (MS-1: qwz_dma_hold, set and cleared together
- * with sc_late_reset by qwz_pci_set_late_reset). The normal power-up turns bus mastering and MSI on after
- * its own reset (R1-02). The QMI target memory (fwmem, m3_mem) and the MHI, CE and HAL pointer memory are
- * never freed by a teardown, and fwmem is zeroed only by the next QMI handshake, after this reset. A late
- * reset that cannot be verified fails the power-up (EIO); the engine retries and the flag stays. Each of
- * the three risky BAR steps (the force wake, the MHI reset, the SoC reset) is preceded by a crumb, and the
- * first two also by a pause (debug.qwz.latesettle, ms, 0 = none; at most 3000 per pause, 2000 in latemode 1; it
- * ends at once on DEAD or a pending system sleep or stop: qwz_late_pause) so that the 1 Hz stream window holds the
- * crumb of the step a freeze would name. The SoC reset gets no pause: every proven dead power-down starts
- * it about 0.1 s after the MHI reset (the 100 ms DELAY at the top of qwz_pci_sw_reset), and a 2 s dwell
- * between the two would be a chip state no run has proven. Each step is also preceded by a config-space
- * link check made AFTER its pause, if it has one (qwz_late_link): the check of qwz_pci_power_up is up to
- * 4 s old by the time the last step runs, and a link that dropped meanwhile must fail the attempt, not
- * meet a BAR read. The verification polls after the first are probed the same way (HF-2: a config read before
- * each, none before the first, which follows the last read of the SoC reset by microseconds).
- * debug.qwz.latemode=1 (H1) first resets the SoC by two posted writes and no read
- * (crumbs pd:late-blind and pd:late-post), for the case that the first BAR read itself is what freezes.
- */
-#define QWZ_LATE_POLLS		30	/* verification reads per SoC reset, 10 ms apart */
-#define QWZ_LATE_RESETS		2	/* SoC global resets tried before the attempt is failed */
-#define QWZ_LATE_SETTLE_MAX	3000	/* ms per pause (HF-1); in latemode 1, which has three pauses, 2000: at most 6 s of pauses per late reset, so that a system wake that waited up to 4 s for the chip still ends inside its 12 s deadline */
-#define QWZ_LATE_SETTLE_MAX_H1	2000
-#define QWZ_LATE_SLICE_MS	100	/* a pause is slept in slices: nothing wakes its channel, DEAD does not (the sleep is not DEAD-aware) and neither does a sleep request */
-
-/*
- * HF-1, HF-3: a pause is a diagnostic aid for the 1 Hz stream, never a reason to hold the chip. It is capped (the
- * knob is a plain int), slept in slices, and it ends at once, and stays off for the rest of the late reset, when the
- * firmware is DEAD or a system sleep or the driver's stop() is pending (qwz_pm_pending, set by AirportItlwm): the
- * power-state thread waits at most 4 s for the chip, and a pause that outlasted it let the machine go to S3 in the
- * middle of the attempt. The EDEADLK break is for the workloop thread: no pause there, never a spin.
- */
-static void
-qwz_late_pause(struct qwz_softc *sc, const char *crumb)
-{
-	int ms = qwz_late_settle, cap = qwz_late_mode == 1 ? QWZ_LATE_SETTLE_MAX_H1 : QWZ_LATE_SETTLE_MAX;
-	const char *why = NULL;
-	uint64_t end, now;
-
-	QWZ_CRUMB("%s", crumb);
-	if (ms <= 0)
-		return;
-	if (ms > cap)
-		ms = cap;
-	qwz_log_publish();
-	end = getnsecuptime() + MSEC_TO_NSEC(ms);
-	while ((now = getnsecuptime()) < end) {
-		uint64_t left = end - now;
-
-		if (qwz_is_dead(sc)) {
-			why = "the firmware is DEAD";
-			break;
-		}
-		if (__atomic_load_n(&qwz_pm_pending, __ATOMIC_ACQUIRE)) {
-			why = "a system sleep or stop is pending";
-			break;
-		}
-		if (tsleep_delay_nsec(&qwz_late_settle, 0, "qwzlate", left < MSEC_TO_NSEC(QWZ_LATE_SLICE_MS) ? left : MSEC_TO_NSEC(QWZ_LATE_SLICE_MS)) == EDEADLK)
-			break;		/* refused on the workloop thread (or outside the gate): no pause there, never a spin */
-	}
-	if (why != NULL)
-		qwz_log("qwz: pm: late reset: the pause after '%s' ends early: %s\n", crumb, why);
-}
-
-static int
-qwz_late_link(struct qwz_pci_softc *psc, const char *step)	/* 1: the link answers; 0: it does not, the attempt must be failed before the BAR step */
-{
-	pcireg_t id = qwz_pci_link_id(psc);			/* a config read, honours inject=3; no BAR access */
-
-	if (id != 0xffffffff && PCI_VENDOR(id) == PCI_VENDOR_QUALCOMM)
-		return 1;
-	qwz_log("qwz: pm: late reset after a no-link teardown: FAILED before %s: config space reads %08x, the link dropped during the late reset: no BAR access, this attempt is failed, bus mastering and MSI stay off, the engine retries\n", step, id);
-	QWZ_CRUMB("pd:late-failed");
-	return 0;
-}
-
-static int
-qwz_pci_late_reset(struct qwz_pci_softc *psc)
-{
-	struct qwz_softc *sc = &psc->sc_sc;
-	uint64_t t0 = getnsecuptime();
-	uint32_t ee = 0xffffffff, st = 0xffffffff, mst = 0xff;
-	pcireg_t cmd;
-	int i = 0, n, resets = 0, mret, ok = 0;
-
-	QWZ_CRUMB("pd:late-reset");
-	psc->register_window = 0;			/* the window register of a chip that was never reset is unknown to the cache */
-	qwz_pci_msi_disable(sc);			/* config space only; repeated, see above */
-	if (qwz_bme)
-		qwz_pci_bme(psc, 0);
-	cmd = pci_conf_read(psc->sc_pc, psc->sc_tag, PCI_COMMAND_STATUS_REG);
-	if (cmd == 0xffffffff || (qwz_bme && (cmd & PCI_COMMAND_MASTER_ENABLE))) {
-		qwz_log("qwz: pm: late reset after a no-link teardown: FAILED before any BAR access: command/status reads %08x (the link is gone, or bus mastering cannot be cleared)\n", cmd);
-		QWZ_CRUMB("pd:late-failed");
-		return EIO;
-	}
-	qwz_late_pause(sc, "pd:late-wake");
-	if (!qwz_late_link(psc, "the force wake"))
-		return EIO;
-	qwz_pcic_ce_irq_disable_sync(sc);
-	qwz_pci_force_wake(sc);				/* the first BAR access: one posted write, then 5 ms, as the healthy power-down */
-	qwz_late_pause(sc, "pd:late-mhi");
-	if (!qwz_late_link(psc, "the MHI reset"))
-		return EIO;
-	if (qwz_late_mode == 1) {			/* H1: no BAR read while the live firmware may hold DMA back: SoC reset by posted writes alone */
-		QWZ_CRUMB("pd:late-blind");
-		qwz_pcic_write32(sc, PCIE_SOC_GLOBAL_RESET, PCIE_SOC_GLOBAL_RESET_V);	/* 0x3008 < ATH12K_PCI_WINDOW_START: a direct write, no window select, no read-back */
-		DELAY(10 * 1000);
-		qwz_pcic_write32(sc, PCIE_SOC_GLOBAL_RESET, 0);
-		DELAY(10 * 1000);			/* the cadence of qwz_pci_soc_global_reset, whose first read follows 10 ms after the deassert */
-		qwz_late_pause(sc, "pd:late-post");	/* crumb + pause: a freeze in the first read after the blind reset leaves THIS crumb last, a freeze in the writes above leaves pd:late-mhi */
-		if (!qwz_late_link(psc, "the first read after the blind reset"))
-			return EIO;
-	}
-	mret = qwz_mhi_reset_device(sc, 1);		/* MHI reset with its 24 ms wait; the verdict only goes to the log, as in the healthy power-down */
-	clear_bit(ATH12K_FLAG_DEVICE_INIT_DONE, sc->sc_flags);
-	QWZ_CRUMB("pd:late-soc");			/* no pause on purpose: the SoC reset keeps the proven 0.1 s spacing after the MHI reset (qwz_pci_sw_reset starts with a 100 ms DELAY) */
-	if (!qwz_late_link(psc, "the SoC reset"))
-		return EIO;
-	for (n = 0; n < QWZ_LATE_RESETS && !ok; n++) {
-		if (n > 0 && !qwz_late_link(psc, "the repeated SoC reset"))	/* the first one was checked above; the repeat comes 0.3 s after a reset that did not verify */
-			return EIO;
-		qwz_pci_sw_reset(sc, false);		/* DELAY 100 ms, MHI vectors, debug registers, SoC global reset, MHI reset check */
-		resets++;
-		psc->register_window = 0;		/* the reset cleared the chip's window register */
-		QWZ_CRUMB("pd:late-verify");
-		if (psc->bhi_off == 0 || psc->bhi_off >= psc->sc_mapsize) {
-			qwz_log("qwz: pm: late reset: no usable BHI offset (%u): the execution environment cannot be read, so the reset cannot be verified\n", psc->bhi_off);
-			break;
-		}
-		for (i = 0; i < QWZ_LATE_POLLS; i++) {
-			if (i > 0 && !qwz_late_link(psc, "the next verification read"))	/* M0.1 (HF-2): a config read, no BAR access: 10 ms have passed since the last completed read, so a link that dropped in that gap fails the attempt instead of meeting the next read; poll 0 follows the last read of qwz_pci_sw_reset by microseconds */
-				return EIO;
-			ee = qwz_pci_read(sc, psc->bhi_off + MHI_BHI_EXECENV);
-			st = qwz_pci_read(sc, MHI_STATUS);
-			mst = (st & MHI_STATUS_MHISTATE_MASK) >> MHI_STATUS_MHISTATE_SHFT;
-			if (ee != 0xffffffff && st != 0xffffffff && MHI_IN_PBL(ee) && (mst < MHI_STATE_M0 || mst > MHI_STATE_M3_FAST)) {
-				ok = 1;
-				break;
-			}
-			DELAY(10 * 1000);
-		}
-		if (!ok)
-			qwz_log("qwz: pm: late reset: SoC reset %d of %d did not verify (ee 0x%x mhistate 0x%x after %d reads)\n", resets, QWZ_LATE_RESETS, ee, mst, i);
-	}
-	if (!ok) {
-		qwz_log("qwz: pm: late reset after a no-link teardown: FAILED, the chip is not verified in reset (ee 0x%x mhistate 0x%x after %d SoC reset(s), MHI reset %s): this attempt is failed, bus mastering and MSI stay off, the engine retries\n",
-		    ee, mst, resets, mret == 0 ? "ok" : "not confirmed");
-		QWZ_CRUMB("pd:late-failed");
-		return EIO;
-	}
-	qwz_log("qwz: pm: late reset after a no-link teardown: ok in %llu ms (the chip is in reset: ee %u mhistate 0x%x, MHI reset %s, %d SoC reset(s)); the power-up continues, bus mastering and MSI come back after its own chip reset\n",
-	    (unsigned long long)((getnsecuptime() - t0) / 1000000ULL), ee, mst, mret == 0 ? "ok" : "not confirmed", resets);
-	qwz_pci_set_late_reset(psc, 0);			/* MS-1: the chip is verified in reset: the parked DMA blocks go back to the kernel (after the verdict line, so a stall in the release leaves the verdict in the stream and no pd:late-done) */
-	QWZ_CRUMB("pd:late-done");
-	return 0;
-}
-#endif
-
 void
 qwz_pci_power_down(struct qwz_softc *sc)
 {
 	struct qwz_pci_softc *psc = (struct qwz_pci_softc *)sc;
-	struct qwz_pci_xfer_ring *ring;
 	uint32_t state;
-	int i, dead = qwz_is_dead(sc), nolink = 0;	/* M0 (C11): the transient CRASH_FLUSH is NOT a reason to skip the graceful steps */
+	int i;
 
-	QWZ_CRUMB("pd:begin dead=%d", dead);
 	/* Restore ASPM in case firmware bootup fails. */
 	qwz_pci_aspm_restore(sc);
-#ifdef __APPLE__
-	if (psc->sc_powered_down) {			/* reset by the previous power-down; a refused power-up leaves it so (C09): no BAR access */
-		QWZ_CRUMB("pd:already-down");
-		return;
-	}
-	if (!qwz_pci_link_ok(psc, dead ? "dead power-down" : "power-down")) {
-		if (!dead)
-			qwz_declare_dead(sc, QWZ_DEAD_LINK, "link down at power-down");
-		qwz_pci_set_late_reset(psc, 1);			/* M0.1 (F1): the chip is NOT reset here; the next power-up with a live link resets it first. MS-1: set before anything is freed (the frees follow this function) and before the clear below, which cannot reach a downed link: the DMA hold parks every block qwz_free_low would free until that late reset has verified the chip */
-		if (qwz_bme)
-			qwz_pci_bme(psc, 0);			/* M0.1: first, before any DMA map is unloaded or any host memory freed (here and in qwz_core_deinit afterwards): a firmware that still runs must not DMA into it. A config write; a downed link is left alone (qwz_pci_bme) */
-		qwz_pci_msi_disable(sc);			/* config writes only */
-		nolink = 1;
-		qwz_log("qwz: pm: no-link teardown: the chip is not reset and its firmware may still run; the bus-master and MSI clears cannot reach a downed link (only the late reset verifies them), so the DMA memory freed next is parked, not freed, until the next power-up with a live link has run a late reset\n");
-		QWZ_CRUMB("pd:no-link");
-	} else if (dead) {
-		qwz_mmio_unblock(sc, "link verified at dead power-down");	/* clear site 1 of 2 (S15) */
-		psc->register_window = 0;			/* the chip may have lost its window register while the link was down: the reset sequence below must select again */
-	}
-#endif
-	if (!nolink) {					/* every BAR access of the original function lives in this block */
-		qwz_pcic_ce_irq_disable_sync(sc);
-		qwz_pci_force_wake(sc);
 
-		if (!dead) {				/* a dead firmware answers none of the graceful steps: they only add waits */
-			qwz_mhi_stop_channels(psc);
-			qwz_mhi_flush_mhi_event_rings(psc);
+	qwz_pci_force_wake(sc);
 
-			/*
-			 * Ask firmware to transition to M3 before resetting the device
-			 * so it can flush state cleanly.  Otherwise stale chip RAM from
-			 * the previous boot causes the next firmware boot to silently
-			 * drop WMI PDEV commands.
-			 */
-			state = (qwz_pci_read(sc, MHI_STATUS) & MHI_STATUS_MHISTATE_MASK) >>
+	qwz_mhi_stop_channels(psc);
+	qwz_mhi_flush_mhi_event_rings(psc);
+
+	/*
+	 * Ask firmware to transition to M3 before resetting the device
+	 * so it can flush state cleanly.  Otherwise stale chip RAM from
+	 * the previous boot causes the next firmware boot to silently
+	 * drop WMI PDEV commands.
+	 */
+	state = (qwz_pci_read(sc, MHI_STATUS) & MHI_STATUS_MHISTATE_MASK) >>
+	    MHI_STATUS_MHISTATE_SHFT;
+	if (state == MHI_STATE_M0) {
+		qwz_mhi_set_state(sc, MHI_STATE_M3);
+		for (i = 0; i < 100; i++) {
+			state = (qwz_pci_read(sc, MHI_STATUS) &
+			    MHI_STATUS_MHISTATE_MASK) >>
 			    MHI_STATUS_MHISTATE_SHFT;
-			if (state == MHI_STATE_M0) {
-				qwz_mhi_set_state(sc, MHI_STATE_M3);
-				for (i = 0; i < 100; i++) {
-					state = (qwz_pci_read(sc, MHI_STATUS) &
-					    MHI_STATUS_MHISTATE_MASK) >>
-					    MHI_STATUS_MHISTATE_SHFT;
-					if (state == MHI_STATE_M3)
-						break;
-					DELAY(10 * 1000);
-				}
-				if (state != MHI_STATE_M3)
-					printf("%s: MHI M3 transition timeout (state=0x%x)\n",
-					    sc->sc_dev.dv_xname, state);
-			}
+			if (state == MHI_STATE_M3)
+				break;
+			DELAY(10 * 1000);
 		}
-
-		qwz_pci_msi_disable(sc);
-
-		QWZ_CRUMB("pd:mhi-reset");
-		qwz_mhi_stop(sc);
-		clear_bit(ATH12K_FLAG_DEVICE_INIT_DONE, sc->sc_flags);	/* before the reset, as in the original: it changes how qwz_pcic_write32 wakes the device */
-		QWZ_CRUMB("pd:soc-reset");
-		qwz_pci_sw_reset(sc, false);
-		QWZ_CRUMB("pd:soc-reset-done");
-		qwz_pci_set_late_reset(psc, qwz_pci_link_alive(sc) ? 0 : 1);	/* M0.1: the chip was reset here; if the link dropped meanwhile nobody can tell whether the reset took, and the next power-up resets it again, first (MS-1: and the DMA memory freed next is parked until then) */
-	} else
-		clear_bit(ATH12K_FLAG_DEVICE_INIT_DONE, sc->sc_flags);
-
-	for (i = 0; i < nitems(psc->xfer_rings); i++)
-		psc->xfer_rings[i].mhi_chan_state = MHI_CH_STATE_DISABLED;
-
-	ring = &psc->xfer_rings[QWZ_PCI_XFER_RING_IPCR_OUTBOUND];
-	for (i = 0; i < ring->num_elements; i++) {
-		struct qwz_xfer_data *xfer = &ring->data[i];
-
-		if (xfer->m == NULL)
-			continue;
-		bus_dmamap_sync(sc->sc_dmat, xfer->map, 0,
-		    xfer->map->dm_mapsize, BUS_DMASYNC_POSTWRITE);
-		bus_dmamap_unload(sc->sc_dmat, xfer->map);
-		m_freem(xfer->m);
-		xfer->m = NULL;
+		if (state != MHI_STATE_M3)
+			printf("%s: MHI M3 transition timeout (state=0x%x)\n",
+			    sc->sc_dev.dv_xname, state);
 	}
-	ring->queued = 0;
-#ifdef __APPLE__
-	if ((dead || nolink) && qwz_bme)
-		qwz_pci_bme(psc, 0);			/* no DMA into memory the host frees or reuses next */
+
+	qwz_pci_msi_disable(sc);
+
+	qwz_mhi_stop(sc);
+	clear_bit(ATH11K_FLAG_DEVICE_INIT_DONE, sc->sc_flags);
+	qwz_pci_sw_reset(sc, false);
 	psc->sc_powered_down = 1;
-	qwz_mmio_block(sc, nolink ? "link down at power-down" : "chip reset");	/* re-opened only by qwz_pci_power_up (or the dead branch above) after a passed link check */
-	QWZ_CRUMB("pd:done");
-#endif
 }
 
 void
@@ -3389,26 +2940,15 @@ qwz_mhi_start(struct qwz_pci_softc *psc)
 {
 	struct qwz_softc *sc = &psc->sc_sc;
 	uint32_t off;
-	uint32_t boff;				/* M0 (C10): a checked BHI/BHIE offset read */
 	uint32_t ee, state;
 	int ret;
 
 	qwz_mhi_init_dev_ctxt(psc);
 
-	boff = qwz_pci_read(sc, MHI_BHI_OFFSET);
-	if (boff == 0xffffffff || boff >= psc->sc_mapsize) {
-		qwz_log("qwz: mmio: MHI start: BHI offset reads %08x: not kept, bring-up refused\n", boff);
-		return 1;			/* qwz_pci_power_up returns it; bhi_off keeps its previous value */
-	}
-	psc->bhi_off = boff;
+	psc->bhi_off = qwz_pci_read(sc, MHI_BHI_OFFSET);
 	DNPRINTF(QWZ_D_MHI, "%s: BHI offset 0x%x\n", __func__, psc->bhi_off);
 
-	boff = qwz_pci_read(sc, MHI_BHIE_OFFSET);	/* the BHIE clears below write at bhie_off + off */
-	if (boff == 0xffffffff || boff >= psc->sc_mapsize) {
-		qwz_log("qwz: mmio: MHI start: BHIE offset reads %08x: not kept, bring-up refused\n", boff);
-		return 1;
-	}
-	psc->bhie_off = boff;
+	psc->bhie_off = qwz_pci_read(sc, MHI_BHIE_OFFSET);
 	DNPRINTF(QWZ_D_MHI, "%s: BHIE offset 0x%x\n", __func__, psc->bhie_off);
 
 	/* Clean BHIE RX registers */
@@ -3466,16 +3006,12 @@ qwz_mhi_start(struct qwz_pci_softc *psc)
 
 	/* Transition to primary runtime. */
 	if (MHI_IN_PBL(ee)) {
-		if (!qwz_stage_ok(11, "firmware download (BHI/BHIE DMA)"))
-			return EIO;
 		ret = qwz_mhi_fw_load_handler(psc);
 		if (ret)
 			return ret;
 
 		/* XXX without this delay starting the channels may fail */
 		delay(1000);
-		if (!qwz_stage_ok(12, "MHI channels"))
-			return EIO;
 		qwz_mhi_start_channels(psc);
 	} else {
 		/* XXX Handle partially initialized device...?!? */
@@ -3520,15 +3056,9 @@ qwz_mhi_reset_device(struct qwz_softc *sc, int force)
 		if (ret)
 			return ret;
 
-		if (psc->bhi_off == 0) {
-			uint32_t off = qwz_pci_read(sc, MHI_BHI_OFFSET);
+		if (psc->bhi_off == 0)
+			psc->bhi_off = qwz_pci_read(sc, MHI_BHI_OFFSET);
 
-			if (off == 0xffffffff || off >= psc->sc_mapsize) {	/* all-ones or outside the BAR: never kept */
-				qwz_log("qwz: mmio: MHI reset: BHI offset reads %08x: not kept, INTVEC not written\n", off);
-				return EIO;				/* bhi_off stays 0 */
-			}
-			psc->bhi_off = off;
-		}
 		/* Device clear BHI INTVEC so re-program it. */
 		qwz_pci_write(sc, psc->bhi_off + MHI_BHI_INTVEC, 0x00);
 	}
@@ -3579,7 +3109,7 @@ qwz_mhi_fw_load_handler(struct qwz_pci_softc *psc)
 	size_t len;
 
 	ret = snprintf(amss_path, sizeof(amss_path), "%s-%s-%s",
-	    ATH12K_FW_DIR, sc->hw_params.fw.dir, ATH12K_AMSS_FILE);
+	    ATH11K_FW_DIR, sc->hw_params.fw.dir, ATH11K_AMSS_FILE);
 	if (ret < 0 || ret >= sizeof(amss_path))
 		return ENOSPC;
 
@@ -3608,40 +3138,16 @@ qwz_mhi_fw_load_handler(struct qwz_pci_softc *psc)
 	/* Second-stage boot loader sits in the first 512 KB of image. */
 	ret = qwz_mhi_fw_load_bhi(psc, data, MHI_DMA_VEC_CHUNK_SIZE);
 	if (ret != 0) {
-		printf("%s: could not load firmware %s (BHI ret=%d)\n",
-		    sc->sc_dev.dv_xname, amss_path, ret);
+		printf("%s: could not load firmware %s\n",
+		    sc->sc_dev.dv_xname, amss_path);
 		return ret;
 	}
 
-	/*
-	 * Mirror Linux's MHI state-worker ordering: wait for the chip
-	 * to reach SBL EE + M0 before starting the BHIE upload.
-	 */
-	while (psc->bhi_ee < MHI_EE_SBL) {
-		ret = tsleep_nsec(&psc->bhi_ee, 0, "qwzsbl",
-		    SEC_TO_NSEC(5));
-		if (ret) {
-			printf("%s: timeout waiting for SBL EE (bhi_ee=%d)\n",
-			    sc->sc_dev.dv_xname, psc->bhi_ee);
-			return ret;
-		}
-	}
-
-	while (psc->mhi_state != MHI_STATE_M0) {
-		ret = tsleep_nsec(&psc->mhi_state, 0, "qwzm0",
-		    SEC_TO_NSEC(5));
-		if (ret) {
-			printf("%s: timeout waiting for M0 state "
-			    "(mhi_state=0x%x)\n",
-			    sc->sc_dev.dv_xname, psc->mhi_state);
-			return ret;
-		}
-	}
-
+	/* Now load the full image. */
 	ret = qwz_mhi_fw_load_bhie(psc, data, len);
 	if (ret != 0) {
-		printf("%s: could not load firmware %s (BHIE ret=%d)\n",
-		    sc->sc_dev.dv_xname, amss_path, ret);
+		printf("%s: could not load firmware %s\n",
+		    sc->sc_dev.dv_xname, amss_path);
 		return ret;
 	}
 
@@ -3718,8 +3224,6 @@ qwz_mhi_ready_state_transition(struct qwz_pci_softc *psc)
 {
 	struct qwz_softc *sc = &psc->sc_sc;
 	int ret, i;
-
-	qwz_pci_bhi_ready_note(psc);		/* M2a (WP3, I9) */
 
 	ret = qwz_mhi_await_device_reset(sc);
 	if (ret)
@@ -3861,15 +3365,6 @@ qwz_mhi_fw_load_bhi(struct qwz_pci_softc *psc, uint8_t *data, size_t len)
 	/* Copy firmware image to DMA memory. */
 	memcpy(QWZ_DMA_KVA(data_adm), data, len);
 
-	/*
-	 * Even though the buffer was mapped with BUS_DMA_COHERENT, force
-	 * a PREWRITE sync so any pending CPU stores reach DRAM before the
-	 * device DMAs the firmware bytes.  Every other DMA buffer in qwz
-	 * does this -- BHI/BHIE were the exceptions.  If the FW computes
-	 * an internal hash over what it reads and a few bytes are stale,
-	 * dlpager fails its TPZ authentication and the entire pager
-	 * subsystem refuses to come up post-AMSS.
-	 */
 	bus_dmamap_sync(sc->sc_dmat, QWZ_DMA_MAP(data_adm), 0, len,
 	    BUS_DMASYNC_PREWRITE);
 
@@ -3881,7 +3376,7 @@ qwz_mhi_fw_load_bhi(struct qwz_pci_softc *psc, uint8_t *data, size_t len)
 	qwz_pci_write(sc, psc->bhi_off + MHI_BHI_IMGADDR_LOW,
 	    paddr & 0xffffffff);
 	qwz_pci_write(sc, psc->bhi_off + MHI_BHI_IMGSIZE, len);
-
+	
 	/* Set a random transaction sequence number. */
 	do {
 		seq = arc4random_uniform(MHI_BHI_TXDB_SEQNUM_BMSK);
@@ -3956,6 +3451,11 @@ qwz_mhi_fw_load_bhie(struct qwz_pci_softc *psc, uint8_t *data, size_t len)
 	/* Copy firmware image to DMA memory. */
 	memcpy(QWZ_DMA_KVA(psc->amss_data), data, len);
 
+	bus_dmamap_sync(sc->sc_dmat, QWZ_DMA_MAP(psc->amss_data), 0, len,
+	    BUS_DMASYNC_PREWRITE);
+	bus_dmamap_sync(sc->sc_dmat, QWZ_DMA_MAP(psc->amss_vec), 0, vec_size,
+	    BUS_DMASYNC_PREWRITE);
+
 	/* Create vector which controls chunk-wise DMA copy in hardware. */
 	paddr = QWZ_DMA_DVA(psc->amss_data);
 	vec = (struct qwz_dma_vec_entry *)(QWZ_DMA_KVA(psc->amss_vec));
@@ -3969,19 +3469,6 @@ qwz_mhi_fw_load_bhie(struct qwz_pci_softc *psc, uint8_t *data, size_t len)
 		} else
 			vec[i].size = remain;
 	}
-
-	/*
-	 * PREWRITE sync both buffers before the device starts DMAing.
-	 * BUS_DMA_COHERENT mappings still need this on ARM64 to flush
-	 * any pending CPU stores to DRAM.  See same rationale in
-	 * qwz_mhi_fw_load_bhi -- the FW image is hash-validated by
-	 * dlpager TPZ, and even a few stale bytes cause authentication
-	 * to fail and the swap region to never come up.
-	 */
-	bus_dmamap_sync(sc->sc_dmat, QWZ_DMA_MAP(psc->amss_data), 0, len,
-	    BUS_DMASYNC_PREWRITE);
-	bus_dmamap_sync(sc->sc_dmat, QWZ_DMA_MAP(psc->amss_vec), 0, vec_size,
-	    BUS_DMASYNC_PREWRITE);
 
 	/* Set vector physical address and length. */
 	paddr = QWZ_DMA_DVA(psc->amss_vec);
@@ -4030,10 +3517,13 @@ qwz_rddm_prepare(struct qwz_pci_softc *psc)
 	struct qwz_dmamem *data_adm, *vec_adm;
 	uint32_t seq, reg;
 	uint64_t paddr;
-	const size_t len = sc->hw_params.rddm_size;
+	const size_t len = QWZ_RDDM_DUMP_SIZE;
 	const size_t chunk_size = MHI_DMA_VEC_CHUNK_SIZE;
 	size_t nseg, remain, vec_size;
 	int i;
+
+	if (psc->rddm_data != NULL)
+		return; /* already allocated */
 
 	nseg = howmany(len, chunk_size);
 	if (nseg == 0) {
@@ -4042,24 +3532,20 @@ qwz_rddm_prepare(struct qwz_pci_softc *psc)
 		return;
 	}
 
-	vec_size = nseg * sizeof(*vec);
-	data_adm = psc->rddm_data;
-	vec_adm = psc->rddm_vec;
+	data_adm = qwz_dmamem_alloc(sc->sc_dmat, len, 0);
 	if (data_adm == NULL) {
-		data_adm = qwz_dmamem_alloc(sc->sc_dmat, len, 0);
-		if (data_adm == NULL) {
-			printf("%s: could not allocate BHIE DMA data buffer\n",
-			    sc->sc_dev.dv_xname);
-			return;
-		}
+		printf("%s: could not allocate BHIE DMA data buffer\n",
+		    sc->sc_dev.dv_xname);
+		return;
+	}
 
-		vec_adm = qwz_dmamem_alloc(sc->sc_dmat, vec_size, 0);
-		if (vec_adm == NULL) {
-			printf("%s: could not allocate BHIE DMA vector buffer\n",
-			    sc->sc_dev.dv_xname);
-			qwz_dmamem_free(sc->sc_dmat, data_adm);
-			return;
-		}
+	vec_size = nseg * sizeof(*vec);
+	vec_adm = qwz_dmamem_alloc(sc->sc_dmat, vec_size, 0);
+	if (vec_adm == NULL) {
+		printf("%s: could not allocate BHIE DMA vector buffer\n",
+		    sc->sc_dev.dv_xname);
+		qwz_dmamem_free(sc->sc_dmat, data_adm);
+		return;
 	}
 
 	/* Create vector which controls chunk-wise DMA copy from hardware. */
@@ -4105,17 +3591,15 @@ qwz_rddm_task(void *arg)
 	struct qwz_pci_softc *psc = (struct qwz_pci_softc *)(arg);
 	struct qwz_softc *sc = &psc->sc_sc;
 	uint32_t reg, state = MHI_BHIE_RXVECSTATUS_STATUS_RESET;
-	const size_t len = sc->hw_params.rddm_size;
+	const size_t len = QWZ_RDDM_DUMP_SIZE;
 	int i, timeout;
-	const uint32_t msecs = 2000, retries = 1000;
+	const uint32_t msecs = 100, retries = 20;
 	uint8_t *rddm;
-#ifndef __APPLE__
 	struct nameidata nd;
 	struct vnode *vp = NULL;
 	struct iovec iov[3];
 	struct uio uio;
 	char path[PATH_MAX];
-#endif
 	int error = 0;
 
 	if (psc->rddm_data == NULL) {
@@ -4140,7 +3624,7 @@ qwz_rddm_task(void *arg)
 		return;
 	}
 
-	rddm = (uint8_t *)(QWZ_DMA_KVA(psc->rddm_data));
+	rddm = QWZ_DMA_KVA(psc->rddm_data);
 	DPRINTF("%s: RDDM snippet:\n", __func__);
 	for (i = 0; i < MIN(64, len); i++) {
 		DPRINTF("%s %.2x", i % 16 == 0 ? "\n" : "", rddm[i]);
@@ -4150,11 +3634,6 @@ qwz_rddm_task(void *arg)
 	DPRINTF("%s: sleeping for 30 seconds to allow userland to boot\n", __func__);
 	tsleep_nsec(&psc->rddm_data, 0, "qwzrddm", SEC_TO_NSEC(30));
 
-#ifdef __APPLE__
-	/* macOS: publish the dump in the IORegistry instead of writing a file. */
-	error = qwz_compat_publish_blob("QwzRDDM", rddm, len);
-	goto done;
-#else
 	snprintf(path, sizeof(path), "/root/%s-rddm.bin", sc->sc_dev.dv_xname);
 	DPRINTF("%s: saving RDDM to %s\n", __func__, path);
 	NDINIT(&nd, 0, 0, UIO_SYSSPACE, path, curproc);
@@ -4193,7 +3672,6 @@ qwz_rddm_task(void *arg)
 	if (error)
 		DPRINTF("%s: vn_close: error %d\n", __func__, error);
 	#endif
-#endif
 done:
 	qwz_dmamem_free(sc->sc_dmat, psc->rddm_data);
 	qwz_dmamem_free(sc->sc_dmat, psc->rddm_vec);
@@ -4541,10 +4019,7 @@ qwz_pci_intr_data_event_tx(struct qwz_pci_softc *psc, struct qwz_mhi_ring_elemen
 				qwz_qrtr_recv_msg(sc, xfer->m);
 
 				/* Reset RX mbuf instead of free/alloc */
-				if (QWZ_RBAD(mbuf_next(xfer->m) != NULL)) {
-					mbuf_freem(mbuf_next(xfer->m));
-					mbuf_setnext(xfer->m, NULL);
-				}
+				KASSERT(mbuf_next(xfer->m) == NULL);
 				mbuf_setdata(xfer->m, o_data,
 				    QWZ_PCI_XFER_MAX_DATA_SIZE);
 				M_SETLEN(xfer->m, QWZ_PCI_XFER_MAX_DATA_SIZE);
@@ -4702,100 +4177,6 @@ qwz_pci_intr_mhi_data(void *arg)
 	return 0;
 }
 
-/*
- * M0 (C10): the interrupt handler's helpers. They sit above qwz_pci_intr
- * (compiled as C++14: a use before the definition is an error).
- * The BHI error words are Linux's BHI_ERRCODE/ERRDBG1..3 (drivers/bus/mhi/host/
- * internal.h): UNVERIFIED on this board, read only after the all-ones check
- * passed, once per episode and only when the device already reports a crash.
- */
-#define QWZ_MHI_BHI_ERRCODE	0x30	/* UNVERIFIED: Linux bhi offsets */
-#define QWZ_MHI_BHI_ERRDBG1	0x34
-#define QWZ_MHI_BHI_ERRDBG2	0x38
-#define QWZ_MHI_BHI_ERRDBG3	0x3c
-
-/*
- * tag: "crash" from the RDDM branch of qwz_pci_intr only (T3.3 counts one
- * "crash: ee 3" line per RDDM episode); "syserr" from the SYS_ERR shadow note,
- * whose first sight may precede the EE change to RDDM.
- */
-static void
-qwz_pci_crash_snapshot(struct qwz_pci_softc *psc, uint32_t ee, uint32_t state, const char *tag)
-{
-	struct qwz_softc *sc = &psc->sc_sc;
-
-	qwz_log("qwz: %s: ee %u mhistate 0x%x mhictrl 0x%x bhistatus 0x%x err 0x%x dbg %x %x %x (fw_initialized %d, ifflags 0x%x)\n",
-	    tag, ee, state, qwz_pci_read(sc, MHI_CTRL), qwz_pci_read(sc, psc->bhi_off + MHI_BHI_STATUS),
-	    qwz_pci_read(sc, psc->bhi_off + QWZ_MHI_BHI_ERRCODE), qwz_pci_read(sc, psc->bhi_off + QWZ_MHI_BHI_ERRDBG1),
-	    qwz_pci_read(sc, psc->bhi_off + QWZ_MHI_BHI_ERRDBG2), qwz_pci_read(sc, psc->bhi_off + QWZ_MHI_BHI_ERRDBG3),
-	    sc->fw_initialized, sc->sc_ic.ic_if.if_flags);
-}
-
-/*
- * M2a (WP3, I9): the BHI error words at MHI READY, once per power-up (every power-up, with or without AWDL: whether `cafecace` is
- * the power-on default of this firmware is answered by the value read here, before the host loaded a firmware image in this power cycle). The BHI
- * offset was validated by qwz_mhi_start; the reads go through the guarded qwz_pci_read (nothing is read under the MMIO block).
- */
-void
-qwz_pci_bhi_ready_note(struct qwz_pci_softc *psc)
-{
-	struct qwz_softc *sc = &psc->sc_sc;
-	static unsigned int n;
-
-	if (!qwz_log_ratelimit(&n, 32, 8))
-		return;
-	qwz_log("qwz: bhi: ready #%u epoch %u: ee %u mhistatus 0x%x bhistatus 0x%x err 0x%x dbg %x %x %x\n", n, sc->sc_fw_epoch,
-	    qwz_pci_read(sc, psc->bhi_off + MHI_BHI_EXECENV), qwz_pci_read(sc, MHI_STATUS), qwz_pci_read(sc, psc->bhi_off + MHI_BHI_STATUS),
-	    qwz_pci_read(sc, psc->bhi_off + QWZ_MHI_BHI_ERRCODE), qwz_pci_read(sc, psc->bhi_off + QWZ_MHI_BHI_ERRDBG1),
-	    qwz_pci_read(sc, psc->bhi_off + QWZ_MHI_BHI_ERRDBG2), qwz_pci_read(sc, psc->bhi_off + QWZ_MHI_BHI_ERRDBG3));
-}
-
-static void
-qwz_pci_syserr_note(struct qwz_pci_softc *psc, uint32_t ee, uint32_t state)
-{
-	struct qwz_softc *sc = &psc->sc_sc;
-	uint64_t now = getnsecuptime();
-
-	if (psc->sc_syserr_ns == 0) {
-		psc->sc_syserr_ns = now;
-		qwz_pci_crash_snapshot(psc, ee, state, "syserr");
-	} else if (now - psc->sc_syserr_ns > SEC_TO_NSEC(1)) {
-		static unsigned int n;
-
-		if (qwz_silent >= 2 && now - psc->sc_syserr_ns > SEC_TO_NSEC(3)) {	/* armed only by silent=2 (S4) */
-			qwz_declare_dead(sc, QWZ_DEAD_SYSERR, "MHI SYS_ERR persists");
-			return;
-		}
-		if (qwz_log_ratelimit(&n, 4, 256))
-			qwz_log("qwz: crash: MHI SYS_ERR persists for %llu ms: would declare DEAD(SYS_ERR) (shadow; debug.qwz.silent=2 arms it)\n",
-			    (unsigned long long)((now - psc->sc_syserr_ns) / 1000000ULL));
-	}
-}
-
-void
-qwz_pci_cached_ee_state(struct qwz_softc *sc, uint32_t *ee, uint32_t *state)
-{
-	struct qwz_pci_softc *psc = (struct qwz_pci_softc *)sc;
-
-	if (ee != NULL)
-		*ee = psc->bhi_ee;		/* cached values only: no register read from a gated sampler or the sentinel */
-	if (state != NULL)
-		*state = psc->mhi_state;
-}
-
-void
-qwz_pci_wake_all(struct qwz_softc *sc)
-{
-	struct qwz_pci_softc *psc = (struct qwz_pci_softc *)sc;
-	int i;
-
-	wakeup(&psc->bhi_ee);
-	wakeup(&psc->mhi_state);
-	wakeup(&psc->bhie_off);
-	for (i = 0; i < nitems(psc->xfer_rings); i++)
-		wakeup(&psc->xfer_rings[i].cmd_status);
-}
-
 int
 qwz_pci_intr(void *arg)
 {
@@ -4804,60 +4185,17 @@ qwz_pci_intr(void *arg)
 	uint32_t ee, state;
 	int ret = 0;
 
-#ifdef __APPLE__
-	/*
-	 * An interrupt queued while the gate was held (the chip signals as it
-	 * resets) runs as soon as the gate is released, after power_down has
-	 * reset the chip. Reading registers of the reset chip hung the whole
-	 * machine on this AMD platform, so leave it alone until power_up.
-	 * M0 (C10): the same while the MMIO block is set (a dead or vanished
-	 * chip): no register read at all.
-	 */
-	if (psc->sc_powered_down || (sc->sc_life & QWZ_LIFE_MMIO_BLOCK))
-		return 1;
-#endif
 	/*
 	 * Interrupts can trigger before mhi_start() during boot if the device
-	 * is still active after a warm reboot. M0 (C10): an all-ones read must
-	 * never become an offset.
+	 * is still active after a warm reboot.
 	 */
-	if (psc->bhi_off == 0) {
-		uint32_t off = qwz_pci_read(sc, MHI_BHI_OFFSET);
-
-		if (off == 0xffffffff || off >= psc->sc_mapsize) {
-			if (++psc->sc_ones_seen >= 2)
-				qwz_declare_dead(sc, QWZ_DEAD_LINK, "all-ones BHI offset");
-			return 1;
-		}
-		psc->bhi_off = off;
-	}
+	if (psc->bhi_off == 0)
+		psc->bhi_off = qwz_pci_read(sc, MHI_BHI_OFFSET);
 
 	ee = qwz_pci_read(sc, psc->bhi_off + MHI_BHI_EXECENV);
 	state = qwz_pci_read(sc, MHI_STATUS);
-	if (ee == 0xffffffff && state == 0xffffffff) {			/* gone, not SYS_ERR (0xff after the mask) */
-		if (++psc->sc_ones_seen >= 2)
-			qwz_declare_dead(sc, QWZ_DEAD_LINK, "all-ones MHI registers");
-		return 1;
-	}
-	psc->sc_ones_seen = 0;
 	state = (state & MHI_STATUS_MHISTATE_MASK) >>
 	    MHI_STATUS_MHISTATE_SHFT;
-	/*
-	 * Shadow note (S4): MHI SYS_ERR with an EE that is not RDDM is logged
-	 * with a snapshot at first sight and its persistence is noted; it never
-	 * changes control flow unless debug.qwz.silent=2, and debug.qwz.silent=0
-	 * switches it off (4.5). An RDDM crash is the RDDM branch's alone.
-	 * UNVERIFIED: that an RDDM crash reads MHI SYS_ERR together with EE RDDM.
-	 * If the first interrupt that sees SYS_ERR still reads another EE, the
-	 * first-sight snapshot is tagged "syserr:" (never "crash:"), so the RDDM
-	 * branch still prints the one "crash: ee 3" line of the episode (T3.3).
-	 * Only the persistence line, which needs more than 1 s of SYS_ERR with a
-	 * non-RDDM EE, is tagged "crash:".
-	 */
-	if (qwz_silent != 0 && state == MHI_STATE_SYS_ERR && ee != MHI_EE_RDDM && sc->fw_initialized && !qwz_is_dead(sc))
-		qwz_pci_syserr_note(psc, ee, state);
-	else if (state != MHI_STATE_SYS_ERR)
-		psc->sc_syserr_ns = 0;
 
 	DNPRINTF(QWZ_D_MHI,
 	    "%s: BHI interrupt with EE: 0x%x -> 0x%x state: 0x%x -> 0x%x\n",
@@ -4873,22 +4211,14 @@ qwz_pci_intr(void *arg)
 			psc->rddm_triggered = 1;
 		}
 #else
-		if (qwz_dead_armed()) {
-			if (!qwz_is_dead(sc)) {				/* one report per episode */
-				qwz_pci_crash_snapshot(psc, ee, state, "crash");
-				printf("%s: fatal firmware error\n", sc->sc_dev.dv_xname);
-			}
-			qwz_declare_dead(sc, QWZ_DEAD_RDDM, "EE RDDM");	/* flags first, then the engine: Linux mhi.c:159-161 order */
-		} else {						/* debug.qwz.recover=0 or m0=0: awdldata8 behaviour, verbatim */
-			printf("%s: fatal firmware error\n",
-			   sc->sc_dev.dv_xname);
-			if (!test_bit(ATH12K_FLAG_CRASH_FLUSH, sc->sc_flags) &&
-			    (sc->sc_ic.ic_if.if_flags & (IFF_UP | IFF_RUNNING)) ==
-			    (IFF_UP | IFF_RUNNING)) {
-				/* Try to reset the device. */
-				set_bit(ATH12K_FLAG_CRASH_FLUSH, sc->sc_flags);
-				task_add(systq, &sc->init_task);
-			}
+		printf("%s: fatal firmware error\n",
+		   sc->sc_dev.dv_xname);
+		if (!test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags) &&
+		    (sc->sc_ic.ic_if.if_flags & (IFF_UP | IFF_RUNNING)) ==
+		    (IFF_UP | IFF_RUNNING)) {
+			/* Try to reset the device. */
+			set_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags);
+			task_add(systq, &sc->init_task);
 		}
 #endif
 		return 1;
@@ -4907,7 +4237,7 @@ qwz_pci_intr(void *arg)
 		ret = 1;
 	}
 
-	if (!test_bit(ATH12K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags)) {
+	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags)) {
 		int i;
 
 		if (qwz_pci_intr_ctrl_event(psc, &psc->event_rings[0], 0))
@@ -4922,7 +4252,7 @@ qwz_pci_intr(void *arg)
 				ret = 1;
 		}
 
-		if (test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, sc->sc_flags)) {
+		if (test_bit(ATH11K_FLAG_EXT_IRQ_ENABLED, sc->sc_flags)) {
 			for (i = 0; i < nitems(sc->ext_irq_grp); i++) {
 				if (qwz_dp_service_srng(sc, i))
 					ret = 1;
@@ -4934,11 +4264,57 @@ qwz_pci_intr(void *arg)
 }
 
 #ifdef __APPLE__
-/*
- * macOS entry points. struct qwz_pci_softc is private to this file, so the
- * IOKit glue (ItlQwz.cpp) allocates, attaches and detaches through these.
- * All three run holding the gate (see qwz_compat.h).
- */
+static void
+qwz_pci_disestablish_all(struct qwz_pci_softc *psc)
+{
+	int i;
+
+	for (i = 0; i < QWZ_NUM_MSI_VEC; i++) {
+		if (psc->sc_ih[i] != NULL) {
+			pci_intr_disestablish(psc->sc_pc, psc->sc_ih[i]);
+			psc->sc_ih[i] = NULL;
+		}
+	}
+}
+
+void
+qwz_pci_cached_ee_state(struct qwz_softc *sc, uint32_t *ee, uint32_t *state)
+{
+	struct qwz_pci_softc *psc = (struct qwz_pci_softc *)sc;
+
+	if (ee != NULL)
+		*ee = psc != NULL ? psc->bhi_ee : 0;
+	if (state != NULL)
+		*state = psc != NULL ? psc->mhi_state : 0;
+}
+
+int
+qwz_pci_link_alive(struct qwz_softc *sc)
+{
+	struct qwz_pci_softc *psc = (struct qwz_pci_softc *)sc;
+	pcireg_t id;
+
+	if (psc == NULL || qwz_inject_ones_active(sc))
+		return 0;
+	id = pci_conf_read(psc->sc_pc, psc->sc_tag, 0);
+	return id != 0xffffffffU && id != 0;
+}
+
+void
+qwz_pci_wake_all(struct qwz_softc *sc)
+{
+	struct qwz_pci_softc *psc = (struct qwz_pci_softc *)sc;
+	int i;
+
+	if (psc == NULL)
+		return;
+	wakeup(&psc->bhi_ee);
+	wakeup(&psc->mhi_state);
+	wakeup(&psc->bhie_off);
+	for (i = 0; i < nitems(psc->xfer_rings); i++)
+		wakeup(&psc->xfer_rings[i].cmd_status);
+}
+
 struct qwz_softc *
 qwz_pci_macos_alloc(void)
 {
@@ -4952,28 +4328,21 @@ qwz_pci_macos_alloc(void)
 	return &psc->sc_sc;
 }
 
-/*
- * Detach after shutdownHardware() powered the chip down: release the
- * interrupt handlers and the softc without touching the hardware again.
- */
 void
 qwz_pci_macos_quiesced_detach(struct qwz_softc *sc)
 {
 	struct qwz_pci_softc *psc = (struct qwz_pci_softc *)sc;
 
 	qwz_pci_disestablish_all(psc);
-	qwz_awdl_pool_destroy(sc);	/* WP4 (M2a): the lane M maps and bounce slots go back before the softc is freed (host memory only; none unless the pool was used) */
 	free(psc, M_DEVBUF, sizeof(*psc));
 }
 
-/* Frees a softc from qwz_pci_macos_alloc() that was never attached. */
 void
 qwz_pci_macos_free(struct qwz_softc *sc)
 {
 	free(sc, M_DEVBUF, sizeof(struct qwz_pci_softc));
 }
 
-/* Returns 0 once the device is attached and the firmware reported a MAC address. */
 int
 qwz_pci_macos_attach(struct qwz_softc *sc, struct pci_attach_args *pa)
 {
@@ -4981,12 +4350,11 @@ qwz_pci_macos_attach(struct qwz_softc *sc, struct pci_attach_args *pa)
 
 	qwz_pci_attach(NULL, &sc->sc_dev, pa);
 	if (ic->ic_if.if_softc != sc)
-		return ENXIO;		/* qwz_pci_attach printed why */
+		return ENXIO;
 
-	/* config_mountroot() deferred qwz_attach(): firmware is built in. */
 	qwz_compat_run_mountroot();
 	if (qwz_stage_parked())
-		return QWZ_EPARKED;	/* stage >= 15 refused: leave everything as is */
+		return QWZ_EPARKED;
 	if (IEEE80211_ADDR_EQ(ic->ic_myaddr, etheranyaddr)) {
 		printf("%s: firmware did not report a MAC address\n",
 		    sc->sc_dev.dv_xname);
@@ -5002,9 +4370,8 @@ qwz_pci_macos_detach(struct qwz_softc *sc)
 
 	if (sc->sc_ic.ic_if.if_softc == sc)
 		qwz_pci_detach(&sc->sc_dev, 0);
-	else
-		qwz_pci_disestablish_all(psc);
-	qwz_compat_set_life(NULL);		/* R1-05: ItlQwz::detachGated keeps the life word for this path; nothing may read it once the softc is freed */
+	qwz_pci_disestablish_all(psc);
+	qwz_compat_set_life(NULL);
 	free(psc, M_DEVBUF, sizeof(*psc));
 }
 #endif /* __APPLE__ */

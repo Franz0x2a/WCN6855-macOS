@@ -31,9 +31,9 @@
 			<string>itlwm</string>
 			<key>IOMatchCategory</key>
 			<string>IODefaultMatchCategory</string>
-			<!-- Qualcomm WCN7850 (FastConnect 7800): vendor 0x17cb, device 0x1107 -->
+			<!-- Qualcomm WCN6855 / QCNFA765 (FastConnect 6900): vendor 0x17cb, device 0x1103 -->
 			<key>IOPCIPrimaryMatch</key>
-			<string>0x110717cb</string>
+			<string>0x110317cb</string>
 			<key>IOProbeScore</key>
 			<integer>2000</integer>
 			<key>IOProviderClass</key>

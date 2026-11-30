@@ -88,7 +88,7 @@ build_kext() {
 }
 
 # sae/: the SAE password element by hunting-and-pecking (WPA3 toward an AP without hash-to-element)
-CORE=$(find itl80211 include/HAL qwz firmware sae -name '*.c' -o -name '*.cpp' | sort)
+CORE=$(find itl80211 include/HAL qwz firmware sae \( -name '*.c' -o -name '*.cpp' \) ! -name 'qwz_mon.c' ! -name 'qwz_awdl0.c' ! -name 'qwz_awdl_cell.c' ! -name 'qwz_awdlx.cpp' | sort)
 
 if [ "$PRODUCT" = all ] || [ "$PRODUCT" = QwzMac ]; then
   build_kext QwzMac Info.plist qwzmac "$CORE $(find controller -name '*.cpp' | sort)"

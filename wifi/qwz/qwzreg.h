@@ -1,4 +1,4 @@
-/*	$OpenBSD: qwzreg.h,v 1.19 2026/10/01 17:30:30 kirill Exp $	*/
+/*	$OpenBSD: qwzreg.h,v 1.12 2025/08/04 11:39:50 stsp Exp $	*/
 
 /*
  * Copyright (c) 2021-2022, Qualcomm Innovation Center, Inc.
@@ -38,51 +38,57 @@
  * core.h
  */
 
-#define ATH12K_TX_MGMT_NUM_PENDING_MAX	512
+#define ATH11K_TX_MGMT_NUM_PENDING_MAX	512
 
-#define ATH12K_TX_MGMT_TARGET_MAX_SUPPORT_WMI 64
+#define ATH11K_TX_MGMT_TARGET_MAX_SUPPORT_WMI 64
 
 /* Pending management packets threshold for dropping probe responses */
-#define ATH12K_PRB_RSP_DROP_THRESHOLD ((ATH12K_TX_MGMT_TARGET_MAX_SUPPORT_WMI * 3) / 4)
+#define ATH11K_PRB_RSP_DROP_THRESHOLD ((ATH11K_TX_MGMT_TARGET_MAX_SUPPORT_WMI * 3) / 4)
 
-#define ATH12K_INVALID_HW_MAC_ID	0xFF
-#define ATH12K_CONNECTION_LOSS_HZ	(3 * HZ)
+#define ATH11K_INVALID_HW_MAC_ID	0xFF
+#define ATH11K_CONNECTION_LOSS_HZ	(3 * HZ)
 
-enum ath12k_hw_rev {
-	ATH12K_HW_QCN9274_HW10,
-	ATH12K_HW_QCN9274_HW20,
-	ATH12K_HW_WCN7850_HW20
+enum ath11k_hw_rev {
+	ATH11K_HW_IPQ8074,
+	ATH11K_HW_QCA6390_HW20,
+	ATH11K_HW_IPQ6018_HW10,
+	ATH11K_HW_QCN9074_HW10,
+	ATH11K_HW_WCN6855_HW20,
+	ATH11K_HW_WCN6855_HW21,
+	ATH11K_HW_WCN6750_HW10,
+	ATH11K_HW_IPQ5018_HW10,
+	ATH11K_HW_QCA2066_HW21,
 };
 
-enum ath12k_firmware_mode {
+enum ath11k_firmware_mode {
 	/* the default mode, standard 802.11 functionality */
-	ATH12K_FIRMWARE_MODE_NORMAL,
+	ATH11K_FIRMWARE_MODE_NORMAL,
 
 	/* factory tests etc */
-	ATH12K_FIRMWARE_MODE_FTM,
+	ATH11K_FIRMWARE_MODE_FTM,
 
 	/* Cold boot calibration */
-	ATH12K_FIRMWARE_MODE_COLD_BOOT = 7,
+	ATH11K_FIRMWARE_MODE_COLD_BOOT = 7,
 };
 
-enum ath12k_crypt_mode {
+enum ath11k_crypt_mode {
 	/* Only use hardware crypto engine */
-	ATH12K_CRYPT_MODE_HW,
+	ATH11K_CRYPT_MODE_HW,
 	/* Only use software crypto */
-	ATH12K_CRYPT_MODE_SW,
+	ATH11K_CRYPT_MODE_SW,
 };
 
 /* IPQ8074 HW channel counters frequency value in hertz */
 #define IPQ8074_CC_FREQ_HERTZ 320000
 
-#define ATH12K_MIN_5G_FREQ 4150
-#define ATH12K_MIN_6G_FREQ 5925
-#define ATH12K_MAX_6G_FREQ 7115
-#define ATH12K_NUM_CHANS 102
-#define ATH12K_MAX_5G_CHAN 177
+#define ATH11K_MIN_5G_FREQ 4150
+#define ATH11K_MIN_6G_FREQ 5925
+#define ATH11K_MAX_6G_FREQ 7115
+#define ATH11K_NUM_CHANS 102
+#define ATH11K_MAX_5G_CHAN 177
 
 /* Antenna noise floor */
-#define ATH12K_DEFAULT_NOISE_FLOOR -95
+#define ATH11K_DEFAULT_NOISE_FLOOR -95
 
 /*
  * wmi.h
@@ -125,7 +131,7 @@ struct wmi_tlv {
 
 #define WMI_CMD_HDR_CMD_ID      GENMASK(23, 0)
 #define WMI_MAX_MEM_REQS        32
-#define ATH12K_MAX_HW_LISTEN_INTERVAL 5
+#define ATH11K_MAX_HW_LISTEN_INTERVAL 5
 
 #define WLAN_SCAN_MAX_HINT_S_SSID        10
 #define WLAN_SCAN_MAX_HINT_BSSID         10
@@ -173,24 +179,6 @@ enum wmi_host_hw_mode_config_type {
 
 	/* keep last */
 	WMI_HOST_HW_MODE_MAX
-};
-
-/* K2 (H2): the set-hw-mode response as ath11k and ath12k lay it out: a fixed event TLV (WMI_TAG_PDEV_SET_HW_MODE_RESPONSE_EVENT), then, when
- * num_vdev_mac_entries > 0, an array-of-struct TLV of entries (WMI_TAG_PDEV_SET_HW_MODE_RESPONSE_VDEV_MAC_ENTRY, each with its own TLV header).
- * Read only through bounds-checked copies in qwz_hwmode_map_note; the firmware here sends a 16-byte event body, so the event struct may grow. */
-/* UNVERIFIED layout, from memory of ath11k/ath12k (no upstream copy in the tree); nothing uses these two structs, they only document the guess. Remove once the layout is confirmed from hardware. */
-struct wmi_pdev_set_hw_mode_response_event_k2 {
-	uint32_t tlv_header;
-	uint32_t pdev_id;
-	uint32_t status;
-	uint32_t cfgd_hw_mode_index;
-	uint32_t num_vdev_mac_entries;
-};
-
-struct wmi_pdev_set_hw_mode_response_vdev_mac_entry_k2 {
-	uint32_t tlv_header;
-	uint32_t vdev_id;
-	uint32_t mac_id;
 };
 
 /* HW mode priority values used to detect the preferred HW mode
@@ -1970,13 +1958,10 @@ enum wmi_tlv_tag {
 	WMI_TAG_PDEV_NON_SRG_OBSS_BSSID_ENABLE_BITMAP_CMD,
 	WMI_TAG_REGULATORY_RULE_EXT_STRUCT = 0x3A9,
 	WMI_TAG_REG_CHAN_LIST_CC_EXT_EVENT,
-	WMI_TAG_MLO_PEER_CREATE_PARAMS = 0x3D5,
 	WMI_TAG_PDEV_SET_BIOS_SAR_TABLE_CMD = 0x3D8,
 	WMI_TAG_PDEV_SET_BIOS_GEO_TABLE_CMD,
 	WMI_TAG_MAX
 };
-
-#define WMI_TAG_SERVICE_READY_EXT2_EVENT	0x334
 
 enum wmi_tlv_service {
 	WMI_TLV_SERVICE_BEACON_OFFLOAD = 0,
@@ -2210,8 +2195,6 @@ enum wmi_tlv_service {
 	WMI_TLV_SERVICE_REG_CC_EXT_EVENT_SUPPORT = 281,
 	WMI_TLV_SERVICE_BIOS_SAR_SUPPORT = 326,
 	WMI_TLV_SERVICE_SUPPORT_11D_FOR_HOST_SCAN = 357,
-	WMI_TLV_SERVICE_WMSK_COMPACTION_RX_TLVS = 361,
-	WMI_TLV_SERVICE_PEER_METADATA_V1A_V1B_SUPPORT = 365,
 
 	/* The third 128 bits */
 	WMI_MAX_EXT2_SERVICE = 384
@@ -2314,16 +2297,16 @@ struct wmi_host_pdev_band_to_mac {
 	uint32_t end_freq;
 };
 
-struct ath12k_ppe_threshold {
+struct ath11k_ppe_threshold {
 	uint32_t numss_m1;
 	uint32_t ru_bit_mask;
 	uint32_t ppet16_ppet8_ru3_ru0[PSOC_HOST_MAX_NUM_SS];
 };
 
-struct ath12k_service_ext_param {
+struct ath11k_service_ext_param {
 	uint32_t default_conc_scan_config_bits;
 	uint32_t default_fw_config_bits;
-	struct ath12k_ppe_threshold ppet;
+	struct ath11k_ppe_threshold ppet;
 	uint32_t he_cap_info;
 	uint32_t mpdu_density;
 	uint32_t max_bssid_rx_filters;
@@ -2331,21 +2314,21 @@ struct ath12k_service_ext_param {
 	uint32_t num_phy;
 };
 
-struct ath12k_hw_mode_caps {
+struct ath11k_hw_mode_caps {
 	uint32_t hw_mode_id;
 	uint32_t phy_id_map;
 	uint32_t hw_mode_config_type;
 };
 
 #define PSOC_HOST_MAX_PHY_SIZE (3)
-#define ATH12K_11B_SUPPORT                 BIT(0)
-#define ATH12K_11G_SUPPORT                 BIT(1)
-#define ATH12K_11A_SUPPORT                 BIT(2)
-#define ATH12K_11N_SUPPORT                 BIT(3)
-#define ATH12K_11AC_SUPPORT                BIT(4)
-#define ATH12K_11AX_SUPPORT                BIT(5)
+#define ATH11K_11B_SUPPORT                 BIT(0)
+#define ATH11K_11G_SUPPORT                 BIT(1)
+#define ATH11K_11A_SUPPORT                 BIT(2)
+#define ATH11K_11N_SUPPORT                 BIT(3)
+#define ATH11K_11AC_SUPPORT                BIT(4)
+#define ATH11K_11AX_SUPPORT                BIT(5)
 
-struct ath12k_hal_reg_capabilities_ext {
+struct ath11k_hal_reg_capabilities_ext {
 	uint32_t phy_id;
 	uint32_t eeprom_reg_domain;
 	uint32_t eeprom_reg_domain_ext;
@@ -2374,83 +2357,9 @@ struct wmi_host_mem_chunk {
 	uint32_t req_id;
 };
 
-enum peer_metadata_version {
-	ATH12K_PEER_METADATA_V0,
-	ATH12K_PEER_METADATA_V1,
-	ATH12K_PEER_METADATA_V1A,
-	ATH12K_PEER_METADATA_V1B,
-};
-
-struct wmi_resource_config_arg {
-	uint32_t num_vdevs;
-	uint32_t num_peers;
-	uint32_t num_active_peers;
-	uint32_t num_offload_peers;
-	uint32_t num_offload_reorder_buffs;
-	uint32_t num_peer_keys;
-	uint32_t num_tids;
-	uint32_t ast_skid_limit;
-	uint32_t tx_chain_mask;
-	uint32_t rx_chain_mask;
-	uint32_t rx_timeout_pri[4];
-	uint32_t rx_decap_mode;
-	uint32_t scan_max_pending_req;
-	uint32_t bmiss_offload_max_vdev;
-	uint32_t roam_offload_max_vdev;
-	uint32_t roam_offload_max_ap_profiles;
-	uint32_t num_mcast_groups;
-	uint32_t num_mcast_table_elems;
-	uint32_t mcast2ucast_mode;
-	uint32_t tx_dbg_log_size;
-	uint32_t num_wds_entries;
-	uint32_t dma_burst_size;
-	uint32_t mac_aggr_delim;
-	uint32_t rx_skip_defrag_timeout_dup_detection_check;
-	uint32_t vow_config;
-	uint32_t gtk_offload_max_vdev;
-	uint32_t num_msdu_desc;
-	uint32_t max_frag_entries;
-	uint32_t max_peer_ext_stats;
-	uint32_t smart_ant_cap;
-	uint32_t bk_minfree;
-	uint32_t be_minfree;
-	uint32_t vi_minfree;
-	uint32_t vo_minfree;
-	uint32_t rx_batchmode;
-	uint32_t tt_support;
-	uint32_t atf_config;
-	uint32_t iphdr_pad_config;
-	uint32_t qwrap_config:16,
-		 alloc_frag_desc_for_data_pkt:16;
-	uint32_t num_tdls_vdevs;
-	uint32_t num_tdls_conn_table_entries;
-	uint32_t beacon_tx_offload_max_vdev;
-	uint32_t num_multicast_filter_entries;
-	uint32_t num_wow_filters;
-	uint32_t num_keep_alive_pattern;
-	uint32_t keep_alive_pattern_size;
-	uint32_t max_tdls_concurrent_sleep_sta;
-	uint32_t max_tdls_concurrent_buffer_sta;
-	uint32_t wmi_send_separate;
-	uint32_t num_ocb_vdevs;
-	uint32_t num_ocb_channels;
-	uint32_t num_ocb_schedules;
-	uint32_t num_ns_ext_tuples_cfg;
-	uint32_t bpf_instruction_size;
-	uint32_t max_bssid_rx_filters;
-	uint32_t use_pdev_id;
-	uint32_t peer_map_unmap_version;
-	uint32_t sched_params;
-	uint32_t twt_ap_pdev_count;
-	uint32_t twt_ap_sta_count;
-	enum peer_metadata_version peer_metadata_ver;
-	uint32_t ema_max_vap_cnt;
-	uint32_t ema_max_profile_period;
-	bool is_reg_cc_ext_event_supported;
-} __packed;
-
-struct wmi_init_cmd_arg {
-	struct wmi_resource_config_arg res_cfg;
+struct wmi_init_cmd_param {
+	uint32_t tlv_header;
+	struct target_resource_config *res_cfg;
 	uint8_t num_mem_chunks;
 	struct wmi_host_mem_chunk *mem_chunks;
 	uint32_t hw_mode_id;
@@ -2501,7 +2410,6 @@ struct wmi_init_cmd {
 #define WMI_RSRC_CFG_FLAG1_BSS_CHANNEL_INFO_64 BIT(5)
 #define WMI_RSRC_CFG_FLAG2_CALC_NEXT_DTIM_COUNT_SET BIT(9)
 #define WMI_RSRC_CFG_FLAG1_ACK_RSSI BIT(18)
-#define WMI_RSRC_CFG_FLAGS2_RX_PEER_METADATA_VERSION GENMASK(5, 4)
 
 #define WMI_CFG_HOST_SERVICE_FLAG_REG_CC_EXT 4
 
@@ -2560,10 +2468,11 @@ struct wmi_resource_config {
 	uint32_t use_pdev_id;
 	uint32_t max_num_dbs_scan_duty_cycle;
 	uint32_t max_num_group_keys;
-	uint32_t peer_map_unmap_version;
+	uint32_t peer_map_unmap_v2_support;
 	uint32_t sched_params;
 	uint32_t twt_ap_pdev_count;
 	uint32_t twt_ap_sta_count;
+#ifdef notyet /* 6 GHz support */
 	uint32_t max_nlo_ssids;
 	uint32_t num_pkt_filters;
 	uint32_t num_max_sta_vdevs;
@@ -2576,6 +2485,7 @@ struct wmi_resource_config {
 	uint32_t max_rnr_neighbours;
 	uint32_t ema_max_vap_cnt;
 	uint32_t ema_max_profile_period;
+#endif
 } __packed;
 
 struct wmi_service_ready_event {
@@ -2628,19 +2538,6 @@ struct wmi_service_ready_ext_event {
 	uint32_t max_nlo_ssids;
 	uint32_t max_bssid_indicator;
 	uint32_t he_cap_info_ext;
-} __packed;
-
-#define WMI_TARGET_CAP_FLAGS_RX_PEER_METADATA_VERSION	GENMASK(1, 0)
-
-struct wmi_service_ready_ext2_event {
-	uint32_t reg_db_version;
-	uint32_t hw_min_max_tx_power_2ghz;
-	uint32_t hw_min_max_tx_power_5ghz;
-	uint32_t chwidth_num_peer_caps;
-	uint32_t preamble_puncture_bw;
-	uint32_t max_user_per_ppdu_ofdma;
-	uint32_t max_user_per_ppdu_mumimo;
-	uint32_t target_cap_flags;
 } __packed;
 
 struct wmi_soc_mac_phy_hw_mode_caps {
@@ -2785,13 +2682,6 @@ struct wmi_vdev_create_cmd {
 	uint32_t pdev_id;
 	uint32_t mbssid_flags;
 	uint32_t mbssid_tx_vdev_id;
-	/*
-	 * Trailing fields the FW expects.  Mirror of Linux
-	 * struct wmi_vdev_create_cmd.  Without them the FW reads
-	 * garbage past our struct and may crash.
-	 */
-	uint32_t vdev_stats_id_valid;
-	uint32_t vdev_stats_id;
 } __packed;
 
 struct wmi_vdev_txrx_streams {
@@ -2836,7 +2726,7 @@ struct wmi_ssid {
 	uint32_t ssid[8];
 } __packed;
 
-#define ATH12K_VDEV_SETUP_TIMEOUT_HZ (1 * HZ)
+#define ATH11K_VDEV_SETUP_TIMEOUT_HZ (1 * HZ)
 
 struct wmi_vdev_start_request_cmd {
 	uint32_t tlv_header;
@@ -2858,13 +2748,6 @@ struct wmi_vdev_start_request_cmd {
 	uint32_t min_data_rate;
 	uint32_t mbssid_flags;
 	uint32_t mbssid_tx_vdev_id;
-	/*
-	 * Trailing fields the FW expects.  Mirror of Linux
-	 * struct wmi_vdev_start_request_cmd.  Without them the FW
-	 * reads garbage past our struct and may crash.
-	 */
-	uint32_t eht_ops;
-	uint32_t punct_bitmap;
 } __packed;
 
 #define MGMT_TX_DL_FRM_LEN		     64
@@ -2930,18 +2813,8 @@ enum wmi_phy_mode {
 	MODE_11AX_HE20_2G = 21,
 	MODE_11AX_HE40_2G = 22,
 	MODE_11AX_HE80_2G = 23,
-	/* Wi-Fi 7: unused by qwz (no EHT), but the firmware ABI numbers them. */
-	MODE_11BE_EHT20 = 24,
-	MODE_11BE_EHT40 = 25,
-	MODE_11BE_EHT80 = 26,
-	MODE_11BE_EHT80_80 = 27,
-	MODE_11BE_EHT160 = 28,
-	MODE_11BE_EHT160_160 = 29,
-	MODE_11BE_EHT320 = 30,
-	MODE_11BE_EHT20_2G = 31,
-	MODE_11BE_EHT40_2G = 32,
-	MODE_UNKNOWN = 33,
-	MODE_MAX = 33
+	MODE_UNKNOWN = 24,
+	MODE_MAX = 24
 };
 
 static inline const char *qwz_wmi_phymode_str(enum wmi_phy_mode mode)
@@ -2995,24 +2868,6 @@ static inline const char *qwz_wmi_phymode_str(enum wmi_phy_mode mode)
 		return "11ax-he40-2g";
 	case MODE_11AX_HE80_2G:
 		return "11ax-he80-2g";
-	case MODE_11BE_EHT20:
-		return "11be-eht20";
-	case MODE_11BE_EHT40:
-		return "11be-eht40";
-	case MODE_11BE_EHT80:
-		return "11be-eht80";
-	case MODE_11BE_EHT80_80:
-		return "11be-eht80+80";
-	case MODE_11BE_EHT160:
-		return "11be-eht160";
-	case MODE_11BE_EHT160_160:
-		return "11be-eht160+160";
-	case MODE_11BE_EHT320:
-		return "11be-eht320";
-	case MODE_11BE_EHT20_2G:
-		return "11be-eht20-2g";
-	case MODE_11BE_EHT40_2G:
-		return "11be-eht40-2g";
 	case MODE_UNKNOWN:
 		/* skip */
 		break;
@@ -3199,11 +3054,6 @@ struct wmi_peer_create_cmd {
 	uint32_t vdev_id;
 	struct wmi_mac_addr peer_macaddr;
 	uint32_t peer_type;
-} __packed;
-
-struct wmi_peer_create_mlo_params {
-	uint32_t tlv_header;
-	uint32_t flags;
 } __packed;
 
 struct wmi_peer_delete_cmd {
@@ -3496,7 +3346,12 @@ struct  wmi_start_scan_cmd {
 #define WMI_SCAN_RANDOM_SEQ_NO_IN_PROBE_REQ 0x80000
 #define WMI_SCAN_ENABLE_IE_WHTELIST_IN_PROBE_REQ 0x100000
 
-#define WMI_SCAN_DWELL_MODE_MASK GENMASK(23, 21)
+#define WMI_SCAN_DWELL_MODE_MASK 0x00E00000
+#define WMI_SCAN_DWELL_MODE_SHIFT        21
+#define WMI_SCAN_FLAG_EXT_PASSIVE_SCAN_START_TIME_ENHANCE   0x00000800
+
+#define WMI_SCAN_CONFIG_PER_CHANNEL_MASK	GENMASK(19, 0)
+#define WMI_SCAN_CH_FLAG_SCAN_ONLY_IF_RNR_FOUND	BIT(20)
 
 enum {
 	WMI_SCAN_DWELL_MODE_DEFAULT      = 0,
@@ -3505,6 +3360,10 @@ enum {
 	WMI_SCAN_DWELL_MODE_AGGRESSIVE   = 3,
 	WMI_SCAN_DWELL_MODE_STATIC       = 4,
 };
+
+#define WMI_SCAN_SET_DWELL_MODE(flag, mode) \
+	((flag) |= (((mode) << WMI_SCAN_DWELL_MODE_SHIFT) & \
+		    WMI_SCAN_DWELL_MODE_MASK))
 
 struct hint_short_ssid {
 	uint32_t freq_flags;
@@ -3648,7 +3507,7 @@ struct wmi_start_scan_arg {
 /* Prefix 0xA000 indicates that the scan request
  * is trigger by HOST
  */
-#define ATH12K_SCAN_ID          0xA000
+#define ATH11K_SCAN_ID          0xA000
 
 enum scan_cancel_req_type {
 	WLAN_SCAN_CANCEL_SINGLE = 1,
@@ -3730,8 +3589,8 @@ enum wmi_sta_ps_mode {
 #define WMI_SMPS_MASK_UPPER_3BITS 0x7
 #define WMI_SMPS_PARAM_VALUE_SHIFT 29
 
-#define ATH12K_WMI_FW_HANG_ASSERT_TYPE 1
-#define ATH12K_WMI_FW_HANG_DELAY 0
+#define ATH11K_WMI_FW_HANG_ASSERT_TYPE 1
+#define ATH11K_WMI_FW_HANG_DELAY 0
 
 /* type, 0:unused 1: ASSERT 2: not respond detect command
  * delay_time_ms, the simulate will delay time
@@ -3936,15 +3795,8 @@ struct peer_assoc_params {
 	bool twt_responder;
 	bool twt_requester;
 	bool is_assoc;
-	struct ath12k_ppe_threshold peer_ppet;
+	struct ath11k_ppe_threshold peer_ppet;
 };
-
-/*
- * EHT (WiFi 7) capability array sizes.  We don't use EHT but the FW
- * still expects these fields in the wmi_peer_assoc_complete_cmd struct.
- */
-#define WMI_MAX_EHTCAP_MAC_SIZE	2
-#define WMI_MAX_EHTCAP_PHY_SIZE	3
 
 struct  wmi_peer_assoc_complete_cmd {
 	uint32_t tlv_header;
@@ -3975,25 +3827,6 @@ struct  wmi_peer_assoc_complete_cmd {
 	uint32_t peer_he_cap_info_internal;
 	uint32_t min_data_rate;
 	uint32_t peer_he_caps_6ghz;
-	/*
-	 * Trailing fields the FW expects.  Zero-initialised via the
-	 * mbuf memset in qwz_htc_alloc_mbuf; we never set them because
-	 * we don't support MLO (multi-link), WiFi 7 EHT, or per-peer
-	 * auth-mode override.  Without these fields the FW reads
-	 * garbage past our struct (interpreting the legacy-rates TLV
-	 * header and following bytes as struct fields) and crashes
-	 * inside dlpager.  Mirror of Linux struct
-	 * wmi_peer_assoc_complete_cmd.
-	 */
-	uint32_t sta_type;
-	uint32_t bss_max_idle_option;
-	uint32_t auth_mode;
-	uint32_t peer_flags_ext;
-	uint32_t punct_bitmap;
-	uint32_t peer_eht_cap_mac[WMI_MAX_EHTCAP_MAC_SIZE];
-	uint32_t peer_eht_cap_phy[WMI_MAX_EHTCAP_PHY_SIZE];
-	uint32_t peer_eht_ops;
-	struct wmi_ppe_threshold peer_eht_ppet;
 } __packed;
 
 struct wmi_stop_scan_cmd {
@@ -4017,6 +3850,11 @@ struct wmi_scan_chan_list_cmd {
 	uint32_t flags;
 	uint32_t pdev_id;
 } __packed;
+
+struct wmi_scan_prob_req_oui_cmd {
+	uint32_t tlv_header;
+	uint32_t prob_req_oui;
+}  __packed;
 
 #define WMI_MGMT_SEND_DOWNLD_LEN	64
 
@@ -4251,9 +4089,9 @@ struct wmi_pdev_pktlog_filter_cmd {
 	uint32_t num_mac;
 } __packed;
 
-enum ath12k_wmi_pktlog_enable {
-	ATH12K_WMI_PKTLOG_ENABLE_AUTO  = 0,
-	ATH12K_WMI_PKTLOG_ENABLE_FORCE = 1,
+enum ath11k_wmi_pktlog_enable {
+	ATH11K_WMI_PKTLOG_ENABLE_AUTO  = 0,
+	ATH11K_WMI_PKTLOG_ENABLE_FORCE = 1,
 };
 
 struct wmi_pktlog_enable_cmd {
@@ -4302,19 +4140,6 @@ struct wmi_unit_test_cmd {
 #define WMI_PEER_NEED_GTK_2_WAY	0x00000010
 #define WMI_PEER_HE		0x00000400
 #define WMI_PEER_APSD		0x00000800
-/* HT capability bits in the WMI service-ready / mac_phy caps (ath12k wmi.h). */
-#define WMI_HT_CAP_ENABLED		0x0001
-#define WMI_HT_CAP_HT20_SGI		0x0002
-#define WMI_HT_CAP_DYNAMIC_SMPS		0x0004
-#define WMI_HT_CAP_TX_STBC		0x0008
-#define WMI_HT_CAP_RX_STBC		0x0030
-#define WMI_HT_CAP_RX_STBC_MASK_SHIFT	4
-#define WMI_HT_CAP_LDPC			0x0040
-#define WMI_HT_CAP_L_SIG_TXOP_PROT	0x0080
-#define WMI_HT_CAP_HT40_SGI		0x0800
-#define WMI_HT_CAP_RX_LDPC		0x1000
-#define WMI_HT_CAP_TX_LDPC		0x2000
-
 #define WMI_PEER_HT		0x00001000
 #define WMI_PEER_40MHZ		0x00002000
 #define WMI_PEER_STBC		0x00008000
@@ -4429,7 +4254,7 @@ enum wmi_reg_cc_setting_code {
 
 	/* add new setting code above, update in
 	 * @enum cc_setting_code as well.
-	 * Also handle it in ath12k_wmi_cc_setting_code_to_reg()
+	 * Also handle it in ath11k_wmi_cc_setting_code_to_reg()
 	 */
 };
 
@@ -4443,7 +4268,7 @@ enum cc_setting_code {
 
 	/* add new setting code above, update in
 	 * @enum wmi_reg_cc_setting_code as well.
-	 * Also handle it in ath12k_cc_status_to_str()
+	 * Also handle it in ath11k_cc_status_to_str()
 	 */
 };
 
@@ -4494,7 +4319,7 @@ enum wmi_reg_6ghz_ap_type {
 	WMI_REG_STANDARD_POWER_AP = 1,
 	WMI_REG_VERY_LOW_POWER_AP = 2,
 
-	/* add AP type above, handle in ath12k_6ghz_ap_type_to_str()
+	/* add AP type above, handle in ath11k_6ghz_ap_type_to_str()
 	 */
 	WMI_REG_CURRENT_MAX_AP_TYPE,
 	WMI_REG_MAX_AP_TYPE = 7,
@@ -4525,7 +4350,7 @@ enum wmi_reg_6ghz_client_type {
 	WMI_REG_MAX_CLIENT_TYPE = 2,
 
 	/* add client type above, handle it in
-	 * ath12k_6ghz_client_type_to_str()
+	 * ath11k_6ghz_client_type_to_str()
 	 */
 };
 
@@ -4559,7 +4384,7 @@ enum reg_subdomains_6ghz {
 	APL1_VLP_6GHZ = 0x21,
 
 	/* add sub-domain above, handle it in
-	 * ath12k_sub_reg_6ghz_to_str()
+	 * ath11k_sub_reg_6ghz_to_str()
 	 */
 };
 
@@ -4602,7 +4427,7 @@ enum reg_super_domain_6ghz {
 	FCC1_6GHZ_CL = 0x05,
 
 	/* add super domain above, handle it in
-	 * ath12k_super_reg_6ghz_to_str()
+	 * ath11k_super_reg_6ghz_to_str()
 	 */
 };
 
@@ -5202,7 +5027,7 @@ struct wmi_chan_info_event {
 	uint32_t vdev_id;
 } __packed;
 
-struct ath12k_targ_cap {
+struct ath11k_targ_cap {
 	uint32_t phy_capability;
 	uint32_t max_frag_entry;
 	uint32_t num_rf_chains;
@@ -5383,6 +5208,7 @@ enum wmi_ap_ps_peer_param {
 
 #define WMI_KEY_PAIRWISE 0x00
 #define WMI_KEY_GROUP    0x01
+#define WMI_KEY_TX_USAGE 0x02
 
 #define WMI_CIPHER_NONE     0x0 /* clear key */
 #define WMI_CIPHER_WEP      0x1
@@ -5399,14 +5225,14 @@ enum wmi_ap_ps_peer_param {
 /* Value to disable fixed rate setting */
 #define WMI_FIXED_RATE_NONE	(0xffff)
 
-#define ATH12K_RC_VERSION_OFFSET	28
-#define ATH12K_RC_PREAMBLE_OFFSET	8
-#define ATH12K_RC_NSS_OFFSET		5
+#define ATH11K_RC_VERSION_OFFSET	28
+#define ATH11K_RC_PREAMBLE_OFFSET	8
+#define ATH11K_RC_NSS_OFFSET		5
 
-#define ATH12K_HW_RATE_CODE(rate, nss, preamble)	\
-	((1 << ATH12K_RC_VERSION_OFFSET) |		\
-	 ((nss) << ATH12K_RC_NSS_OFFSET) |		\
-	 ((preamble) << ATH12K_RC_PREAMBLE_OFFSET) |	\
+#define ATH11K_HW_RATE_CODE(rate, nss, preamble)	\
+	((1 << ATH11K_RC_VERSION_OFFSET) |		\
+	 ((nss) << ATH11K_RC_NSS_OFFSET) |		\
+	 ((preamble) << ATH11K_RC_PREAMBLE_OFFSET) |	\
 	 (rate))
 
 /* Preamble types to be used with VDEV fixed rate configuration */
@@ -5449,7 +5275,7 @@ enum wmi_rtscts_profile {
 	WMI_RTSCTS_FOR_ALL_RATESERIES = 4,
 };
 
-struct ath12k_hal_reg_cap {
+struct ath11k_hal_reg_cap {
 	uint32_t eeprom_rd;
 	uint32_t eeprom_rd_ext;
 	uint32_t regcap1;
@@ -5461,7 +5287,7 @@ struct ath12k_hal_reg_cap {
 	uint32_t high_5ghz_chan;
 };
 
-struct ath12k_mem_chunk {
+struct ath11k_mem_chunk {
 	void *vaddr;
 	bus_addr_t paddr;
 	uint32_t len;
@@ -5473,13 +5299,13 @@ enum wmi_sta_ps_param_rx_wake_policy {
 	WMI_STA_PS_RX_WAKE_POLICY_POLL_UAPSD = 1,
 };
 
-/* Do not change existing values! Used by ath12k_frame_mode parameter
+/* Do not change existing values! Used by ath11k_frame_mode parameter
  * module parameter.
  */
-enum ath12k_hw_txrx_mode {
-	ATH12K_HW_TXRX_RAW = 0,
-	ATH12K_HW_TXRX_NATIVE_WIFI = 1,
-	ATH12K_HW_TXRX_ETHERNET = 2,
+enum ath11k_hw_txrx_mode {
+	ATH11K_HW_TXRX_RAW = 0,
+	ATH11K_HW_TXRX_NATIVE_WIFI = 1,
+	ATH11K_HW_TXRX_ETHERNET = 2,
 };
 
 struct wmi_wmm_params {
@@ -5515,21 +5341,21 @@ struct wmi_wmm_params_all_arg {
 	struct wmi_wmm_params_arg ac_vo;
 };
 
-#define ATH12K_TWT_DEF_STA_CONG_TIMER_MS		5000
-#define ATH12K_TWT_DEF_DEFAULT_SLOT_SIZE		10
-#define ATH12K_TWT_DEF_CONGESTION_THRESH_SETUP		50
-#define ATH12K_TWT_DEF_CONGESTION_THRESH_TEARDOWN	20
-#define ATH12K_TWT_DEF_CONGESTION_THRESH_CRITICAL	100
-#define ATH12K_TWT_DEF_INTERFERENCE_THRESH_TEARDOWN	80
-#define ATH12K_TWT_DEF_INTERFERENCE_THRESH_SETUP	50
-#define ATH12K_TWT_DEF_MIN_NO_STA_SETUP			10
-#define ATH12K_TWT_DEF_MIN_NO_STA_TEARDOWN		2
-#define ATH12K_TWT_DEF_NO_OF_BCAST_MCAST_SLOTS		2
-#define ATH12K_TWT_DEF_MIN_NO_TWT_SLOTS			2
-#define ATH12K_TWT_DEF_MAX_NO_STA_TWT			500
-#define ATH12K_TWT_DEF_MODE_CHECK_INTERVAL		10000
-#define ATH12K_TWT_DEF_ADD_STA_SLOT_INTERVAL		1000
-#define ATH12K_TWT_DEF_REMOVE_STA_SLOT_INTERVAL		5000
+#define ATH11K_TWT_DEF_STA_CONG_TIMER_MS		5000
+#define ATH11K_TWT_DEF_DEFAULT_SLOT_SIZE		10
+#define ATH11K_TWT_DEF_CONGESTION_THRESH_SETUP		50
+#define ATH11K_TWT_DEF_CONGESTION_THRESH_TEARDOWN	20
+#define ATH11K_TWT_DEF_CONGESTION_THRESH_CRITICAL	100
+#define ATH11K_TWT_DEF_INTERFERENCE_THRESH_TEARDOWN	80
+#define ATH11K_TWT_DEF_INTERFERENCE_THRESH_SETUP	50
+#define ATH11K_TWT_DEF_MIN_NO_STA_SETUP			10
+#define ATH11K_TWT_DEF_MIN_NO_STA_TEARDOWN		2
+#define ATH11K_TWT_DEF_NO_OF_BCAST_MCAST_SLOTS		2
+#define ATH11K_TWT_DEF_MIN_NO_TWT_SLOTS			2
+#define ATH11K_TWT_DEF_MAX_NO_STA_TWT			500
+#define ATH11K_TWT_DEF_MODE_CHECK_INTERVAL		10000
+#define ATH11K_TWT_DEF_ADD_STA_SLOT_INTERVAL		1000
+#define ATH11K_TWT_DEF_REMOVE_STA_SLOT_INTERVAL		5000
 
 struct wmi_twt_enable_params {
 	uint32_t sta_cong_timer_ms;
@@ -5697,12 +5523,12 @@ struct wmi_pdev_obss_pd_bitmap_cmd {
 	uint32_t bitmap[2];
 } __packed;
 
-#define ATH12K_BSS_COLOR_COLLISION_SCAN_PERIOD_MS		200
-#define ATH12K_OBSS_COLOR_COLLISION_DETECTION_DISABLE		0
-#define ATH12K_OBSS_COLOR_COLLISION_DETECTION			1
+#define ATH11K_BSS_COLOR_COLLISION_SCAN_PERIOD_MS		200
+#define ATH11K_OBSS_COLOR_COLLISION_DETECTION_DISABLE		0
+#define ATH11K_OBSS_COLOR_COLLISION_DETECTION			1
 
-#define ATH12K_BSS_COLOR_COLLISION_DETECTION_STA_PERIOD_MS	10000
-#define ATH12K_BSS_COLOR_COLLISION_DETECTION_AP_PERIOD_MS	5000
+#define ATH11K_BSS_COLOR_COLLISION_DETECTION_STA_PERIOD_MS	10000
+#define ATH11K_BSS_COLOR_COLLISION_DETECTION_AP_PERIOD_MS	5000
 
 enum wmi_bss_color_collision {
 	WMI_BSS_COLOR_COLLISION_DISABLE = 0,
@@ -5734,38 +5560,38 @@ struct wmi_obss_color_collision_event {
 	uint64_t obss_color_bitmap;
 } __packed;
 
-#define ATH12K_IPV4_TH_SEED_SIZE 5
-#define ATH12K_IPV6_TH_SEED_SIZE 11
+#define ATH11K_IPV4_TH_SEED_SIZE 5
+#define ATH11K_IPV6_TH_SEED_SIZE 11
 
-struct ath12k_wmi_pdev_lro_config_cmd {
+struct ath11k_wmi_pdev_lro_config_cmd {
 	uint32_t tlv_header;
 	uint32_t lro_enable;
 	uint32_t res;
-	uint32_t th_4[ATH12K_IPV4_TH_SEED_SIZE];
-	uint32_t th_6[ATH12K_IPV6_TH_SEED_SIZE];
+	uint32_t th_4[ATH11K_IPV4_TH_SEED_SIZE];
+	uint32_t th_6[ATH11K_IPV6_TH_SEED_SIZE];
 	uint32_t pdev_id;
 } __packed;
 
-#define ATH12K_WMI_SPECTRAL_COUNT_DEFAULT                 0
-#define ATH12K_WMI_SPECTRAL_PERIOD_DEFAULT              224
-#define ATH12K_WMI_SPECTRAL_PRIORITY_DEFAULT              1
-#define ATH12K_WMI_SPECTRAL_FFT_SIZE_DEFAULT              7
-#define ATH12K_WMI_SPECTRAL_GC_ENA_DEFAULT                1
-#define ATH12K_WMI_SPECTRAL_RESTART_ENA_DEFAULT           0
-#define ATH12K_WMI_SPECTRAL_NOISE_FLOOR_REF_DEFAULT     -96
-#define ATH12K_WMI_SPECTRAL_INIT_DELAY_DEFAULT           80
-#define ATH12K_WMI_SPECTRAL_NB_TONE_THR_DEFAULT          12
-#define ATH12K_WMI_SPECTRAL_STR_BIN_THR_DEFAULT           8
-#define ATH12K_WMI_SPECTRAL_WB_RPT_MODE_DEFAULT           0
-#define ATH12K_WMI_SPECTRAL_RSSI_RPT_MODE_DEFAULT         0
-#define ATH12K_WMI_SPECTRAL_RSSI_THR_DEFAULT           0xf0
-#define ATH12K_WMI_SPECTRAL_PWR_FORMAT_DEFAULT            0
-#define ATH12K_WMI_SPECTRAL_RPT_MODE_DEFAULT              2
-#define ATH12K_WMI_SPECTRAL_BIN_SCALE_DEFAULT             1
-#define ATH12K_WMI_SPECTRAL_DBM_ADJ_DEFAULT               1
-#define ATH12K_WMI_SPECTRAL_CHN_MASK_DEFAULT              1
+#define ATH11K_WMI_SPECTRAL_COUNT_DEFAULT                 0
+#define ATH11K_WMI_SPECTRAL_PERIOD_DEFAULT              224
+#define ATH11K_WMI_SPECTRAL_PRIORITY_DEFAULT              1
+#define ATH11K_WMI_SPECTRAL_FFT_SIZE_DEFAULT              7
+#define ATH11K_WMI_SPECTRAL_GC_ENA_DEFAULT                1
+#define ATH11K_WMI_SPECTRAL_RESTART_ENA_DEFAULT           0
+#define ATH11K_WMI_SPECTRAL_NOISE_FLOOR_REF_DEFAULT     -96
+#define ATH11K_WMI_SPECTRAL_INIT_DELAY_DEFAULT           80
+#define ATH11K_WMI_SPECTRAL_NB_TONE_THR_DEFAULT          12
+#define ATH11K_WMI_SPECTRAL_STR_BIN_THR_DEFAULT           8
+#define ATH11K_WMI_SPECTRAL_WB_RPT_MODE_DEFAULT           0
+#define ATH11K_WMI_SPECTRAL_RSSI_RPT_MODE_DEFAULT         0
+#define ATH11K_WMI_SPECTRAL_RSSI_THR_DEFAULT           0xf0
+#define ATH11K_WMI_SPECTRAL_PWR_FORMAT_DEFAULT            0
+#define ATH11K_WMI_SPECTRAL_RPT_MODE_DEFAULT              2
+#define ATH11K_WMI_SPECTRAL_BIN_SCALE_DEFAULT             1
+#define ATH11K_WMI_SPECTRAL_DBM_ADJ_DEFAULT               1
+#define ATH11K_WMI_SPECTRAL_CHN_MASK_DEFAULT              1
 
-struct ath12k_wmi_vdev_spectral_conf_param {
+struct ath11k_wmi_vdev_spectral_conf_param {
 	uint32_t vdev_id;
 	uint32_t scan_count;
 	uint32_t scan_period;
@@ -5787,24 +5613,24 @@ struct ath12k_wmi_vdev_spectral_conf_param {
 	uint32_t scan_chn_mask;
 } __packed;
 
-struct ath12k_wmi_vdev_spectral_conf_cmd {
+struct ath11k_wmi_vdev_spectral_conf_cmd {
 	uint32_t tlv_header;
-	struct ath12k_wmi_vdev_spectral_conf_param param;
+	struct ath11k_wmi_vdev_spectral_conf_param param;
 } __packed;
 
-#define ATH12K_WMI_SPECTRAL_TRIGGER_CMD_TRIGGER  1
-#define ATH12K_WMI_SPECTRAL_TRIGGER_CMD_CLEAR    2
-#define ATH12K_WMI_SPECTRAL_ENABLE_CMD_ENABLE    1
-#define ATH12K_WMI_SPECTRAL_ENABLE_CMD_DISABLE   2
+#define ATH11K_WMI_SPECTRAL_TRIGGER_CMD_TRIGGER  1
+#define ATH11K_WMI_SPECTRAL_TRIGGER_CMD_CLEAR    2
+#define ATH11K_WMI_SPECTRAL_ENABLE_CMD_ENABLE    1
+#define ATH11K_WMI_SPECTRAL_ENABLE_CMD_DISABLE   2
 
-struct ath12k_wmi_vdev_spectral_enable_cmd {
+struct ath11k_wmi_vdev_spectral_enable_cmd {
 	uint32_t tlv_header;
 	uint32_t vdev_id;
 	uint32_t trigger_cmd;
 	uint32_t enable_cmd;
 } __packed;
 
-struct ath12k_wmi_pdev_dma_ring_cfg_req_cmd {
+struct ath11k_wmi_pdev_dma_ring_cfg_req_cmd {
 	uint32_t tlv_header;
 	uint32_t pdev_id;
 	uint32_t module_id;		/* see enum wmi_direct_buffer_module */
@@ -5826,7 +5652,7 @@ struct ath12k_wmi_pdev_dma_ring_cfg_req_cmd {
 	uint32_t event_timeout_ms;
 } __packed;
 
-struct ath12k_wmi_dma_buf_release_fixed_param {
+struct ath11k_wmi_dma_buf_release_fixed_param {
 	uint32_t pdev_id;
 	uint32_t module_id;
 	uint32_t num_buf_release_entry;
@@ -5939,7 +5765,7 @@ struct target_resource_config {
 	uint32_t bpf_instruction_size;
 	uint32_t max_bssid_rx_filters;
 	uint32_t use_pdev_id;
-	uint32_t peer_map_unmap_support;
+	uint32_t peer_map_unmap_v2_support;
 	uint32_t sched_params;
 	uint32_t twt_ap_pdev_count;
 	uint32_t twt_ap_sta_count;
@@ -5970,7 +5796,7 @@ struct wmi_debug_log_config_cmd_fixed_param {
 #define WMI_SERVICE_READY_TIMEOUT_HZ (5 * HZ)
 #define WMI_SEND_TIMEOUT_HZ (3 * HZ)
 
-enum ath12k_wmi_peer_ps_state {
+enum ath11k_wmi_peer_ps_state {
 	WMI_PEER_PS_STATE_OFF,
 	WMI_PEER_PS_STATE_ON,
 	WMI_PEER_PS_STATE_DISABLED,
@@ -6677,24 +6503,6 @@ struct qmi_response_type_v01 {
 	uint16_t error;
 };
 
-#define QMI_WLANFW_PHY_CAP_REQ_MSG_V01_MAX_LEN			0
-#define QMI_WLANFW_PHY_CAP_REQ_V01				0x0057
-#define QMI_WLANFW_PHY_CAP_RESP_MSG_V01_MAX_LEN			18
-#define QMI_WLANFW_PHY_CAP_RESP_V01				0x0057
-
-struct qmi_wlanfw_phy_cap_req_msg_v01 {
-};
-
-struct qmi_wlanfw_phy_cap_resp_msg_v01 {
-	struct qmi_response_type_v01 resp;
-	uint8_t num_phy_valid;
-	uint8_t num_phy;
-	uint8_t board_id_valid;
-	uint32_t board_id;
-	uint8_t single_chip_mlo_support_valid;
-	uint8_t single_chip_mlo_support;
-};
-
 #define QMI_WLANFW_IND_REGISTER_REQ_MSG_V01_MAX_LEN		54
 #define QMI_WLANFW_IND_REGISTER_REQ_V01				0x0020
 #define QMI_WLANFW_IND_REGISTER_RESP_MSG_V01_MAX_LEN		18
@@ -6739,44 +6547,11 @@ struct qmi_wlanfw_ind_register_resp_msg_v01 {
 #define QMI_WLANFW_HOST_CAP_RESP_MSG_V01_MAX_LEN	7
 #define QMI_WLFW_HOST_CAP_RESP_V01			0x0034
 #define QMI_WLFW_MAX_NUM_GPIO_V01			32
-#define QMI_WLANFW_MAX_PLATFORM_NAME_LEN_V01		64
-#define QMI_WLANFW_MAX_HOST_DDR_RANGE_SIZE_V01		3
 #define QMI_IPQ8074_FW_MEM_MODE				0xFF
 #define HOST_DDR_REGION_TYPE				0x1
 #define BDF_MEM_REGION_TYPE				0x2
 #define M3_DUMP_REGION_TYPE				0x3
 #define CALDB_MEM_REGION_TYPE				0x4
-
-struct qmi_wlanfw_host_ddr_range {
-	uint64_t start;
-	uint64_t size;
-};
-
-enum qmi_wlanfw_host_build_type {
-	WLANFW_HOST_BUILD_TYPE_ENUM_MIN_VAL_V01 = INT_MIN,
-	QMI_WLANFW_HOST_BUILD_TYPE_UNSPECIFIED_V01 = 0,
-	QMI_WLANFW_HOST_BUILD_TYPE_PRIMARY_V01 = 1,
-	QMI_WLANFW_HOST_BUILD_TYPE_SECONDARY_V01 = 2,
-	WLANFW_HOST_BUILD_TYPE_ENUM_MAX_VAL_V01 = INT_MAX,
-};
-
-#define QMI_WLFW_MAX_NUM_MLO_CHIPS_V01 3
-#define QMI_WLFW_MAX_NUM_MLO_LINKS_PER_CHIP_V01 2
-
-struct wlfw_host_mlo_chip_info_s_v01 {
-	uint8_t chip_id;
-	uint8_t num_local_links;
-	uint8_t hw_link_id[QMI_WLFW_MAX_NUM_MLO_LINKS_PER_CHIP_V01];
-	uint8_t valid_mlo_link_id[QMI_WLFW_MAX_NUM_MLO_LINKS_PER_CHIP_V01];
-};
-
-enum ath12k_qmi_cnss_feature {
-	CNSS_FEATURE_MIN_ENUM_VAL_V01 = INT_MIN,
-	CNSS_QDSS_CFG_MISS_V01 = 3,
-	CNSS_PCIE_PERST_NO_PULL_V01 = 4,
-	CNSS_MAX_FEATURE_V01 = 64,
-	CNSS_FEATURE_MAX_ENUM_VAL_V01 = INT_MAX,
-};
 
 struct qmi_wlanfw_host_cap_req_msg_v01 {
 	uint8_t num_clients_valid;
@@ -6806,62 +6581,42 @@ struct qmi_wlanfw_host_cap_req_msg_v01 {
 	uint32_t mem_bucket;
 	uint8_t mem_cfg_mode_valid;
 	uint8_t mem_cfg_mode;
-	uint8_t cal_duration_valid;
-	uint16_t cal_duration;
-	uint8_t platform_name_valid;
-	char platform_name[QMI_WLANFW_MAX_PLATFORM_NAME_LEN_V01 + 1];
-	uint8_t ddr_range_valid;
-	struct qmi_wlanfw_host_ddr_range ddr_range[QMI_WLANFW_MAX_HOST_DDR_RANGE_SIZE_V01];
-	uint8_t host_build_type_valid;
-	enum qmi_wlanfw_host_build_type host_build_type;
-	uint8_t mlo_capable_valid;
-	uint8_t mlo_capable;
-	uint8_t mlo_chip_id_valid;
-	uint16_t mlo_chip_id;
-	uint8_t mlo_group_id_valid;
-	uint8_t mlo_group_id;
-	uint8_t max_mlo_peer_valid;
-	uint16_t max_mlo_peer;
-	uint8_t mlo_num_chips_valid;
-	uint8_t mlo_num_chips;
-	uint8_t mlo_chip_info_valid;
-	struct wlfw_host_mlo_chip_info_s_v01 mlo_chip_info[QMI_WLFW_MAX_NUM_MLO_CHIPS_V01];
-	uint8_t feature_list_valid;
-	uint64_t feature_list;
 };
 
 struct qmi_wlanfw_host_cap_resp_msg_v01 {
 	struct qmi_response_type_v01 resp;
 };
 
-#define ATH12K_HOST_VERSION_STRING		"WIN"
-#define ATH12K_QMI_WLANFW_TIMEOUT_MS		10000
-#define ATH12K_QMI_MAX_BDF_FILE_NAME_SIZE	64
-#define ATH12K_QMI_CALDB_ADDRESS		0x4BA00000
-#define ATH12K_QMI_WLANFW_MAX_BUILD_ID_LEN_V01	128
-#define ATH12K_QMI_WLFW_SERVICE_ID_V01		0x45
-#define ATH12K_QMI_WLFW_SERVICE_VERS_V01	0x01
-#define ATH12K_QMI_WLFW_SERVICE_INS_ID_V01	0x02
-#define ATH12K_QMI_WLFW_SERVICE_INS_ID_V01_WCN7850	0x01
-#define ATH12K_QMI_WLFW_SERVICE_INS_ID_V01_QCN9274	0x07
-#define ATH12K_QMI_WLANFW_MAX_TIMESTAMP_LEN_V01	32
+#define ATH11K_HOST_VERSION_STRING		"WIN"
+#define ATH11K_QMI_WLANFW_TIMEOUT_MS		10000
+#define ATH11K_QMI_MAX_BDF_FILE_NAME_SIZE	64
+#define ATH11K_QMI_CALDB_ADDRESS		0x4BA00000
+#define ATH11K_QMI_WLANFW_MAX_BUILD_ID_LEN_V01	128
+#define ATH11K_QMI_WLFW_SERVICE_ID_V01		0x45
+#define ATH11K_QMI_WLFW_SERVICE_VERS_V01	0x01
+#define ATH11K_QMI_WLFW_SERVICE_INS_ID_V01	0x02
+#define ATH11K_QMI_WLFW_SERVICE_INS_ID_V01_QCA6390	0x01
+#define ATH11K_QMI_WLFW_SERVICE_INS_ID_V01_IPQ8074	0x02
+#define ATH11K_QMI_WLFW_SERVICE_INS_ID_V01_QCN9074	0x07
+#define ATH11K_QMI_WLFW_SERVICE_INS_ID_V01_WCN6750	0x03
+#define ATH11K_QMI_WLANFW_MAX_TIMESTAMP_LEN_V01	32
 
-#define ATH12K_QMI_RESP_LEN_MAX			8192
-#define ATH12K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01	52
-#define ATH12K_QMI_CALDB_SIZE			0x480000
-#define ATH12K_QMI_BDF_EXT_STR_LENGTH		0x20
-#define ATH12K_QMI_FW_MEM_REQ_SEGMENT_CNT	3
-#define ATH12K_QMI_WLFW_MAX_DEV_MEM_NUM_V01	4
-#define ATH12K_QMI_DEVMEM_CMEM_INDEX		0
+#define ATH11K_QMI_RESP_LEN_MAX			8192
+#define ATH11K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01	52
+#define ATH11K_QMI_CALDB_SIZE			0x480000
+#define ATH11K_QMI_BDF_EXT_STR_LENGTH		0x20
+#define ATH11K_QMI_FW_MEM_REQ_SEGMENT_CNT	5
 
 #define QMI_WLFW_REQUEST_MEM_IND_V01		0x0035
 #define QMI_WLFW_RESPOND_MEM_RESP_V01		0x0036
 #define QMI_WLFW_FW_MEM_READY_IND_V01		0x0037
-#define QMI_WLFW_FW_READY_IND_V01		0x0038
+#define QMI_WLFW_COLD_BOOT_CAL_DONE_IND_V01	0x003E
+#define QMI_WLFW_FW_READY_IND_V01		0x0021
+#define QMI_WLFW_FW_INIT_DONE_IND_V01		0x0038
 
 #define QMI_WLANFW_MAX_DATA_SIZE_V01		6144
-#define ATH12K_FIRMWARE_MODE_OFF		4
-#define ATH12K_QMI_TARGET_MEM_MODE_DEFAULT	0
+#define ATH11K_FIRMWARE_MODE_OFF		4
+#define ATH11K_COLD_BOOT_FW_RESET_DELAY		(40 * HZ)
 
 #define QMI_WLANFW_REQUEST_MEM_IND_MSG_V01_MAX_LEN	1824
 #define QMI_WLANFW_RESPOND_MEM_REQ_MSG_V01_MAX_LEN	888
@@ -6897,7 +6652,7 @@ struct qmi_wlanfw_mem_seg_s_v01 {
 
 struct qmi_wlanfw_request_mem_ind_msg_v01 {
 	uint32_t mem_seg_len;
-	struct qmi_wlanfw_mem_seg_s_v01 mem_seg[ATH12K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01];
+	struct qmi_wlanfw_mem_seg_s_v01 mem_seg[ATH11K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01];
 };
 
 struct qmi_wlanfw_mem_seg_resp_s_v01 {
@@ -6909,7 +6664,7 @@ struct qmi_wlanfw_mem_seg_resp_s_v01 {
 
 struct qmi_wlanfw_respond_mem_req_msg_v01 {
 	uint32_t mem_seg_len;
-	struct qmi_wlanfw_mem_seg_resp_s_v01 mem_seg[ATH12K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01];
+	struct qmi_wlanfw_mem_seg_resp_s_v01 mem_seg[ATH11K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01];
 };
 
 struct qmi_wlanfw_respond_mem_resp_msg_v01 {
@@ -6965,7 +6720,7 @@ struct qmi_wlanfw_shadow_reg_cfg_s_v01 {
 	uint16_t offset;
 };
 
-struct qmi_wlanfw_shadow_reg_v3_cfg_s_v01 {
+struct qmi_wlanfw_shadow_reg_v2_cfg_s_v01 {
 	uint32_t addr;
 };
 
@@ -6990,12 +6745,7 @@ struct qmi_wlanfw_soc_info_s_v01 {
 
 struct qmi_wlanfw_fw_version_info_s_v01 {
 	uint32_t fw_version;
-	char fw_build_timestamp[ATH12K_QMI_WLANFW_MAX_TIMESTAMP_LEN_V01 + 1];
-};
-
-struct qmi_wlanfw_dev_mem_info_s_v01 {
-	uint64_t start;
-	uint64_t size;
+	char fw_build_timestamp[ATH11K_QMI_WLANFW_MAX_TIMESTAMP_LEN_V01 + 1];
 };
 
 enum qmi_wlanfw_cal_temp_id_enum_v01 {
@@ -7005,14 +6755,6 @@ enum qmi_wlanfw_cal_temp_id_enum_v01 {
 	QMI_WLANFW_CAL_TEMP_IDX_3_V01 = 3,
 	QMI_WLANFW_CAL_TEMP_IDX_4_V01 = 4,
 	QMI_WLANFW_CAL_TEMP_ID_MAX_V01 = 0xFF,
-};
-
-enum qmi_wlanfw_rd_card_chain_cap_v01 {
-	WLFW_RD_CARD_CHAIN_CAP_MIN_VAL_V01 = INT_MIN,
-	WLFW_RD_CARD_CHAIN_CAP_UNSPECIFIED_V01 = 0,
-	WLFW_RD_CARD_CHAIN_CAP_1x1_V01 = 1,
-	WLFW_RD_CARD_CHAIN_CAP_2x2_V01 = 2,
-	WLFW_RD_CARD_CHAIN_CAP_MAX_VAL_V01 = INT_MAX,
 };
 
 struct qmi_wlanfw_cap_resp_msg_v01 {
@@ -7026,7 +6768,7 @@ struct qmi_wlanfw_cap_resp_msg_v01 {
 	uint8_t fw_version_info_valid;
 	struct qmi_wlanfw_fw_version_info_s_v01 fw_version_info;
 	uint8_t fw_build_id_valid;
-	char fw_build_id[ATH12K_QMI_WLANFW_MAX_BUILD_ID_LEN_V01 + 1];
+	char fw_build_id[ATH11K_QMI_WLANFW_MAX_BUILD_ID_LEN_V01 + 1];
 	uint8_t num_macs_valid;
 	uint8_t num_macs;
 	uint8_t voltage_mv_valid;
@@ -7037,12 +6779,6 @@ struct qmi_wlanfw_cap_resp_msg_v01 {
 	uint32_t otp_version;
 	uint8_t eeprom_read_timeout_valid;
 	uint32_t eeprom_read_timeout;
-	uint8_t fw_caps_valid;
-	uint64_t fw_caps;
-	uint8_t rd_card_chain_cap_valid;
-	enum qmi_wlanfw_rd_card_chain_cap_v01 rd_card_chain_cap;
-	uint8_t dev_mem_info_valid;
-	struct qmi_wlanfw_dev_mem_info_s_v01 dev_mem[ATH12K_QMI_WLFW_MAX_DEV_MEM_NUM_V01];
 };
 
 struct qmi_wlanfw_cap_req_msg_v01 {
@@ -7095,7 +6831,7 @@ struct qmi_wlanfw_m3_info_resp_msg_v01 {
 #define QMI_WLANFW_WLAN_MODE_RESP_MSG_V01_MAX_LEN	7
 #define QMI_WLANFW_WLAN_CFG_REQ_MSG_V01_MAX_LEN		803
 #define QMI_WLANFW_WLAN_CFG_RESP_MSG_V01_MAX_LEN	7
-#define QMI_WLANFW_WLAN_INI_REQ_MSG_V01_MAX_LEN		7
+#define QMI_WLANFW_WLAN_INI_REQ_MSG_V01_MAX_LEN		4
 #define QMI_WLANFW_WLAN_MODE_REQ_V01			0x0022
 #define QMI_WLANFW_WLAN_MODE_RESP_V01			0x0022
 #define QMI_WLANFW_WLAN_CFG_REQ_V01			0x0023
@@ -7106,7 +6842,7 @@ struct qmi_wlanfw_m3_info_resp_msg_v01 {
 #define QMI_WLANFW_MAX_NUM_CE_V01			12
 #define QMI_WLANFW_MAX_NUM_SVC_V01			24
 #define QMI_WLANFW_MAX_NUM_SHADOW_REG_V01		24
-#define QMI_WLANFW_MAX_NUM_SHADOW_REG_V3_V01		60
+#define QMI_WLANFW_MAX_NUM_SHADOW_REG_V2_V01		36
 
 struct qmi_wlanfw_wlan_mode_req_msg_v01 {
 	uint32_t mode;
@@ -7133,10 +6869,10 @@ struct qmi_wlanfw_wlan_cfg_req_msg_v01 {
 	uint32_t shadow_reg_len;
 	struct qmi_wlanfw_shadow_reg_cfg_s_v01
 	    shadow_reg[QMI_WLANFW_MAX_NUM_SHADOW_REG_V01];
-	uint8_t shadow_reg_v3_valid;
-	uint32_t shadow_reg_v3_len;
-	struct qmi_wlanfw_shadow_reg_v3_cfg_s_v01
-		shadow_reg_v3[QMI_WLANFW_MAX_NUM_SHADOW_REG_V3_V01];
+	uint8_t shadow_reg_v2_valid;
+	uint32_t shadow_reg_v2_len;
+	struct qmi_wlanfw_shadow_reg_v2_cfg_s_v01
+		shadow_reg_v2[QMI_WLANFW_MAX_NUM_SHADOW_REG_V2_V01];
 };
 
 struct qmi_wlanfw_wlan_cfg_resp_msg_v01 {
@@ -7153,17 +6889,17 @@ struct qmi_wlanfw_wlan_ini_resp_msg_v01 {
 	struct qmi_response_type_v01 resp;
 };
 
-enum ath12k_qmi_file_type {
-	ATH12K_QMI_FILE_TYPE_BDF_GOLDEN,
-	ATH12K_QMI_FILE_TYPE_CALDATA = 2,
-	ATH12K_QMI_FILE_TYPE_EEPROM,
-	ATH12K_QMI_MAX_FILE_TYPE,
+enum ath11k_qmi_file_type {
+	ATH11K_QMI_FILE_TYPE_BDF_GOLDEN,
+	ATH11K_QMI_FILE_TYPE_CALDATA = 2,
+	ATH11K_QMI_FILE_TYPE_EEPROM,
+	ATH11K_QMI_MAX_FILE_TYPE,
 };
 
-enum ath12k_qmi_bdf_type {
-	ATH12K_QMI_BDF_TYPE_BIN			= 0,
-	ATH12K_QMI_BDF_TYPE_ELF			= 1,
-	ATH12K_QMI_BDF_TYPE_REGDB		= 4,
+enum ath11k_qmi_bdf_type {
+	ATH11K_QMI_BDF_TYPE_BIN			= 0,
+	ATH11K_QMI_BDF_TYPE_ELF			= 1,
+	ATH11K_QMI_BDF_TYPE_REGDB		= 4,
 };
 
 #define HAL_LINK_DESC_SIZE			(32 << 2)
@@ -7182,51 +6918,38 @@ enum ath12k_qmi_bdf_type {
 #define HAL_WBM_IDLE_SCATTER_BUF_SIZE (HAL_WBM_IDLE_SCATTER_BUF_SIZE_MAX - \
 				       HAL_WBM_IDLE_SCATTER_NEXT_PTR_SIZE)
 
-#define HAL_DSCP_TID_MAP_TBL_NUM_ENTRIES_MAX	32
+#define HAL_DSCP_TID_MAP_TBL_NUM_ENTRIES_MAX	48
 #define HAL_DSCP_TID_TBL_SIZE			24
 
 /* calculate the register address from bar0 of shadow register x */
-#define HAL_SHADOW_BASE_ADDR			0x000008fc
-#define HAL_SHADOW_NUM_REGS			40
+#define HAL_SHADOW_BASE_ADDR(sc)		\
+	(sc->hw_params.regs->hal_shadow_base_addr)
+#define HAL_SHADOW_NUM_REGS			36
 #define HAL_HP_OFFSET_IN_REG_START		1
 #define HAL_OFFSET_FROM_HP_TO_TP		4
 
-#define HAL_SHADOW_REG(x) (HAL_SHADOW_BASE_ADDR + (4 * (x)))
+#define HAL_SHADOW_REG(sc, x) (HAL_SHADOW_BASE_ADDR(sc) + (4 * (x)))
 
 enum hal_srng_ring_id {
-	HAL_SRNG_RING_ID_REO2SW0 = 0,
-	HAL_SRNG_RING_ID_REO2SW1,
+	HAL_SRNG_RING_ID_REO2SW1 = 0,
 	HAL_SRNG_RING_ID_REO2SW2,
 	HAL_SRNG_RING_ID_REO2SW3,
 	HAL_SRNG_RING_ID_REO2SW4,
-	HAL_SRNG_RING_ID_REO2SW5,
-	HAL_SRNG_RING_ID_REO2SW6,
-	HAL_SRNG_RING_ID_REO2SW7,
-	HAL_SRNG_RING_ID_REO2SW8,
 	HAL_SRNG_RING_ID_REO2TCL,
-	HAL_SRNG_RING_ID_REO2PPE,
+	HAL_SRNG_RING_ID_SW2REO,
 
-	HAL_SRNG_RING_ID_SW2REO = 16,
-	HAL_SRNG_RING_ID_SW2REO1,
-	HAL_SRNG_RING_ID_SW2REO2,
-	HAL_SRNG_RING_ID_SW2REO3,
-
-	HAL_SRNG_RING_ID_REO_CMD,
+	HAL_SRNG_RING_ID_REO_CMD = 8,
 	HAL_SRNG_RING_ID_REO_STATUS,
 
-	HAL_SRNG_RING_ID_SW2TCL1 = 24,
+	HAL_SRNG_RING_ID_SW2TCL1 = 16,
 	HAL_SRNG_RING_ID_SW2TCL2,
 	HAL_SRNG_RING_ID_SW2TCL3,
 	HAL_SRNG_RING_ID_SW2TCL4,
-	HAL_SRNG_RING_ID_SW2TCL5,
-	HAL_SRNG_RING_ID_SW2TCL6,
-	HAL_SRNG_RING_ID_PPE2TCL1	= 30,
 
-	HAL_SRNG_RING_ID_SW2TCL_CMD	= 40,
-	HAL_SRNG_RING_ID_SW2TCL1_CMD,
+	HAL_SRNG_RING_ID_SW2TCL_CMD = 24,
 	HAL_SRNG_RING_ID_TCL_STATUS,
 
-	HAL_SRNG_RING_ID_CE0_SRC = 64,
+	HAL_SRNG_RING_ID_CE0_SRC = 32,
 	HAL_SRNG_RING_ID_CE1_SRC,
 	HAL_SRNG_RING_ID_CE2_SRC,
 	HAL_SRNG_RING_ID_CE3_SRC,
@@ -7238,12 +6961,8 @@ enum hal_srng_ring_id {
 	HAL_SRNG_RING_ID_CE9_SRC,
 	HAL_SRNG_RING_ID_CE10_SRC,
 	HAL_SRNG_RING_ID_CE11_SRC,
-	HAL_SRNG_RING_ID_CE12_SRC,
-	HAL_SRNG_RING_ID_CE13_SRC,
-	HAL_SRNG_RING_ID_CE14_SRC,
-	HAL_SRNG_RING_ID_CE15_SRC,
 
-	HAL_SRNG_RING_ID_CE0_DST = 81,
+	HAL_SRNG_RING_ID_CE0_DST = 56,
 	HAL_SRNG_RING_ID_CE1_DST,
 	HAL_SRNG_RING_ID_CE2_DST,
 	HAL_SRNG_RING_ID_CE3_DST,
@@ -7255,12 +6974,8 @@ enum hal_srng_ring_id {
 	HAL_SRNG_RING_ID_CE9_DST,
 	HAL_SRNG_RING_ID_CE10_DST,
 	HAL_SRNG_RING_ID_CE11_DST,
-	HAL_SRNG_RING_ID_CE12_DST,
-	HAL_SRNG_RING_ID_CE13_DST,
-	HAL_SRNG_RING_ID_CE14_DST,
-	HAL_SRNG_RING_ID_CE15_DST,
 
-	HAL_SRNG_RING_ID_CE0_DST_STATUS = 100,
+	HAL_SRNG_RING_ID_CE0_DST_STATUS = 80,
 	HAL_SRNG_RING_ID_CE1_DST_STATUS,
 	HAL_SRNG_RING_ID_CE2_DST_STATUS,
 	HAL_SRNG_RING_ID_CE3_DST_STATUS,
@@ -7272,54 +6987,29 @@ enum hal_srng_ring_id {
 	HAL_SRNG_RING_ID_CE9_DST_STATUS,
 	HAL_SRNG_RING_ID_CE10_DST_STATUS,
 	HAL_SRNG_RING_ID_CE11_DST_STATUS,
-	HAL_SRNG_RING_ID_CE12_DST_STATUS,
-	HAL_SRNG_RING_ID_CE13_DST_STATUS,
-	HAL_SRNG_RING_ID_CE14_DST_STATUS,
-	HAL_SRNG_RING_ID_CE15_DST_STATUS,
 
-	HAL_SRNG_RING_ID_WBM_IDLE_LINK = 120,
-	HAL_SRNG_RING_ID_WBM_SW0_RELEASE,
-	HAL_SRNG_RING_ID_WBM_SW1_RELEASE,
-	HAL_SRNG_RING_ID_WBM_PPE_RELEASE = 123,
-
-	HAL_SRNG_RING_ID_WBM2SW0_RELEASE = 128,
+	HAL_SRNG_RING_ID_WBM_IDLE_LINK = 104,
+	HAL_SRNG_RING_ID_WBM_SW_RELEASE,
+	HAL_SRNG_RING_ID_WBM2SW0_RELEASE,
 	HAL_SRNG_RING_ID_WBM2SW1_RELEASE,
 	HAL_SRNG_RING_ID_WBM2SW2_RELEASE,
-	HAL_SRNG_RING_ID_WBM2SW3_RELEASE, /* RX ERROR RING */
+	HAL_SRNG_RING_ID_WBM2SW3_RELEASE,
 	HAL_SRNG_RING_ID_WBM2SW4_RELEASE,
-	HAL_SRNG_RING_ID_WBM2SW5_RELEASE,
-	HAL_SRNG_RING_ID_WBM2SW6_RELEASE,
-	HAL_SRNG_RING_ID_WBM2SW7_RELEASE,
 
-	HAL_SRNG_RING_ID_UMAC_ID_END = 159,
+	HAL_SRNG_RING_ID_UMAC_ID_END = 127,
+	HAL_SRNG_RING_ID_LMAC1_ID_START,
 
-	/* Common DMAC rings shared by all LMACs */
-	HAL_SRNG_RING_ID_DMAC_CMN_ID_START = 160,
-	HAL_SRNG_SW2RXDMA_BUF0 =
-	    HAL_SRNG_RING_ID_DMAC_CMN_ID_START,
-	HAL_SRNG_SW2RXDMA_BUF1 = 161,
-	HAL_SRNG_SW2RXDMA_BUF2 = 162,
-
-	HAL_SRNG_SW2RXMON_BUF0 = 168,
-
-	HAL_SRNG_SW2TXMON_BUF0 = 176,
-
-	HAL_SRNG_RING_ID_DMAC_CMN_ID_END = 183,
-	HAL_SRNG_RING_ID_PMAC1_ID_START = 184,
-
-	HAL_SRNG_RING_ID_WMAC1_SW2RXMON_BUF0 =
-	    HAL_SRNG_RING_ID_PMAC1_ID_START,
-
+	HAL_SRNG_RING_ID_WMAC1_SW2RXDMA0_BUF = HAL_SRNG_RING_ID_LMAC1_ID_START,
+	HAL_SRNG_RING_ID_WMAC1_SW2RXDMA1_BUF,
+	HAL_SRNG_RING_ID_WMAC1_SW2RXDMA2_BUF,
+	HAL_SRNG_RING_ID_WMAC1_SW2RXDMA0_STATBUF,
+	HAL_SRNG_RING_ID_WMAC1_SW2RXDMA1_STATBUF,
 	HAL_SRNG_RING_ID_WMAC1_RXDMA2SW0,
 	HAL_SRNG_RING_ID_WMAC1_RXDMA2SW1,
-	HAL_SRNG_RING_ID_WMAC1_RXMON2SW0 =
-	    HAL_SRNG_RING_ID_WMAC1_RXDMA2SW1,
 	HAL_SRNG_RING_ID_WMAC1_SW2RXDMA1_DESC,
 	HAL_SRNG_RING_ID_RXDMA_DIR_BUF,
-	HAL_SRNG_RING_ID_WMAC1_SW2TXMON_BUF0,
-	HAL_SRNG_RING_ID_WMAC1_TXMON2SW0_BUF0,
 
-	HAL_SRNG_RING_ID_PMAC1_ID_END,
+	HAL_SRNG_RING_ID_LMAC1_ID_END = 143
 };
 
 /* SRNG registers are split into two groups R0 and R2 */
@@ -7332,21 +7022,11 @@ enum hal_srng_ring_id {
 #define HAL_SRNG_RINGS_PER_LMAC (HAL_SRNG_RING_ID_LMAC1_ID_END - \
 				 HAL_SRNG_RING_ID_LMAC1_ID_START)
 #define HAL_SRNG_NUM_LMAC_RINGS (HAL_SRNG_NUM_LMACS * HAL_SRNG_RINGS_PER_LMAC)
-
-/* TODO: number of PMACs */
-#define HAL_SRNG_NUM_PMACS	3
-#define HAL_SRNG_NUM_DMAC_RINGS						\
-	(HAL_SRNG_RING_ID_DMAC_CMN_ID_END -			\
-	HAL_SRNG_RING_ID_DMAC_CMN_ID_START)
-#define HAL_SRNG_RINGS_PER_PMAC	(HAL_SRNG_RING_ID_PMAC1_ID_END -	\
-				 HAL_SRNG_RING_ID_PMAC1_ID_START)
-#define HAL_SRNG_NUM_PMAC_RINGS	(HAL_SRNG_NUM_PMACS * HAL_SRNG_RINGS_PER_PMAC)
-#define HAL_SRNG_RING_ID_MAX					\
-	(HAL_SRNG_RING_ID_DMAC_CMN_ID_END + HAL_SRNG_NUM_PMAC_RINGS)
+#define HAL_SRNG_RING_ID_MAX    (HAL_SRNG_RING_ID_UMAC_ID_END + \
+				 HAL_SRNG_NUM_LMAC_RINGS)
 
 #define HAL_RX_MAX_BA_WINDOW	256
 
-#define ATH12K_HAL_DEFAULT_BE_BK_VI_REO_TIMEOUT_USEC	(100 * 1000)
 #define HAL_DEFAULT_REO_TIMEOUT_USEC		(40 * 1000)
 
 /**
@@ -7400,23 +7080,29 @@ enum hal_reo_cmd_status {
 #define HAL_SEQ_WCSS_UMAC_OFFSET		0x00a00000
 #define HAL_SEQ_WCSS_UMAC_REO_REG		0x00a38000
 #define HAL_SEQ_WCSS_UMAC_TCL_REG		0x00a44000
-#define HAL_SEQ_WCSS_UMAC_CE0_SRC_REG		0x01b80000
-#define HAL_SEQ_WCSS_UMAC_CE0_DST_REG		0x01b81000
-#define HAL_SEQ_WCSS_UMAC_CE1_SRC_REG		0x01b82000
-#define HAL_SEQ_WCSS_UMAC_CE1_DST_REG		0x01b83000
+#define HAL_SEQ_WCSS_UMAC_CE0_SRC_REG(sc) \
+	(sc->hw_params.regs->hal_seq_wcss_umac_ce0_src_reg)
+#define HAL_SEQ_WCSS_UMAC_CE0_DST_REG(sc) \
+	(sc->hw_params.regs->hal_seq_wcss_umac_ce0_dst_reg)
+#define HAL_SEQ_WCSS_UMAC_CE1_SRC_REG(sc) \
+	(sc->hw_params.regs->hal_seq_wcss_umac_ce1_src_reg)
+#define HAL_SEQ_WCSS_UMAC_CE1_DST_REG(sc) \
+	(sc->hw_params.regs->hal_seq_wcss_umac_ce1_dst_reg)
 #define HAL_SEQ_WCSS_UMAC_WBM_REG		0x00a34000
 
 #define HAL_CE_WFSS_CE_REG_BASE			0x01b80000
-
-#define HAL_TCL_SW_CONFIG_BANK_ADDR		0x00a4408c
+#define HAL_WLAON_REG_BASE			0x01f80000
 
 /* SW2TCL(x) R0 ring configuration address */
-#define HAL_TCL1_RING_CMN_CTRL_REG		0x00000020
-#define HAL_TCL1_RING_DSCP_TID_MAP		0x00000240
-#define HAL_TCL1_RING_BASE_LSB			0x00000900
-#define HAL_TCL1_RING_BASE_MSB			0x00000904
-#define HAL_TCL1_RING_ID(sc)			(sc->hw_params.regs->hal_tcl1_ring_id)
-#define HAL_TCL1_RING_MISC(sc) \
+#define HAL_TCL1_RING_CMN_CTRL_REG		0x00000014
+#define HAL_TCL1_RING_DSCP_TID_MAP		0x0000002c
+#define HAL_TCL1_RING_BASE_LSB(sc)		\
+	(sc->hw_params.regs->hal_tcl1_ring_base_lsb)
+#define HAL_TCL1_RING_BASE_MSB(sc)		\
+	(sc->hw_params.regs->hal_tcl1_ring_base_msb)
+#define HAL_TCL1_RING_ID(sc)			\
+	(sc->hw_params.regs->hal_tcl1_ring_id)
+#define HAL_TCL1_RING_MISC(sc)			\
 	(sc->hw_params.regs->hal_tcl1_ring_misc)
 #define HAL_TCL1_RING_TP_ADDR_LSB(sc) \
 	(sc->hw_params.regs->hal_tcl1_ring_tp_addr_lsb)
@@ -7432,77 +7118,62 @@ enum hal_reo_cmd_status {
 	(sc->hw_params.regs->hal_tcl1_ring_msi1_base_msb)
 #define HAL_TCL1_RING_MSI1_DATA(sc) \
 	(sc->hw_params.regs->hal_tcl1_ring_msi1_data)
-#define HAL_TCL2_RING_BASE_LSB			0x00000978
-#define HAL_TCL_RING_BASE_LSB(sc) \
+#define HAL_TCL2_RING_BASE_LSB(sc)		\
+	(sc->hw_params.regs->hal_tcl2_ring_base_lsb)
+#define HAL_TCL_RING_BASE_LSB(sc)		\
 	(sc->hw_params.regs->hal_tcl_ring_base_lsb)
 
 #define HAL_TCL1_RING_MSI1_BASE_LSB_OFFSET(sc)				\
-	(HAL_TCL1_RING_MSI1_BASE_LSB(sc) - HAL_TCL1_RING_BASE_LSB)
+	(HAL_TCL1_RING_MSI1_BASE_LSB(sc) - HAL_TCL1_RING_BASE_LSB(sc))
 #define HAL_TCL1_RING_MSI1_BASE_MSB_OFFSET(sc)				\
-	(HAL_TCL1_RING_MSI1_BASE_MSB(sc) - HAL_TCL1_RING_BASE_LSB)
+	(HAL_TCL1_RING_MSI1_BASE_MSB(sc) - HAL_TCL1_RING_BASE_LSB(sc))
 #define HAL_TCL1_RING_MSI1_DATA_OFFSET(sc)				\
-	(HAL_TCL1_RING_MSI1_DATA(sc) - HAL_TCL1_RING_BASE_LSB)
-#define HAL_TCL1_RING_BASE_MSB_OFFSET				\
-	(HAL_TCL1_RING_BASE_MSB - HAL_TCL1_RING_BASE_LSB)
+	(HAL_TCL1_RING_MSI1_DATA(sc) - HAL_TCL1_RING_BASE_LSB(sc))
+#define HAL_TCL1_RING_BASE_MSB_OFFSET(sc)				\
+	(HAL_TCL1_RING_BASE_MSB(sc) - HAL_TCL1_RING_BASE_LSB(sc))
 #define HAL_TCL1_RING_ID_OFFSET(sc)				\
-	(HAL_TCL1_RING_ID(sc) - HAL_TCL1_RING_BASE_LSB)
+	(HAL_TCL1_RING_ID(sc) - HAL_TCL1_RING_BASE_LSB(sc))
 #define HAL_TCL1_RING_CONSR_INT_SETUP_IX0_OFFSET(sc)			\
-	(HAL_TCL1_RING_CONSUMER_INT_SETUP_IX0(sc) - HAL_TCL1_RING_BASE_LSB)
+	(HAL_TCL1_RING_CONSUMER_INT_SETUP_IX0(sc) - HAL_TCL1_RING_BASE_LSB(sc))
 #define HAL_TCL1_RING_CONSR_INT_SETUP_IX1_OFFSET(sc) \
-		(HAL_TCL1_RING_CONSUMER_INT_SETUP_IX1(sc) - HAL_TCL1_RING_BASE_LSB)
+		(HAL_TCL1_RING_CONSUMER_INT_SETUP_IX1(sc) - \
+		HAL_TCL1_RING_BASE_LSB(sc))
 #define HAL_TCL1_RING_TP_ADDR_LSB_OFFSET(sc) \
-		(HAL_TCL1_RING_TP_ADDR_LSB(sc) - HAL_TCL1_RING_BASE_LSB)
+		(HAL_TCL1_RING_TP_ADDR_LSB(sc) - HAL_TCL1_RING_BASE_LSB(sc))
 #define HAL_TCL1_RING_TP_ADDR_MSB_OFFSET(sc) \
-		(HAL_TCL1_RING_TP_ADDR_MSB(sc) - HAL_TCL1_RING_BASE_LSB)
+		(HAL_TCL1_RING_TP_ADDR_MSB(sc) - HAL_TCL1_RING_BASE_LSB(sc))
 #define HAL_TCL1_RING_MISC_OFFSET(sc) \
-		(HAL_TCL1_RING_MISC(sc) - HAL_TCL1_RING_BASE_LSB)
+		(HAL_TCL1_RING_MISC(sc) - HAL_TCL1_RING_BASE_LSB(sc))
 
 /* SW2TCL(x) R2 ring pointers (head/tail) address */
 #define HAL_TCL1_RING_HP			0x00002000
 #define HAL_TCL1_RING_TP			0x00002004
 #define HAL_TCL2_RING_HP			0x00002008
-#define HAL_TCL_RING_HP				0x00002028
+#define HAL_TCL_RING_HP				0x00002018
 
 #define HAL_TCL1_RING_TP_OFFSET \
 		(HAL_TCL1_RING_TP - HAL_TCL1_RING_HP)
 
 /* TCL STATUS ring address */
-#define HAL_TCL_STATUS_RING_BASE_LSB(sc)	\
+#define HAL_TCL_STATUS_RING_BASE_LSB(sc) \
 	(sc->hw_params.regs->hal_tcl_status_ring_base_lsb)
-#define HAL_TCL_STATUS_RING_HP			0x00002048
-
-/* PPE2TCL1 Ring address */
-#define HAL_TCL_PPE2TCL1_RING_BASE_LSB		0x00000c48
-#define HAL_TCL_PPE2TCL1_RING_HP		0x00002038
-
-/* WBM PPE Release Ring address */
-#define HAL_WBM_PPE_RELEASE_RING_BASE_LSB(sc) \
-	(sc->hw_params.regs->hal_ppe_rel_ring_base)
-#define HAL_WBM_PPE_RELEASE_RING_HP		0x00003020
+#define HAL_TCL_STATUS_RING_HP			0x00002030
 
 /* REO2SW(x) R0 ring configuration address */
 #define HAL_REO1_GEN_ENABLE			0x00000000
-#define HAL_REO1_MISC_CTRL_ADDR(sc) \
-	(sc->hw_params.regs->hal_reo1_misc_ctrl_addr)
 #define HAL_REO1_DEST_RING_CTRL_IX_0		0x00000004
 #define HAL_REO1_DEST_RING_CTRL_IX_1		0x00000008
 #define HAL_REO1_DEST_RING_CTRL_IX_2		0x0000000c
 #define HAL_REO1_DEST_RING_CTRL_IX_3		0x00000010
-#define HAL_REO1_SW_COOKIE_CFG0(sc) \
-	(sc->hw_params.regs->hal_reo1_sw_cookie_cfg0)
-#define HAL_REO1_SW_COOKIE_CFG1(sc) \
-	(sc->hw_params.regs->hal_reo1_sw_cookie_cfg1)
-#define HAL_REO1_QDESC_LUT_BASE0(sc) \
-	(sc->hw_params.regs->hal_reo1_qdesc_lut_base0)
-#define HAL_REO1_QDESC_LUT_BASE1(sc) \
-	(sc->hw_params.regs->hal_reo1_qdesc_lut_base1)
-#define HAL_REO1_RING_BASE_LSB(sc) \
+#define HAL_REO1_MISC_CTL(sc)			\
+	(sc->hw_params.regs->hal_reo1_misc_ctl)
+#define HAL_REO1_RING_BASE_LSB(sc)		\
 	(sc->hw_params.regs->hal_reo1_ring_base_lsb)
-#define HAL_REO1_RING_BASE_MSB(sc) \
+#define HAL_REO1_RING_BASE_MSB(sc)		\
 	(sc->hw_params.regs->hal_reo1_ring_base_msb)
-#define HAL_REO1_RING_ID(sc) \
+#define HAL_REO1_RING_ID(sc)			\
 	(sc->hw_params.regs->hal_reo1_ring_id)
-#define HAL_REO1_RING_MISC(sc) \
+#define HAL_REO1_RING_MISC(sc)			\
 	(sc->hw_params.regs->hal_reo1_ring_misc)
 #define HAL_REO1_RING_HP_ADDR_LSB(sc) \
 	(sc->hw_params.regs->hal_reo1_ring_hp_addr_lsb)
@@ -7516,69 +7187,73 @@ enum hal_reo_cmd_status {
 	(sc->hw_params.regs->hal_reo1_ring_msi1_base_msb)
 #define HAL_REO1_RING_MSI1_DATA(sc) \
 	(sc->hw_params.regs->hal_reo1_ring_msi1_data)
-#define HAL_REO2_RING_BASE_LSB(sc) \
-	(sc->hw_params.regs->hal_reo2_ring_base)
+#define HAL_REO2_RING_BASE_LSB(sc)		\
+	(sc->hw_params.regs->hal_reo2_ring_base_lsb)
 #define HAL_REO1_AGING_THRESH_IX_0(sc) \
-	(sc->hw_params.regs->hal_reo1_aging_thres_ix0)
+	(sc->hw_params.regs->hal_reo1_aging_thresh_ix_0)
 #define HAL_REO1_AGING_THRESH_IX_1(sc) \
-	(sc->hw_params.regs->hal_reo1_aging_thres_ix1)
+	(sc->hw_params.regs->hal_reo1_aging_thresh_ix_1)
 #define HAL_REO1_AGING_THRESH_IX_2(sc) \
-	(sc->hw_params.regs->hal_reo1_aging_thres_ix2)
+	(sc->hw_params.regs->hal_reo1_aging_thresh_ix_2)
 #define HAL_REO1_AGING_THRESH_IX_3(sc) \
-	(sc->hw_params.regs->hal_reo1_aging_thres_ix3)
+	(sc->hw_params.regs->hal_reo1_aging_thresh_ix_3)
 
 #define HAL_REO1_RING_MSI1_BASE_LSB_OFFSET(sc) \
-	(HAL_REO1_RING_MSI1_BASE_LSB(sc) - HAL_REO1_RING_BASE_LSB(sc))
+		(HAL_REO1_RING_MSI1_BASE_LSB(sc) - HAL_REO1_RING_BASE_LSB(sc))
 #define HAL_REO1_RING_MSI1_BASE_MSB_OFFSET(sc) \
-	(HAL_REO1_RING_MSI1_BASE_MSB(sc) - HAL_REO1_RING_BASE_LSB(sc))
+		(HAL_REO1_RING_MSI1_BASE_MSB(sc) - HAL_REO1_RING_BASE_LSB(sc))
 #define HAL_REO1_RING_MSI1_DATA_OFFSET(sc) \
-	(HAL_REO1_RING_MSI1_DATA(sc) - HAL_REO1_RING_BASE_LSB(sc))
+		(HAL_REO1_RING_MSI1_DATA(sc) - HAL_REO1_RING_BASE_LSB(sc))
 #define HAL_REO1_RING_BASE_MSB_OFFSET(sc) \
-	(HAL_REO1_RING_BASE_MSB(sc) - HAL_REO1_RING_BASE_LSB(sc))
-#define HAL_REO1_RING_ID_OFFSET(sc) \
-	(HAL_REO1_RING_ID(sc) - HAL_REO1_RING_BASE_LSB(sc))
+		(HAL_REO1_RING_BASE_MSB(sc) - HAL_REO1_RING_BASE_LSB(sc))
+#define HAL_REO1_RING_ID_OFFSET(sc) (HAL_REO1_RING_ID(sc) - \
+					HAL_REO1_RING_BASE_LSB(sc))
 #define HAL_REO1_RING_PRODUCER_INT_SETUP_OFFSET(sc) \
-	(HAL_REO1_RING_PRODUCER_INT_SETUP(sc) - HAL_REO1_RING_BASE_LSB(sc))
+		(HAL_REO1_RING_PRODUCER_INT_SETUP(sc) - \
+		HAL_REO1_RING_BASE_LSB(sc))
 #define HAL_REO1_RING_HP_ADDR_LSB_OFFSET(sc) \
-	(HAL_REO1_RING_HP_ADDR_LSB(sc) - HAL_REO1_RING_BASE_LSB(sc))
+		(HAL_REO1_RING_HP_ADDR_LSB(sc) - HAL_REO1_RING_BASE_LSB(sc))
 #define HAL_REO1_RING_HP_ADDR_MSB_OFFSET(sc) \
-	(HAL_REO1_RING_HP_ADDR_MSB(sc) - HAL_REO1_RING_BASE_LSB(sc))
+		(HAL_REO1_RING_HP_ADDR_MSB(sc) - HAL_REO1_RING_BASE_LSB(sc))
 #define HAL_REO1_RING_MISC_OFFSET(sc) \
 	(HAL_REO1_RING_MISC(sc) - HAL_REO1_RING_BASE_LSB(sc))
 
 /* REO2SW(x) R2 ring pointers (head/tail) address */
-#define HAL_REO1_RING_HP			0x00003048
-#define HAL_REO1_RING_TP			0x0000304c
-#define HAL_REO2_RING_HP			0x00003050
+#define HAL_REO1_RING_HP(sc)			\
+	(sc->hw_params.regs->hal_reo1_ring_hp)
+#define HAL_REO1_RING_TP(sc)			\
+	(sc->hw_params.regs->hal_reo1_ring_tp)
+#define HAL_REO2_RING_HP(sc)			\
+	(sc->hw_params.regs->hal_reo2_ring_hp)
 
-#define HAL_REO1_RING_TP_OFFSET			(HAL_REO1_RING_TP - HAL_REO1_RING_HP)
+#define HAL_REO1_RING_TP_OFFSET(sc)	\
+	(HAL_REO1_RING_TP(sc) - HAL_REO1_RING_HP(sc))
 
-/* REO2SW0 ring configuration address */
-#define HAL_REO_SW0_RING_BASE_LSB(sc)		\
-	((sc)->hw_params.regs->hal_reo2_sw0_ring_base)
+/* REO2TCL R0 ring configuration address */
+#define HAL_REO_TCL_RING_BASE_LSB(sc) \
+	(sc->hw_params.regs->hal_reo_tcl_ring_base_lsb)
 
-/* REO2SW0 R2 ring pointer (head/tail) address */
-#define HAL_REO_SW0_RING_HP			0x00003088
+/* REO2TCL R2 ring pointer (head/tail) address */
+#define HAL_REO_TCL_RING_HP(sc)			\
+	(sc->hw_params.regs->hal_reo_tcl_ring_hp)
 
 /* REO CMD R0 address */
 #define HAL_REO_CMD_RING_BASE_LSB(sc) \
-	(sc->hw_params.regs->hal_reo_cmd_ring_base)
+	(sc->hw_params.regs->hal_reo_cmd_ring_base_lsb)
 
 /* REO CMD R2 address */
-#define HAL_REO_CMD_HP				0x00003020
+#define HAL_REO_CMD_HP(sc)			\
+	(sc->hw_params.regs->hal_reo_cmd_ring_hp)
 
 /* SW2REO R0 address */
 #define HAL_SW2REO_RING_BASE_LSB(sc) \
-	(sc->hw_params.regs->hal_sw2reo_ring_base)
-#define HAL_SW2REO1_RING_BASE_LSB(sc) \
-	(sc->hw_params.regs->hal_sw2reo1_ring_base)
+	(sc->hw_params.regs->hal_sw2reo_ring_base_lsb)
 
 /* SW2REO R2 address */
-#define HAL_SW2REO_RING_HP			0x00003028
-#define HAL_SW2REO1_RING_HP			0x00003030
+#define HAL_SW2REO_RING_HP(sc)			\
+	(sc->hw_params.regs->hal_sw2reo_ring_hp)
 
 /* CE ring R0 address */
-#define HAL_CE_SRC_RING_BASE_LSB		0x00000000
 #define HAL_CE_DST_RING_BASE_LSB		0x00000000
 #define HAL_CE_DST_STATUS_RING_BASE_LSB		0x00000058
 #define HAL_CE_DST_RING_CTRL			0x000000b0
@@ -7589,83 +7264,49 @@ enum hal_reo_cmd_status {
 
 /* REO status address */
 #define HAL_REO_STATUS_RING_BASE_LSB(sc) \
-	(sc->hw_params.regs->hal_reo_status_ring_base)
-#define HAL_REO_STATUS_HP			0x000030a8
+	(sc->hw_params.regs->hal_reo_status_ring_base_lsb)
+#define HAL_REO_STATUS_HP(sc)			\
+	(sc->hw_params.regs->hal_reo_status_hp)
 
 /* WBM Idle R0 address */
-#define HAL_WBM_IDLE_LINK_RING_BASE_LSB(sc) \
-	(sc->hw_params.regs->hal_wbm_idle_ring_base_lsb)
-#define HAL_WBM_IDLE_LINK_RING_MISC_ADDR(sc) \
-	(sc->hw_params.regs->hal_wbm_idle_ring_misc_addr)
-#define HAL_WBM_R0_IDLE_LIST_CONTROL_ADDR(sc) \
-	(sc->hw_params.regs->hal_wbm_r0_idle_list_cntl_addr)
-#define HAL_WBM_R0_IDLE_LIST_SIZE_ADDR(sc) \
-	(sc->hw_params.regs->hal_wbm_r0_idle_list_size_addr)
-#define HAL_WBM_SCATTERED_RING_BASE_LSB(sc) \
-	(sc->hw_params.regs->hal_wbm_scattered_ring_base_lsb)
-#define HAL_WBM_SCATTERED_RING_BASE_MSB(sc) \
-	(sc->hw_params.regs->hal_wbm_scattered_ring_base_msb)
-#define HAL_WBM_SCATTERED_DESC_PTR_HEAD_INFO_IX0(sc) \
-	(sc->hw_params.regs->hal_wbm_scattered_desc_head_info_ix0)
-#define HAL_WBM_SCATTERED_DESC_PTR_HEAD_INFO_IX1(sc) \
-	(sc->hw_params.regs->hal_wbm_scattered_desc_head_info_ix1)
-#define HAL_WBM_SCATTERED_DESC_PTR_TAIL_INFO_IX0(sc) \
-	(sc->hw_params.regs->hal_wbm_scattered_desc_tail_info_ix0)
-#define HAL_WBM_SCATTERED_DESC_PTR_TAIL_INFO_IX1(sc) \
-	(sc->hw_params.regs->hal_wbm_scattered_desc_tail_info_ix1)
-#define HAL_WBM_SCATTERED_DESC_PTR_HP_ADDR(sc) \
-	(sc->hw_params.regs->hal_wbm_scattered_desc_ptr_hp_addr)
+#define HAL_WBM_IDLE_LINK_RING_BASE_LSB(x) \
+		(sc->hw_params.regs->hal_wbm_idle_link_ring_base_lsb)
+#define HAL_WBM_IDLE_LINK_RING_MISC_ADDR(x) \
+		(sc->hw_params.regs->hal_wbm_idle_link_ring_misc)
+#define HAL_WBM_R0_IDLE_LIST_CONTROL_ADDR	0x00000048
+#define HAL_WBM_R0_IDLE_LIST_SIZE_ADDR		0x0000004c
+#define HAL_WBM_SCATTERED_RING_BASE_LSB		0x00000058
+#define HAL_WBM_SCATTERED_RING_BASE_MSB		0x0000005c
+#define HAL_WBM_SCATTERED_DESC_PTR_HEAD_INFO_IX0 0x00000068
+#define HAL_WBM_SCATTERED_DESC_PTR_HEAD_INFO_IX1 0x0000006c
+#define HAL_WBM_SCATTERED_DESC_PTR_TAIL_INFO_IX0 0x00000078
+#define HAL_WBM_SCATTERED_DESC_PTR_TAIL_INFO_IX1 0x0000007c
+#define HAL_WBM_SCATTERED_DESC_PTR_HP_ADDR	 0x00000084
 
 /* WBM Idle R2 address */
-#define HAL_WBM_IDLE_LINK_RING_HP		0x000030b8
+#define HAL_WBM_IDLE_LINK_RING_HP		0x000030b0
 
 /* SW2WBM R0 release address */
-#define HAL_WBM_SW_RELEASE_RING_BASE_LSB(sc) \
-	(sc->hw_params.regs->hal_wbm_sw_release_ring_base_lsb)
-#define HAL_WBM_SW1_RELEASE_RING_BASE_LSB(sc) \
-	(sc->hw_params.regs->hal_wbm_sw1_release_ring_base_lsb)
+#define HAL_WBM_RELEASE_RING_BASE_LSB(x) \
+		(sc->hw_params.regs->hal_wbm_release_ring_base_lsb)
 
 /* SW2WBM R2 release address */
-#define HAL_WBM_SW_RELEASE_RING_HP		0x00003010
-#define HAL_WBM_SW1_RELEASE_RING_HP		0x00003018
+#define HAL_WBM_RELEASE_RING_HP			0x00003018
 
 /* WBM2SW R0 release address */
-#define HAL_WBM0_RELEASE_RING_BASE_LSB(sc)	\
-	(sc->hw_params.regs->hal_wbm0_release_ring_base_lsb)
-
-#define HAL_WBM1_RELEASE_RING_BASE_LSB(sc)	\
-	(sc->hw_params.regs->hal_wbm1_release_ring_base_lsb)
+#define HAL_WBM0_RELEASE_RING_BASE_LSB(x) \
+		(sc->hw_params.regs->hal_wbm0_release_ring_base_lsb)
+#define HAL_WBM1_RELEASE_RING_BASE_LSB(x) \
+		(sc->hw_params.regs->hal_wbm1_release_ring_base_lsb)
 
 /* WBM2SW R2 release address */
-#define HAL_WBM0_RELEASE_RING_HP		0x000030c8
-#define HAL_WBM1_RELEASE_RING_HP		0x000030d0
-
-/* WBM cookie config address and mask */
-#define HAL_WBM_SW_COOKIE_CFG0			0x00000040
-#define HAL_WBM_SW_COOKIE_CFG1			0x00000044
-#define HAL_WBM_SW_COOKIE_CFG2			0x00000090
-#define HAL_WBM_SW_COOKIE_CONVERT_CFG		0x00000094
-
-#define HAL_WBM_SW_COOKIE_CFG_CMEM_BASE_ADDR_MSB	GENMASK(7, 0)
-#define HAL_WBM_SW_COOKIE_CFG_COOKIE_PPT_MSB		GENMASK(12, 8)
-#define HAL_WBM_SW_COOKIE_CFG_COOKIE_SPT_MSB		GENMASK(17, 13)
-#define HAL_WBM_SW_COOKIE_CFG_ALIGN			BIT(18)
-#define HAL_WBM_SW_COOKIE_CFG_RELEASE_PATH_EN		BIT(0)
-#define HAL_WBM_SW_COOKIE_CFG_ERR_PATH_EN		BIT(1)
-#define HAL_WBM_SW_COOKIE_CFG_CONV_IND_EN		BIT(3)
-
-#define HAL_WBM_SW_COOKIE_CONV_CFG_WBM2SW0_EN		BIT(1)
-#define HAL_WBM_SW_COOKIE_CONV_CFG_WBM2SW1_EN		BIT(2)
-#define HAL_WBM_SW_COOKIE_CONV_CFG_WBM2SW2_EN		BIT(3)
-#define HAL_WBM_SW_COOKIE_CONV_CFG_WBM2SW3_EN		BIT(4)
-#define HAL_WBM_SW_COOKIE_CONV_CFG_WBM2SW4_EN		BIT(5)
-#define HAL_WBM_SW_COOKIE_CONV_CFG_GLOBAL_EN		BIT(8)
+#define HAL_WBM0_RELEASE_RING_HP		0x000030c0
+#define HAL_WBM1_RELEASE_RING_HP		0x000030c8
 
 /* TCL ring field mask and offset */
 #define HAL_TCL1_RING_BASE_MSB_RING_SIZE		GENMASK(27, 8)
 #define HAL_TCL1_RING_BASE_MSB_RING_BASE_ADDR_MSB	GENMASK(7, 0)
 #define HAL_TCL1_RING_ID_ENTRY_SIZE			GENMASK(7, 0)
-#define HAL_TCL1_RING_MISC_MSI_RING_ID_DISABLE		BIT(0)
 #define HAL_TCL1_RING_MISC_MSI_LOOPCNT_DISABLE		BIT(1)
 #define HAL_TCL1_RING_MISC_MSI_SWAP			BIT(3)
 #define HAL_TCL1_RING_MISC_HOST_FW_SWAP			BIT(4)
@@ -7676,7 +7317,7 @@ enum hal_reo_cmd_status {
 #define HAL_TCL1_RING_CONSR_INT_SETUP_IX1_LOW_THOLD	GENMASK(15, 0)
 #define HAL_TCL1_RING_MSI1_BASE_MSB_MSI1_ENABLE		BIT(8)
 #define HAL_TCL1_RING_MSI1_BASE_MSB_ADDR		GENMASK(7, 0)
-#define HAL_TCL1_RING_CMN_CTRL_DSCP_TID_MAP_PROG_EN	BIT(23)
+#define HAL_TCL1_RING_CMN_CTRL_DSCP_TID_MAP_PROG_EN	BIT(17)
 #define HAL_TCL1_RING_FIELD_DSCP_TID_MAP		GENMASK(31, 0)
 #define HAL_TCL1_RING_FIELD_DSCP_TID_MAP0		GENMASK(2, 0)
 #define HAL_TCL1_RING_FIELD_DSCP_TID_MAP1		GENMASK(5, 3)
@@ -7700,16 +7341,10 @@ enum hal_reo_cmd_status {
 #define HAL_REO1_RING_PRDR_INT_SETUP_BATCH_COUNTER_THOLD GENMASK(14, 0)
 #define HAL_REO1_RING_MSI1_BASE_MSB_MSI1_ENABLE		BIT(8)
 #define HAL_REO1_RING_MSI1_BASE_MSB_ADDR		GENMASK(7, 0)
-#define HAL_REO1_MISC_CTL_FRAG_DST_RING			GENMASK(20, 17)
-#define HAL_REO1_MISC_CTL_BAR_DST_RING			GENMASK(24, 21)
+#define HAL_REO1_GEN_ENABLE_FRAG_DST_RING		GENMASK(25, 23)
 #define HAL_REO1_GEN_ENABLE_AGING_LIST_ENABLE		BIT(2)
 #define HAL_REO1_GEN_ENABLE_AGING_FLUSH_ENABLE		BIT(3)
-#define HAL_REO1_SW_COOKIE_CFG_CMEM_BASE_ADDR_MSB	GENMASK(7, 0)
-#define HAL_REO1_SW_COOKIE_CFG_COOKIE_PPT_MSB		GENMASK(12, 8)
-#define HAL_REO1_SW_COOKIE_CFG_COOKIE_SPT_MSB		GENMASK(17, 13)
-#define HAL_REO1_SW_COOKIE_CFG_ALIGN			BIT(18)
-#define HAL_REO1_SW_COOKIE_CFG_ENABLE			BIT(19)
-#define HAL_REO1_SW_COOKIE_CFG_GLOBAL_ENABLE		BIT(20)
+#define HAL_REO1_MISC_CTL_FRAGMENT_DST_RING		GENMASK(20, 17)
 
 /* CE ring bit field mask and shift */
 #define HAL_CE_DST_R0_DEST_CTRL_MAX_LEN			GENMASK(15, 0)
@@ -7728,13 +7363,10 @@ enum hal_reo_cmd_status {
 #define HAL_WBM_SCATTERED_DESC_HEAD_P_OFFSET_IX1	GENMASK(20, 8)
 #define HAL_WBM_SCATTERED_DESC_TAIL_P_OFFSET_IX1	GENMASK(20, 8)
 
-#define HAL_WBM_IDLE_LINK_RING_MISC_SRNG_ENABLE		BIT(6)
-#define HAL_WBM_IDLE_LINK_RING_MISC_RIND_ID_DISABLE	BIT(0)
-
 #define BASE_ADDR_MATCH_TAG_VAL 0x5
 
 #define HAL_REO_REO2SW1_RING_BASE_MSB_RING_SIZE		0x000fffff
-#define HAL_REO_REO2SW0_RING_BASE_MSB_RING_SIZE		0x000fffff
+#define HAL_REO_REO2TCL_RING_BASE_MSB_RING_SIZE		0x000fffff
 #define HAL_REO_SW2REO_RING_BASE_MSB_RING_SIZE		0x0000ffff
 #define HAL_REO_CMD_RING_BASE_MSB_RING_SIZE		0x0000ffff
 #define HAL_REO_STATUS_RING_BASE_MSB_RING_SIZE		0x0000ffff
@@ -7744,27 +7376,27 @@ enum hal_reo_cmd_status {
 #define HAL_CE_SRC_RING_BASE_MSB_RING_SIZE		0x0000ffff
 #define HAL_CE_DST_RING_BASE_MSB_RING_SIZE		0x0000ffff
 #define HAL_CE_DST_STATUS_RING_BASE_MSB_RING_SIZE	0x0000ffff
-#define HAL_WBM_IDLE_LINK_RING_BASE_MSB_RING_SIZE	0x000fffff
+#define HAL_WBM_IDLE_LINK_RING_BASE_MSB_RING_SIZE	0x0000ffff
 #define HAL_SW2WBM_RELEASE_RING_BASE_MSB_RING_SIZE	0x0000ffff
 #define HAL_WBM2SW_RELEASE_RING_BASE_MSB_RING_SIZE	0x000fffff
 #define HAL_RXDMA_RING_MAX_SIZE				0x0000ffff
-#define HAL_RXDMA_RING_MAX_SIZE_BE			0x000fffff
-#define HAL_WBM2PPE_RELEASE_RING_BASE_MSB_RING_SIZE	0x000fffff
 
-#define HAL_WBM2SW_REL_ERR_RING_NUM 3
+/* IPQ5018 ce registers */
+#define HAL_IPQ5018_CE_WFSS_REG_BASE		0x08400000
+#define HAL_IPQ5018_CE_SIZE			0x200000
 
 #define BUFFER_ADDR_INFO0_ADDR         GENMASK(31, 0)
 
 #define BUFFER_ADDR_INFO1_ADDR         GENMASK(7, 0)
-#define BUFFER_ADDR_INFO1_RET_BUF_MGR  GENMASK(11, 8)
-#define BUFFER_ADDR_INFO1_SW_COOKIE    GENMASK(31, 12)
+#define BUFFER_ADDR_INFO1_RET_BUF_MGR  GENMASK(10, 8)
+#define BUFFER_ADDR_INFO1_SW_COOKIE    GENMASK(31, 11)
 
-struct ath12k_buffer_addr {
+struct ath11k_buffer_addr {
 	uint32_t info0;
 	uint32_t info1;
 } __packed;
 
-/* ath12k_buffer_addr
+/* ath11k_buffer_addr
  *
  * info0
  *		Address (lower 32 bits) of the msdu buffer or msdu extension
@@ -7947,7 +7579,7 @@ enum hal_tlv_tag {
 	HAL_MPDU_INFO                          = 150 /* 0x96 */,
 	HAL_PDG_USER_SETUP                     = 151 /* 0x97 */,
 	HAL_TX_11AH_SETUP                      = 152 /* 0x98 */,
-	HAL_REO_UPDATE_RX_REO_QUEUE_STATUS     = 172 /* 0xac */,
+	HAL_REO_UPDATE_RX_REO_QUEUE_STATUS     = 153 /* 0x99 */,
 	HAL_TX_PEER_ENTRY                      = 154 /* 0x9a */,
 	HAL_TX_RAW_OR_NATIVE_FRAME_SETUP       = 155 /* 0x9b */,
 	HAL_EXAMPLE_STRUCT_NAME                = 156 /* 0x9c */,
@@ -8100,15 +7732,15 @@ enum hal_tlv_tag {
 	HAL_NO_ACK_REPORT                      = 303 /* 0x12f */,
 	HAL_ACK_REPORT                         = 304 /* 0x130 */,
 	HAL_UNIFORM_REO_CMD_HEADER             = 305 /* 0x131 */,
-	HAL_REO_GET_QUEUE_STATS                = 281 /* 0x119 */,
-	HAL_REO_FLUSH_QUEUE                    = 282 /* 0x11a */,
-	HAL_REO_FLUSH_CACHE                    = 283 /* 0x11b */,
-	HAL_REO_UNBLOCK_CACHE                  = 284 /* 0x11c */,
+	HAL_REO_GET_QUEUE_STATS                = 306 /* 0x132 */,
+	HAL_REO_FLUSH_QUEUE                    = 307 /* 0x133 */,
+	HAL_REO_FLUSH_CACHE                    = 308 /* 0x134 */,
+	HAL_REO_UNBLOCK_CACHE                  = 309 /* 0x135 */,
 	HAL_UNIFORM_REO_STATUS_HEADER          = 310 /* 0x136 */,
-	HAL_REO_GET_QUEUE_STATS_STATUS         = 285 /* 0x11d */,
-	HAL_REO_FLUSH_QUEUE_STATUS             = 286 /* 0x11e */,
-	HAL_REO_FLUSH_CACHE_STATUS             = 287 /* 0x11f */,
-	HAL_REO_UNBLOCK_CACHE_STATUS           = 288 /* 0x120 */,
+	HAL_REO_GET_QUEUE_STATS_STATUS         = 311 /* 0x137 */,
+	HAL_REO_FLUSH_QUEUE_STATUS             = 312 /* 0x138 */,
+	HAL_REO_FLUSH_CACHE_STATUS             = 313 /* 0x139 */,
+	HAL_REO_UNBLOCK_CACHE_STATUS           = 314 /* 0x13a */,
 	HAL_TQM_FLUSH_CACHE                    = 315 /* 0x13b */,
 	HAL_TQM_UNBLOCK_CACHE                  = 316 /* 0x13c */,
 	HAL_TQM_FLUSH_CACHE_STATUS             = 317 /* 0x13d */,
@@ -8135,11 +7767,11 @@ enum hal_tlv_tag {
 	HAL_TQM_SYNC_CMD_STATUS                = 338 /* 0x152 */,
 	HAL_TQM_THRESHOLD_DROP_NOTIFICATION_STATUS = 339 /* 0x153 */,
 	HAL_TQM_DESCRIPTOR_THRESHOLD_REACHED_STATUS = 340 /* 0x154 */,
-	HAL_REO_FLUSH_TIMEOUT_LIST             = 305 /* 0x131 */,
-	HAL_REO_FLUSH_TIMEOUT_LIST_STATUS      = 306 /* 0x132 */,
+	HAL_REO_FLUSH_TIMEOUT_LIST             = 341 /* 0x155 */,
+	HAL_REO_FLUSH_TIMEOUT_LIST_STATUS      = 342 /* 0x156 */,
 	HAL_REO_TO_PPE_RING                    = 343 /* 0x157 */,
 	HAL_RX_MPDU_INFO                       = 344 /* 0x158 */,
-	HAL_REO_DESCRIPTOR_THRESHOLD_REACHED_STATUS = 307 /* 0x133 */,
+	HAL_REO_DESCRIPTOR_THRESHOLD_REACHED_STATUS = 345 /* 0x159 */,
 	HAL_SCHEDULER_RX_SIFS_RESPONSE_TRIGGER_STATUS = 346 /* 0x15a */,
 	HAL_EXAMPLE_USER_TLV_32_NAME           = 347 /* 0x15b */,
 	HAL_RX_PPDU_START_USER_INFO            = 348 /* 0x15c */,
@@ -8213,7 +7845,7 @@ enum hal_tlv_tag {
 	HAL_TQM_UPDATE_TX_MPDU_QUEUE_HEAD      = 416 /* 0x1a0 */,
 	HAL_TQM_UPDATE_TX_MSDU_FLOW_STATUS     = 417 /* 0x1a1 */,
 	HAL_TQM_UPDATE_TX_MPDU_QUEUE_HEAD_STATUS = 418 /* 0x1a2 */,
-	HAL_REO_UPDATE_RX_REO_QUEUE            = 339 /* 0x153 */,
+	HAL_REO_UPDATE_RX_REO_QUEUE            = 419 /* 0x1a3 */,
 	HAL_CE_DST_DESC			       = 420 /* 0x1a4 */,
 	HAL_TLV_BASE                           = 511 /* 0x1ff */,
 };
@@ -8226,14 +7858,6 @@ enum hal_tlv_tag {
 
 struct hal_tlv_hdr {
 	uint32_t tl;
-	uint8_t value[];
-} __packed;
-
-#define HAL_TLV_64_HDR_TAG	GENMASK(9, 1)
-#define HAL_TLV_64_HDR_LEN	GENMASK(21, 10)
-
-struct hal_tlv_64_hdr {
-	uint64_t tl;
 	uint8_t value[];
 } __packed;
 
@@ -8341,6 +7965,7 @@ enum hal_rx_msdu_desc_reo_dest_ind {
 
 struct rx_msdu_desc {
 	uint32_t info0;
+	uint32_t rsvd0;
 } __packed;
 
 /* rx_msdu_desc
@@ -8399,88 +8024,6 @@ struct rx_msdu_desc {
  *		to the expiration of search timer for this MSDU.
  */
 
-struct ath12k_rx_msdu_desc {
-	uint32_t info0;
-} __packed;
-
-/* rx_msdu_desc
- *
- * first_msdu_in_mpdu
- *		Indicates first msdu in mpdu.
- *
- * last_msdu_in_mpdu
- *		Indicates last msdu in mpdu. This flag can be true only when
- *		'Msdu_continuation' set to 0. This implies that when an msdu
- *		is spread out over multiple buffers and thus msdu_continuation
- *		is set, only for the very last buffer of the msdu, can the
- *		'last_msdu_in_mpdu' be set.
- *
- *		When both first_msdu_in_mpdu and last_msdu_in_mpdu are set,
- *		the MPDU that this MSDU belongs to only contains a single MSDU.
- *
- * msdu_continuation
- *		When set, this MSDU buffer was not able to hold the entire MSDU.
- *		The next buffer will therefore contain additional information
- *		related to this MSDU.
- *
- * msdu_length
- *		Field is only valid in combination with the 'first_msdu_in_mpdu'
- *		being set. Full MSDU length in bytes after decapsulation. This
- *		field is still valid for MPDU frames without A-MSDU. It still
- *		represents MSDU length after decapsulation Or in case of RAW
- *		MPDUs, it indicates the length of the entire MPDU (without FCS
- *		field).
- *
- * msdu_drop
- *		Indicates that REO shall drop this MSDU and not forward it to
- *		any other ring.
- *
- * valid_sa
- *		Indicates OLE found a valid SA entry for this MSDU.
- *
- * valid_da
- *		When set, OLE found a valid DA entry for this MSDU.
- *
- * da_mcbc
- *		Field Only valid if valid_da is set. Indicates the DA address
- *		is a Multicast or Broadcast address for this MSDU.
- *
- * l3_header_padding_msb
- *		Passed on from 'RX_MSDU_END' TLV (only the MSB is reported as
- *		the LSB is always zero). Number of bytes padded to make sure
- *		that the L3 header will always start of a Dword boundary
- *
- * tcp_udp_checksum_fail
- *		Passed on from 'RX_ATTENTION' TLV
- *		Indicates that the computed checksum did not match the checksum
- *		in the TCP/UDP header.
- *
- * ip_checksum_fail
- *		Passed on from 'RX_ATTENTION' TLV
- *		Indicates that the computed checksum did not match the checksum
- *		in the IP header.
- *
- * from_DS
- *		Set if the 'from DS' bit is set in the frame control.
- *
- * to_DS
- *		Set if the 'to DS' bit is set in the frame control.
- *
- * intra_bss
- *		This packet needs intra-BSS routing by SW as the 'vdev_id'
- *		for the destination is the same as the 'vdev_id' that this
- *		MSDU was got in.
- *
- * dest_chip_id
- *		If intra_bss is set, copied by RXOLE/RXDMA from 'ADDR_SEARCH_ENTRY'
- *		to support intra-BSS routing with multi-chip multi-link operation.
- *		This indicates into which chip's TCL the packet should be queued.
- *
- * decap_format
- *		Indicates the format after decapsulation:
- */
-
-
 enum hal_reo_dest_ring_buffer_type {
 	HAL_REO_DEST_RING_BUFFER_TYPE_MSDU,
 	HAL_REO_DEST_RING_BUFFER_TYPE_LINK_DESC,
@@ -8510,21 +8053,33 @@ enum hal_reo_dest_ring_error_code {
 	HAL_REO_DEST_RING_ERROR_CODE_MAX,
 };
 
-/* wifi7 / WCN7850 REO destination ring info0 */
-#define HAL_REO_DEST_RING_INFO0_PUSH_REASON		GENMASK(2, 1)
-#define HAL_REO_DEST_RING_INFO0_ERROR_CODE		GENMASK(7, 3)
-#define HAL_REO_DEST_RING_INFO0_BUFFER_TYPE		BIT(0)
-#define HAL_REO_DEST_RING_INFO0_SRC_LINK_ID		GENMASK(15, 13)
-#define HAL_REO_DEST_RING_INFO0_RING_ID			GENMASK(27, 20)
-#define HAL_REO_DEST_RING_INFO0_LOOPING_COUNT		GENMASK(31, 28)
+#define HAL_REO_DEST_RING_INFO0_QUEUE_ADDR_HI		GENMASK(7, 0)
+#define HAL_REO_DEST_RING_INFO0_BUFFER_TYPE		(1 << 8)
+#define HAL_REO_DEST_RING_INFO0_PUSH_REASON		GENMASK(10, 9)
+#define HAL_REO_DEST_RING_INFO0_ERROR_CODE		GENMASK(15, 11)
+#define HAL_REO_DEST_RING_INFO0_RX_QUEUE_NUM		GENMASK(31, 16)
+
+#define HAL_REO_DEST_RING_INFO1_REORDER_INFO_VALID	(1 << 0)
+#define HAL_REO_DEST_RING_INFO1_REORDER_OPCODE		GENMASK(4, 1)
+#define HAL_REO_DEST_RING_INFO1_REORDER_SLOT_IDX	GENMASK(12, 5)
+
+#define HAL_REO_DEST_RING_INFO2_RING_ID			GENMASK(27, 20)
+#define HAL_REO_DEST_RING_INFO2_LOOPING_COUNT		GENMASK(31, 28)
 
 struct hal_reo_dest_ring {
-	struct ath12k_buffer_addr buf_addr_info;
+	struct ath11k_buffer_addr buf_addr_info;
 	struct rx_mpdu_desc rx_mpdu_info;
 	struct rx_msdu_desc rx_msdu_info;
-	uint32_t buf_va_lo;
-	uint32_t buf_va_hi;
+	uint32_t queue_addr_lo;
 	uint32_t info0; /* %HAL_REO_DEST_RING_INFO0_ */
+	uint32_t info1; /* %HAL_REO_DEST_RING_INFO1_ */
+	uint32_t rsvd0;
+	uint32_t rsvd1;
+	uint32_t rsvd2;
+	uint32_t rsvd3;
+	uint32_t rsvd4;
+	uint32_t rsvd5;
+	uint32_t info2; /* %HAL_REO_DEST_RING_INFO2_ */
 } __packed;
 
 /* hal_reo_dest_ring
@@ -8588,87 +8143,6 @@ struct hal_reo_dest_ring {
  *		this ring has looped around the ring.
  */
 
-struct ath12k_hal_reo_dest_ring {
-	struct ath12k_buffer_addr buf_addr_info;
-	struct rx_mpdu_desc rx_mpdu_info;
-	struct ath12k_rx_msdu_desc rx_msdu_info;
-	uint32_t buf_va_lo;
-	uint32_t buf_va_hi;
-	uint32_t info0; /* %HAL_REO_DEST_RING_INFO0_ */
-} __packed;
-
-/* hal_reo_dest_ring
- *
- *		Producer: RXDMA
- *		Consumer: REO/SW/FW
- *
- * buf_addr_info
- *		Details of the physical address of a buffer or MSDU
- *		link descriptor.
- *
- * rx_mpdu_info
- *		General information related to the MPDU that is passed
- *		on from REO entrance ring to the REO destination ring.
- *
- * rx_msdu_info
- *		General information related to the MSDU that is passed
- *		on from RXDMA all the way to the REO destination ring.
- *
- * buf_va_lo
- *		Field only valid if Reo_dest_buffer_type is set to
- *              MSDU_buf_address.
- *		Lower 32 bits of the 64-bit virtual address corresponding
- *		to Buf_or_link_desc_addr_info
- *
- * buf_va_hi
- *		Address (upper 32 bits) of the REO queue descriptor.
- *		Upper 32 bits of the 64-bit virtual address corresponding
- *		to Buf_or_link_desc_addr_info
- *
- * buffer_type
- *		Indicates the type of address provided in the buf_addr_info.
- *		Values are defined in enum %HAL_REO_DEST_RING_BUFFER_TYPE_.
- *
- * push_reason
- *		Reason for pushing this frame to this exit ring. Values are
- *		defined in enum %HAL_REO_DEST_RING_PUSH_REASON_.
- *
- * error_code
- *		Valid only when 'push_reason' is set. All error codes are
- *		defined in enum %HAL_REO_DEST_RING_ERROR_CODE_.
- *
- * captured_msdu_data_size
- *		The number of following REO_DESTINATION STRUCTs that have
- *		been replaced with msdu_data extracted from the msdu_buffer
- *		and copied into the ring for easy FW/SW access.
- *
- * sw_exception
- *		This field has the same setting as the SW_exception field
- *		in the corresponding REO_entrance_ring descriptor.
- *		When set, the REO entrance descriptor is generated by FW,
- *		and the MPDU was processed in the following way:
- *		- NO re-order function is needed.
- *		- MPDU delinking is determined by the setting of Entrance
- *		  ring field: SW_exception_mpdu_delink
- *		- Destination ring selection is based on the setting of
- *		  the Entrance ring field SW_exception_destination _ring_valid
- *
- * src_link_id
- *		Set to the link ID of the PMAC that received the frame
- *
- * signature
- *		Set to value 0x8 when msdu capture mode is enabled for this ring
- *
- * ring_id
- *		The buffer pointer ring id.
- *		0 - Idle ring
- *		1 - N refers to other rings.
- *
- * looping_count
- *		Indicates the number of times the producer of entries into
- *		this ring has looped around the ring.
- */
-
 enum hal_reo_entr_rxdma_ecode {
 	HAL_REO_ENTR_RING_RXDMA_ECODE_OVERFLOW_ERR,
 	HAL_REO_ENTR_RING_RXDMA_ECODE_MPDU_LEN_ERR,
@@ -8696,12 +8170,13 @@ enum hal_reo_entr_rxdma_ecode {
 #define HAL_REO_ENTR_RING_INFO1_RXDMA_ERROR_CODE	GENMASK(6, 2)
 
 struct hal_reo_entrance_ring {
-	struct ath12k_buffer_addr buf_addr_info;
+	struct ath11k_buffer_addr buf_addr_info;
 	struct rx_mpdu_desc rx_mpdu_info;
 	uint32_t queue_addr_lo;
 	uint32_t info0; /* %HAL_REO_ENTR_RING_INFO0_ */
 	uint32_t info1; /* %HAL_REO_ENTR_RING_INFO1_ */
 	uint32_t info2; /* %HAL_REO_DEST_RING_INFO2_ */
+
 } __packed;
 
 /* hal_reo_entrance_ring
@@ -8774,9 +8249,9 @@ struct hal_reo_entrance_ring {
 #define HAL_SW_MON_RING_INFO1_LOOPING_COUNT	GENMASK(31, 28)
 
 struct hal_sw_monitor_ring {
-	struct ath12k_buffer_addr buf_addr_info;
+	struct ath11k_buffer_addr buf_addr_info;
 	struct rx_mpdu_desc rx_mpdu_info;
-	struct ath12k_buffer_addr status_buf_addr_info;
+	struct ath11k_buffer_addr status_buf_addr_info;
 	uint32_t info0;
 	uint32_t info1;
 } __packed;
@@ -8850,7 +8325,7 @@ struct hal_reo_cmd_hdr {
 
 #define HAL_REO_DEST_RING_CTRL_HASH_RING_MAP	GENMASK(31, 8)
 
-struct ath12k_hal_reo_cmd {
+struct ath11k_hal_reo_cmd {
 	uint32_t addr_lo;
 	uint32_t flag;
 	uint32_t upd0;
@@ -8875,7 +8350,6 @@ struct hal_reo_get_queue_stats {
 	uint32_t queue_addr_lo;
 	uint32_t info0;
 	uint32_t rsvd0[6];
-	uint32_t tlv64_pad;
 } __packed;
 
 /* hal_reo_get_queue_stats
@@ -8935,61 +8409,39 @@ struct hal_reo_flush_cache {
 	uint32_t rsvd0[6];
 } __packed;
 
-/*
- * WCN7850 / ath12k WiFi7 TCL data descriptor layout. The OLDER
- * ath11k/ath12k-non-WiFi7 layout had encap_type/encrypt_type/search_type/
- * addr_en encoded inline in info0; the WiFi7 hardware moves these to a
- * pre-configured TX bank addressed by bank_id. The descriptor itself
- * carries DESC_TYPE | BANK_ID | DATA_LEN | TID | VDEV_ID | search_index.
- */
-#define HAL_TCL_DATA_CMD_INFO0_CMD_TYPE		BIT(0)
-#define HAL_TCL_DATA_CMD_INFO0_DESC_TYPE	BIT(1)
-#define HAL_TCL_DATA_CMD_INFO0_BANK_ID		GENMASK(7, 2)
-#define HAL_TCL_DATA_CMD_INFO0_TX_NOTIFY_FRAME	GENMASK(10, 8)
-#define HAL_TCL_DATA_CMD_INFO0_HDR_LEN_READ_SEL	BIT(11)
-#define HAL_TCL_DATA_CMD_INFO0_BUF_TIMESTAMP	GENMASK(30, 12)
-#define HAL_TCL_DATA_CMD_INFO0_BUF_TIMESTAMP_VLD	BIT(31)
+#define HAL_TCL_DATA_CMD_INFO0_DESC_TYPE	BIT(0)
+#define HAL_TCL_DATA_CMD_INFO0_EPD		BIT(1)
+#define HAL_TCL_DATA_CMD_INFO0_ENCAP_TYPE	GENMASK(3, 2)
+#define HAL_TCL_DATA_CMD_INFO0_ENCRYPT_TYPE	GENMASK(7, 4)
+#define HAL_TCL_DATA_CMD_INFO0_SRC_BUF_SWAP	BIT(8)
+#define HAL_TCL_DATA_CMD_INFO0_LNK_META_SWAP	BIT(9)
+#define HAL_TCL_DATA_CMD_INFO0_SEARCH_TYPE	GENMASK(13, 12)
+#define HAL_TCL_DATA_CMD_INFO0_ADDR_EN		GENMASK(15, 14)
+#define HAL_TCL_DATA_CMD_INFO0_CMD_NUM		GENMASK(31, 16)
 
-#define HAL_TCL_DATA_CMD_INFO1_CMD_NUM		GENMASK(31, 16)
+#define HAL_TCL_DATA_CMD_INFO1_DATA_LEN		GENMASK(15, 0)
+#define HAL_TCL_DATA_CMD_INFO1_IP4_CKSUM_EN	BIT(16)
+#define HAL_TCL_DATA_CMD_INFO1_UDP4_CKSUM_EN	BIT(17)
+#define HAL_TCL_DATA_CMD_INFO1_UDP6_CKSUM_EN	BIT(18)
+#define HAL_TCL_DATA_CMD_INFO1_TCP4_CKSUM_EN	BIT(19)
+#define HAL_TCL_DATA_CMD_INFO1_TCP6_CKSUM_EN	BIT(20)
+#define HAL_TCL_DATA_CMD_INFO1_TO_FW		BIT(21)
+#define HAL_TCL_DATA_CMD_INFO1_PKT_OFFSET	GENMASK(31, 23)
 
-#define HAL_TCL_DATA_CMD_INFO2_DATA_LEN		GENMASK(15, 0)
-#define HAL_TCL_DATA_CMD_INFO2_IP4_CKSUM_EN	BIT(16)
-#define HAL_TCL_DATA_CMD_INFO2_UDP4_CKSUM_EN	BIT(17)
-#define HAL_TCL_DATA_CMD_INFO2_UDP6_CKSUM_EN	BIT(18)
-#define HAL_TCL_DATA_CMD_INFO2_TCP4_CKSUM_EN	BIT(19)
-#define HAL_TCL_DATA_CMD_INFO2_TCP6_CKSUM_EN	BIT(20)
-#define HAL_TCL_DATA_CMD_INFO2_TO_FW		BIT(21)
-#define HAL_TCL_DATA_CMD_INFO2_PKT_OFFSET	GENMASK(31, 23)
+#define HAL_TCL_DATA_CMD_INFO2_BUF_TIMESTAMP		GENMASK(18, 0)
+#define HAL_TCL_DATA_CMD_INFO2_BUF_T_VALID		BIT(19)
+#define HAL_IPQ8074_TCL_DATA_CMD_INFO2_MESH_ENABLE	BIT(20)
+#define HAL_TCL_DATA_CMD_INFO2_TID_OVERWRITE		BIT(21)
+#define HAL_TCL_DATA_CMD_INFO2_TID			GENMASK(25, 22)
+#define HAL_TCL_DATA_CMD_INFO2_LMAC_ID			GENMASK(27, 26)
 
-#define HAL_TCL_DATA_CMD_INFO3_TID_OVERWRITE	BIT(0)
-#define HAL_TCL_DATA_CMD_INFO3_FLOW_OVERRIDE_EN	BIT(1)
-#define HAL_TCL_DATA_CMD_INFO3_CLASSIFY_INFO_SEL	GENMASK(3, 2)
-#define HAL_TCL_DATA_CMD_INFO3_TID		GENMASK(7, 4)
-#define HAL_TCL_DATA_CMD_INFO3_FLOW_OVERRIDE	BIT(8)
-#define HAL_TCL_DATA_CMD_INFO3_PMAC_ID		GENMASK(10, 9)
-#define HAL_TCL_DATA_CMD_INFO3_MSDU_COLOR	GENMASK(12, 11)
-#define HAL_TCL_DATA_CMD_INFO3_VDEV_ID		GENMASK(31, 24)
+#define HAL_TCL_DATA_CMD_INFO3_DSCP_TID_TABLE_IDX	GENMASK(5, 0)
+#define HAL_TCL_DATA_CMD_INFO3_SEARCH_INDEX		GENMASK(25, 6)
+#define HAL_TCL_DATA_CMD_INFO3_CACHE_SET_NUM		GENMASK(29, 26)
+#define HAL_QCN9074_TCL_DATA_CMD_INFO3_MESH_ENABLE	GENMASK(31, 30)
 
-#define HAL_TCL_DATA_CMD_INFO4_SEARCH_INDEX	GENMASK(19, 0)
-#define HAL_TCL_DATA_CMD_INFO4_CACHE_SET_NUM	GENMASK(23, 20)
-#define HAL_TCL_DATA_CMD_INFO4_IDX_LOOKUP_OVERRIDE	BIT(24)
-
-#define HAL_TCL_DATA_CMD_INFO5_RING_ID		GENMASK(27, 20)
-#define HAL_TCL_DATA_CMD_INFO5_LOOPING_COUNT	GENMASK(31, 28)
-
-/* Per-bank config for HAL_TCL_SW_CONFIG_BANK_ADDR + 4 * bank_id. */
-#define HAL_TX_BANK_CONFIG_EPD			BIT(0)
-#define HAL_TX_BANK_CONFIG_ENCAP_TYPE		GENMASK(2, 1)
-#define HAL_TX_BANK_CONFIG_ENCRYPT_TYPE		GENMASK(6, 3)
-#define HAL_TX_BANK_CONFIG_SRC_BUFFER_SWAP	BIT(7)
-#define HAL_TX_BANK_CONFIG_LINK_META_SWAP	BIT(8)
-#define HAL_TX_BANK_CONFIG_INDEX_LOOKUP_EN	BIT(9)
-#define HAL_TX_BANK_CONFIG_ADDRX_EN		BIT(10)
-#define HAL_TX_BANK_CONFIG_ADDRY_EN		BIT(11)
-#define HAL_TX_BANK_CONFIG_MESH_EN		GENMASK(13, 12)
-#define HAL_TX_BANK_CONFIG_VDEV_ID_CHECK_EN	BIT(14)
-#define HAL_TX_BANK_CONFIG_PMAC_ID		GENMASK(16, 15)
-#define HAL_TX_BANK_CONFIG_DSCP_TIP_MAP_ID	GENMASK(22, 17)
+#define HAL_TCL_DATA_CMD_INFO4_RING_ID			GENMASK(27, 20)
+#define HAL_TCL_DATA_CMD_INFO4_LOOPING_COUNT		GENMASK(31, 28)
 
 enum hal_encrypt_type {
 	HAL_ENCRYPT_TYPE_WEP_40,
@@ -9025,17 +8477,15 @@ enum hal_wbm_htt_tx_comp_status {
 	HAL_WBM_REL_HTT_TX_COMP_STATUS_REINJ,
 	HAL_WBM_REL_HTT_TX_COMP_STATUS_INSPECT,
 	HAL_WBM_REL_HTT_TX_COMP_STATUS_MEC_NOTIFY,
-	HAL_WBM_REL_HTT_TX_COMP_STATUS_VDEVID_MISMATCH,	/* M0 (C19): 6 by upstream enum order (UNVERIFIED); freed like any unknown status */
 };
 
 struct hal_tcl_data_cmd {
-	struct ath12k_buffer_addr buf_addr_info;
+	struct ath11k_buffer_addr buf_addr_info;
 	uint32_t info0;
 	uint32_t info1;
 	uint32_t info2;
 	uint32_t info3;
 	uint32_t info4;
-	uint32_t info5;
 } __packed;
 
 /* hal_tcl_data_cmd
@@ -9044,29 +8494,41 @@ struct hal_tcl_data_cmd {
  *		Details of the physical address of a buffer or MSDU
  *		link descriptor.
  *
- * tcl_cmd_type
- *		used to select the type of TCL Command descriptor
- *
  * desc_type
  *		Indicates the type of address provided in the buf_addr_info.
  *		Values are defined in enum %HAL_REO_DEST_RING_BUFFER_TYPE_.
  *
- * bank_id
- *		used to select one of the TCL register banks for fields removed
- *		from 'TCL_DATA_CMD' that do not change often within one virtual
- *		device or a set of virtual devices:
+ * epd
+ *		When this bit is set then input packet is an EPD type.
  *
- * tx_notify_frame
- *		TCL copies this value to 'TQM_ENTRANCE_RING' field FW_tx_notify_frame.
+ * encap_type
+ *		Indicates the encapsulation that HW will perform. Values are
+ *		defined in enum %HAL_TCL_ENCAP_TYPE_.
  *
- * hdr_length_read_sel
- *		used to select the per 'encap_type' register set for MSDU header
- *		read length
+ * encrypt_type
+ *		Field only valid for encap_type: RAW
+ *		Values are defined in enum %HAL_ENCRYPT_TYPE_.
  *
- * buffer_timestamp
- * buffer_timestamp_valid
- *		Frame system entrance timestamp. It shall be filled by first
- *		module (SW, TCL or TQM) that sees the frames first.
+ * src_buffer_swap
+ *		Treats source memory (packet buffer) organization as big-endian.
+ *		1'b0: Source memory is little endian
+ *		1'b1: Source memory is big endian
+ *
+ * link_meta_swap
+ *		Treats link descriptor and Metadata as big-endian.
+ *		1'b0: memory is little endian
+ *		1'b1: memory is big endian
+ *
+ * search_type
+ *		Search type select
+ *		0 - Normal search, 1 - Index based address search,
+ *		2 - Index based flow search
+ *
+ * addrx_en
+ * addry_en
+ *		Address X/Y search enable in ASE correspondingly.
+ *		1'b0: Search disable
+ *		1'b1: Search Enable
  *
  * cmd_num
  *		This number can be used to match against status.
@@ -9088,6 +8550,18 @@ struct hal_tcl_data_cmd {
  * packet_offset
  *		Packet offset from Metadata in case of direct buffer descriptor.
  *
+ * buffer_timestamp
+ * buffer_timestamp_valid
+ *		Frame system entrance timestamp. It shall be filled by first
+ *		module (SW, TCL or TQM) that sees the frames first.
+ *
+ * mesh_enable
+ *		For raw WiFi frames, this indicates transmission to a mesh STA,
+ *		enabling the interpretation of the 'Mesh Control Present' bit
+ *		(bit 8) of QoS Control.
+ *		For native WiFi frames, this indicates that a 'Mesh Control'
+ *		field is present between the header and the LLC.
+ *
  * hlos_tid_overwrite
  *
  *		When set, TCL shall ignore the IP DSCP and VLAN PCP
@@ -9095,52 +8569,21 @@ struct hal_tcl_data_cmd {
  *		shall consider the DSCP and PCP fields as well as HLOS_TID
  *		and choose a final TID based on the configured priority
  *
- * flow_override_enable
- *		TCL uses this to select the flow pointer from the peer table,
- *		which can be overridden by SW for pre-encrypted raw WiFi packets
- *		that cannot be parsed for UDP or for other MLO
- *		0 - FP_PARSE_IP: Use the flow-pointer based on parsing the IPv4
- *				 or IPv6 header.
- *		1 - FP_USE_OVERRIDE: Use the who_classify_info_sel and
- *				     flow_override fields to select the flow-pointer
- *
- * who_classify_info_sel
- *		Field only valid when flow_override_enable is set to FP_USE_OVERRIDE.
- *		This field is used to select  one of the 'WHO_CLASSIFY_INFO's in the
- *		peer table in case more than 2 flows are mapped to a single TID.
- *		0: To choose Flow 0 and 1 of any TID use this value.
- *		1: To choose Flow 2 and 3 of any TID use this value.
- *		2: To choose Flow 4 and 5 of any TID use this value.
- *		3: To choose Flow 6 and 7 of any TID use this value.
- *
- *		If who_classify_info sel is not in sync with the num_tx_classify_info
- *		field from address search, then TCL will set 'who_classify_info_sel'
- *		to 0 use flows 0 and 1.
- *
  * hlos_tid
  *		HLOS MSDU priority
  *		Field is used when HLOS_TID_overwrite is set.
  *
- * flow_override
- *		Field only valid when flow_override_enable is set to FP_USE_OVERRIDE
- *		TCL uses this to select the flow pointer from the peer table,
- *		which can be overridden by SW for pre-encrypted raw WiFi packets
- *		that cannot be parsed for UDP or for other MLO
- *		0 - FP_USE_NON_UDP: Use the non-UDP flow pointer (flow 0)
- *		1 - FP_USE_UDP: Use the UDP flow pointer (flow 1)
- *
- * pmac_id
- *		TCL uses this PMAC_ID in address search, i.e, while
+ * lmac_id
+ *		TCL uses this LMAC_ID in address search, i.e, while
  *		finding matching entry for the packet in AST corresponding
- *		to given PMAC_ID
+ *		to given LMAC_ID
  *
- *		If PMAC ID is all 1s (=> value 3), it indicates wildcard
- *		match for any PMAC
+ *		If LMAC ID is all 1s (=> value 3), it indicates wildcard
+ *		match for any MAC
  *
- * vdev_id
- *		Virtual device ID to check against the address search entry to
- *		avoid security issues from transmitting packets from an incorrect
- *		virtual device
+ * dscp_tid_table_num
+ *		DSCP to TID mapping table number that need to be used
+ *		for the MSDU.
  *
  * search_index
  *		The index that will be used for index based address or
@@ -9155,11 +8598,6 @@ struct hal_tcl_data_cmd {
  *		may be used in content based search also. The value can be
  *		anything when the entry pointed by search index will not be
  *		used for content based search.
- *
- * index_loop_override
- *		When set, address search and packet routing is forced to use
- *		'search_index' instead of following the register configuration
- *		selected by Bank_id.
  *
  * ring_id
  *		The buffer pointer ring ID.
@@ -9544,14 +8982,14 @@ struct hal_ce_srng_dst_status_desc {
  */
 
 #define HAL_TX_RATE_STATS_INFO0_VALID		BIT(0)
-#define HAL_TX_RATE_STATS_INFO0_BW		GENMASK(3, 1)
-#define HAL_TX_RATE_STATS_INFO0_PKT_TYPE	GENMASK(7, 4)
-#define HAL_TX_RATE_STATS_INFO0_STBC		BIT(8)
-#define HAL_TX_RATE_STATS_INFO0_LDPC		BIT(9)
-#define HAL_TX_RATE_STATS_INFO0_SGI		GENMASK(11, 10)
-#define HAL_TX_RATE_STATS_INFO0_MCS		GENMASK(15, 12)
-#define HAL_TX_RATE_STATS_INFO0_OFDMA_TX	BIT(16)
-#define HAL_TX_RATE_STATS_INFO0_TONES_IN_RU	GENMASK(28, 17)
+#define HAL_TX_RATE_STATS_INFO0_BW		GENMASK(2, 1)
+#define HAL_TX_RATE_STATS_INFO0_PKT_TYPE	GENMASK(6, 3)
+#define HAL_TX_RATE_STATS_INFO0_STBC		BIT(7)
+#define HAL_TX_RATE_STATS_INFO0_LDPC		BIT(8)
+#define HAL_TX_RATE_STATS_INFO0_SGI		GENMASK(10, 9)
+#define HAL_TX_RATE_STATS_INFO0_MCS		GENMASK(14, 11)
+#define HAL_TX_RATE_STATS_INFO0_OFDMA_TX	BIT(15)
+#define HAL_TX_RATE_STATS_INFO0_TONES_IN_RU	GENMASK(27, 16)
 
 enum hal_tx_rate_stats_bw {
 	HAL_TX_RATE_STATS_BW_20,
@@ -9581,7 +9019,7 @@ struct hal_tx_rate_stats {
 } __packed;
 
 struct hal_wbm_link_desc {
-	struct ath12k_buffer_addr buf_addr_info;
+	struct ath11k_buffer_addr buf_addr_info;
 } __packed;
 
 /* hal_wbm_link_desc
@@ -9684,35 +9122,12 @@ enum hal_wbm_rel_bm_act {
 #define HAL_WBM_REL_HTT_TX_COMP_INFO0_EXP_FRAME		BIT(17)
 
 struct hal_wbm_release_ring {
-	struct ath12k_buffer_addr buf_addr_info;
+	struct ath11k_buffer_addr buf_addr_info;
 	uint32_t info0;
 	uint32_t info1;
 	uint32_t info2;
 	struct hal_tx_rate_stats rate_stats;
 	uint32_t info3;
-} __packed;
-
-#define HAL_WBM_RELEASE_RX_INFO0_CC_STATUS		BIT(16)
-#define HAL_WBM_RELEASE_RX_CC_INFO0_RBM		GENMASK(12, 9)
-#define HAL_WBM_RELEASE_RX_CC_INFO1_COOKIE		GENMASK(27, 8)
-
-struct hal_wbm_release_ring_rx {
-	struct ath12k_buffer_addr buf_addr_info;
-	uint32_t info0;
-	struct rx_mpdu_desc rx_mpdu_info;
-	struct rx_msdu_desc rx_msdu_info;
-	uint32_t info1;
-	uint32_t info2;
-} __packed;
-
-struct hal_wbm_release_ring_cc_rx {
-	uint32_t buf_va_lo;
-	uint32_t buf_va_hi;
-	uint32_t info0;
-	struct rx_mpdu_desc rx_mpdu_info;
-	struct rx_msdu_desc rx_msdu_info;
-	uint32_t buf_pa_lo;
-	uint32_t info1;
 } __packed;
 
 /* hal_wbm_release_ring
@@ -9897,7 +9312,7 @@ enum hal_wbm_tqm_rel_reason {
 };
 
 struct hal_wbm_buffer_ring {
-	struct ath12k_buffer_addr buf_addr_info;
+	struct ath11k_buffer_addr buf_addr_info;
 };
 
 enum hal_desc_owner {
@@ -9938,17 +9353,12 @@ struct hal_desc_header {
 } __packed;
 
 struct hal_rx_mpdu_link_ptr {
-	struct ath12k_buffer_addr addr_info;
-} __packed;
-
-struct rx_msdu_ext_desc {
-	uint32_t info0;
+	struct ath11k_buffer_addr addr_info;
 } __packed;
 
 struct hal_rx_msdu_details {
-	struct ath12k_buffer_addr buf_addr_info;
+	struct ath11k_buffer_addr buf_addr_info;
 	struct rx_msdu_desc rx_msdu_info;
-	struct rx_msdu_ext_desc rx_msdu_ext_info;
 } __packed;
 
 #define HAL_RX_MSDU_LNK_INFO0_RX_QUEUE_NUMBER		GENMASK(15, 0)
@@ -9956,7 +9366,7 @@ struct hal_rx_msdu_details {
 
 struct hal_rx_msdu_link {
 	struct hal_desc_header desc_hdr;
-	struct ath12k_buffer_addr buf_addr_info;
+	struct ath11k_buffer_addr buf_addr_info;
 	uint32_t info0;
 	uint32_t pn[4];
 	struct hal_rx_msdu_details msdu_link[6];
@@ -9996,19 +9406,19 @@ enum hal_rx_reo_queue_pn_size {
 #define HAL_RX_REO_QUEUE_INFO0_RETRY			BIT(8)
 #define HAL_RX_REO_QUEUE_INFO0_CHECK_2K_MODE		BIT(9)
 #define HAL_RX_REO_QUEUE_INFO0_OOR_MODE			BIT(10)
-#define HAL_RX_REO_QUEUE_INFO0_BA_WINDOW_SIZE		GENMASK(20, 11)
-#define HAL_RX_REO_QUEUE_INFO0_PN_CHECK			BIT(21)
-#define HAL_RX_REO_QUEUE_INFO0_EVEN_PN			BIT(22)
-#define HAL_RX_REO_QUEUE_INFO0_UNEVEN_PN		BIT(23)
-#define HAL_RX_REO_QUEUE_INFO0_PN_HANDLE_ENABLE		BIT(24)
-#define HAL_RX_REO_QUEUE_INFO0_PN_SIZE			GENMASK(26, 25)
-#define HAL_RX_REO_QUEUE_INFO0_IGNORE_AMPDU_FLG		BIT(27)
+#define HAL_RX_REO_QUEUE_INFO0_BA_WINDOW_SIZE		GENMASK(18, 11)
+#define HAL_RX_REO_QUEUE_INFO0_PN_CHECK			BIT(19)
+#define HAL_RX_REO_QUEUE_INFO0_EVEN_PN			BIT(20)
+#define HAL_RX_REO_QUEUE_INFO0_UNEVEN_PN		BIT(21)
+#define HAL_RX_REO_QUEUE_INFO0_PN_HANDLE_ENABLE		BIT(22)
+#define HAL_RX_REO_QUEUE_INFO0_PN_SIZE			GENMASK(24, 23)
+#define HAL_RX_REO_QUEUE_INFO0_IGNORE_AMPDU_FLG		BIT(25)
 
 #define HAL_RX_REO_QUEUE_INFO1_SVLD			BIT(0)
 #define HAL_RX_REO_QUEUE_INFO1_SSN			GENMASK(12, 1)
-#define HAL_RX_REO_QUEUE_INFO1_CURRENT_IDX		GENMASK(22, 13)
-#define HAL_RX_REO_QUEUE_INFO1_SEQ_2K_ERR		BIT(23)
-#define HAL_RX_REO_QUEUE_INFO1_PN_ERR			BIT(24)
+#define HAL_RX_REO_QUEUE_INFO1_CURRENT_IDX		GENMASK(20, 13)
+#define HAL_RX_REO_QUEUE_INFO1_SEQ_2K_ERR		BIT(21)
+#define HAL_RX_REO_QUEUE_INFO1_PN_ERR			BIT(22)
 #define HAL_RX_REO_QUEUE_INFO1_PN_VALID			BIT(31)
 
 #define HAL_RX_REO_QUEUE_INFO2_MPDU_COUNT		GENMASK(6, 0)
@@ -10154,13 +9564,13 @@ struct hal_rx_reo_queue {
 #define HAL_REO_UPD_RX_QUEUE_INFO1_PN_HANDLE_ENABLE		BIT(30)
 #define HAL_REO_UPD_RX_QUEUE_INFO1_IGNORE_AMPDU_FLG		BIT(31)
 
-#define HAL_REO_UPD_RX_QUEUE_INFO2_BA_WINDOW_SIZE		GENMASK(9, 0)
-#define HAL_REO_UPD_RX_QUEUE_INFO2_PN_SIZE			GENMASK(11, 10)
-#define HAL_REO_UPD_RX_QUEUE_INFO2_SVLD				BIT(12)
-#define HAL_REO_UPD_RX_QUEUE_INFO2_SSN				GENMASK(24, 13)
-#define HAL_REO_UPD_RX_QUEUE_INFO2_SEQ_2K_ERR			BIT(25)
-#define HAL_REO_UPD_RX_QUEUE_INFO2_PN_ERR			BIT(26)
-#define HAL_REO_UPD_RX_QUEUE_INFO2_PN_VALID			BIT(27)
+#define HAL_REO_UPD_RX_QUEUE_INFO2_BA_WINDOW_SIZE		GENMASK(7, 0)
+#define HAL_REO_UPD_RX_QUEUE_INFO2_PN_SIZE			GENMASK(9, 8)
+#define HAL_REO_UPD_RX_QUEUE_INFO2_SVLD				BIT(10)
+#define HAL_REO_UPD_RX_QUEUE_INFO2_SSN				GENMASK(22, 11)
+#define HAL_REO_UPD_RX_QUEUE_INFO2_SEQ_2K_ERR			BIT(23)
+#define HAL_REO_UPD_RX_QUEUE_INFO2_PN_ERR			BIT(24)
+#define HAL_REO_UPD_RX_QUEUE_INFO2_PN_VALID			BIT(25)
 
 struct hal_reo_update_rx_queue {
 	struct hal_reo_cmd_hdr cmd;
@@ -10223,7 +9633,7 @@ struct hal_reo_status_hdr {
  *		enum %HAL_REO_EXEC_STATUS_.
  */
 #define HAL_REO_GET_QUEUE_STATS_STATUS_INFO0_SSN		GENMASK(11, 0)
-#define HAL_REO_GET_QUEUE_STATS_STATUS_INFO0_CUR_IDX		GENMASK(21, 12)
+#define HAL_REO_GET_QUEUE_STATS_STATUS_INFO0_CUR_IDX		GENMASK(19, 12)
 
 #define HAL_REO_GET_QUEUE_STATS_STATUS_INFO1_MPDU_COUNT		GENMASK(6, 0)
 #define HAL_REO_GET_QUEUE_STATS_STATUS_INFO1_MSDU_COUNT		GENMASK(31, 7)
@@ -10237,7 +9647,7 @@ struct hal_reo_status_hdr {
 
 #define HAL_REO_GET_QUEUE_STATS_STATUS_INFO4_LATE_RX_MPDU	GENMASK(11, 0)
 #define HAL_REO_GET_QUEUE_STATS_STATUS_INFO4_WINDOW_JMP2K	GENMASK(15, 12)
-#define HAL_REO_GET_QUEUE_STATS_STATUS_INFO4_HOLE_COUNT		GENMASK(27, 12)
+#define HAL_REO_GET_QUEUE_STATS_STATUS_INFO4_HOLE_COUNT		GENMASK(31, 16)
 
 #define HAL_REO_GET_QUEUE_STATS_STATUS_INFO5_LOOPING_CNT	GENMASK(31, 28)
 
@@ -10247,7 +9657,7 @@ struct hal_reo_get_queue_stats_status {
 	uint32_t pn[4];
 	uint32_t last_rx_enqueue_timestamp;
 	uint32_t last_rx_dequeue_timestamp;
-	uint32_t rx_bitmap[9];
+	uint32_t rx_bitmap[8];
 	uint32_t info1;
 	uint32_t info2;
 	uint32_t info3;
@@ -10545,62 +9955,6 @@ struct hal_reo_desc_thresh_reached_status {
  *		entries into this Ring has looped around the ring.
  */
 
-struct hal_tcl_entrance_from_ppe_ring {
-	uint32_t buffer_addr;
-	uint32_t info0;
-} __packed;
-
-struct hal_mon_buf_ring {
-	uint32_t paddr_lo;
-	uint32_t paddr_hi;
-	uint64_t cookie;
-};
-
-/* hal_mon_buf_ring
- *	Producer : SW
- *	Consumer : Monitor
- *
- * paddr_lo
- *	Lower 32-bit physical address of the buffer pointer from the source ring.
- * paddr_hi
- *	bit range 7-0 : upper 8 bit of the physical address.
- *	bit range 31-8 : reserved.
- * cookie
- *	Consumer: RxMon/TxMon 64 bit cookie of the buffers.
- */
-
-struct hal_mon_dest_desc {
-	uint32_t cookie;
-	uint32_t reserved;
-	uint32_t ppdu_id;
-	uint32_t info0;
-};
-
-/* hal_mon_dest_ring
- *	Producer : TxMon/RxMon
- *	Consumer : SW
- * cookie
- *	bit 0 -17 buf_id to track the skb's vaddr.
- * ppdu_id
- *	Phy ppdu_id
- * end_offset
- *	The offset into status buffer where DMA ended, ie., offset to the last
- *	TLV + last TLV size.
- * flush_detected
- *	Indicates whether 'tx_flush' or 'rx_flush' occurred.
- * end_of_ppdu
- *	Indicates end of ppdu.
- * pmac_id
- *	Indicates PMAC that received from frame.
- * empty_descriptor
- *	This descriptor is written on flush or end of ppdu or end of status
- *	buffer.
- * ring_id
- *	updated by SRNG.
- * looping_count
- *	updated by SRNG.
- */
-
 #define REO_QUEUE_DESC_MAGIC_DEBUG_PATTERN_0 0xDDBEEF
 #define REO_QUEUE_DESC_MAGIC_DEBUG_PATTERN_1 0xADBEEF
 #define REO_QUEUE_DESC_MAGIC_DEBUG_PATTERN_2 0xBDBEEF
@@ -10612,11 +9966,11 @@ struct hal_mon_dest_desc {
 #define HAL_TX_ADDR_SEARCH_DEFAULT	0
 #define HAL_TX_ADDR_SEARCH_INDEX	1
 
-/*
+/* 
  * Copy Engine
  */
 
-#define CE_COUNT_MAX 16
+#define CE_COUNT_MAX 12
 
 /* Byte swap data words */
 #define CE_ATTR_BYTE_SWAP_DATA 2
@@ -10632,7 +9986,7 @@ struct hal_mon_dest_desc {
 #endif
 
 /* Threshold to poll for tx completion in case of Interrupt disabled CE's */
-#define ATH12K_CE_USAGE_THRESHOLD 32
+#define ATH11K_CE_USAGE_THRESHOLD 32
 
 /*
  * Directions for interconnect pipe configuration.
@@ -10727,115 +10081,115 @@ struct ce_pipe_config {
 #define HTC_SETUP_COMPLETE_EX_MSG_RSVD1          GENMASK(23, 16)
 #define HTC_SETUP_COMPLETE_EX_MSG_RSVD2          GENMASK(31, 24)
 
-enum ath12k_htc_tx_flags {
-	ATH12K_HTC_FLAG_NEED_CREDIT_UPDATE = 0x01,
-	ATH12K_HTC_FLAG_SEND_BUNDLE        = 0x02
+enum ath11k_htc_tx_flags {
+	ATH11K_HTC_FLAG_NEED_CREDIT_UPDATE = 0x01,
+	ATH11K_HTC_FLAG_SEND_BUNDLE        = 0x02
 };
 
-enum ath12k_htc_rx_flags {
-	ATH12K_HTC_FLAG_TRAILER_PRESENT = 0x02,
-	ATH12K_HTC_FLAG_BUNDLE_MASK     = 0xF0
+enum ath11k_htc_rx_flags {
+	ATH11K_HTC_FLAG_TRAILER_PRESENT = 0x02,
+	ATH11K_HTC_FLAG_BUNDLE_MASK     = 0xF0
 };
 
 
-struct ath12k_htc_hdr {
+struct ath11k_htc_hdr {
 	uint32_t htc_info;
 	uint32_t ctrl_info;
 } __packed __aligned(4);
 
-enum ath12k_htc_msg_id {
-	ATH12K_HTC_MSG_READY_ID                = 1,
-	ATH12K_HTC_MSG_CONNECT_SERVICE_ID      = 2,
-	ATH12K_HTC_MSG_CONNECT_SERVICE_RESP_ID = 3,
-	ATH12K_HTC_MSG_SETUP_COMPLETE_ID       = 4,
-	ATH12K_HTC_MSG_SETUP_COMPLETE_EX_ID    = 5,
-	ATH12K_HTC_MSG_SEND_SUSPEND_COMPLETE   = 6,
-	ATH12K_HTC_MSG_NACK_SUSPEND	       = 7,
-	ATH12K_HTC_MSG_WAKEUP_FROM_SUSPEND_ID  = 8,
+enum ath11k_htc_msg_id {
+	ATH11K_HTC_MSG_READY_ID                = 1,
+	ATH11K_HTC_MSG_CONNECT_SERVICE_ID      = 2,
+	ATH11K_HTC_MSG_CONNECT_SERVICE_RESP_ID = 3,
+	ATH11K_HTC_MSG_SETUP_COMPLETE_ID       = 4,
+	ATH11K_HTC_MSG_SETUP_COMPLETE_EX_ID    = 5,
+	ATH11K_HTC_MSG_SEND_SUSPEND_COMPLETE   = 6,
+	ATH11K_HTC_MSG_NACK_SUSPEND	       = 7,
+	ATH11K_HTC_MSG_WAKEUP_FROM_SUSPEND_ID  = 8,
 };
 
-enum ath12k_htc_version {
-	ATH12K_HTC_VERSION_2P0 = 0x00, /* 2.0 */
-	ATH12K_HTC_VERSION_2P1 = 0x01, /* 2.1 */
+enum ath11k_htc_version {
+	ATH11K_HTC_VERSION_2P0 = 0x00, /* 2.0 */
+	ATH11K_HTC_VERSION_2P1 = 0x01, /* 2.1 */
 };
 
-#define ATH12K_HTC_CONN_FLAGS_THRESHOLD_LEVEL_MASK GENMASK(1, 0)
-#define ATH12K_HTC_CONN_FLAGS_RECV_ALLOC GENMASK(15, 8)
+#define ATH11K_HTC_CONN_FLAGS_THRESHOLD_LEVEL_MASK GENMASK(1, 0)
+#define ATH11K_HTC_CONN_FLAGS_RECV_ALLOC GENMASK(15, 8)
 
-enum ath12k_htc_conn_flags {
-	ATH12K_HTC_CONN_FLAGS_THRESHOLD_LEVEL_ONE_FOURTH    = 0x0,
-	ATH12K_HTC_CONN_FLAGS_THRESHOLD_LEVEL_ONE_HALF      = 0x1,
-	ATH12K_HTC_CONN_FLAGS_THRESHOLD_LEVEL_THREE_FOURTHS = 0x2,
-	ATH12K_HTC_CONN_FLAGS_THRESHOLD_LEVEL_UNITY         = 0x3,
-	ATH12K_HTC_CONN_FLAGS_REDUCE_CREDIT_DRIBBLE	    = 0x4,
-	ATH12K_HTC_CONN_FLAGS_DISABLE_CREDIT_FLOW_CTRL	    = 0x8,
+enum ath11k_htc_conn_flags {
+	ATH11K_HTC_CONN_FLAGS_THRESHOLD_LEVEL_ONE_FOURTH    = 0x0,
+	ATH11K_HTC_CONN_FLAGS_THRESHOLD_LEVEL_ONE_HALF      = 0x1,
+	ATH11K_HTC_CONN_FLAGS_THRESHOLD_LEVEL_THREE_FOURTHS = 0x2,
+	ATH11K_HTC_CONN_FLAGS_THRESHOLD_LEVEL_UNITY         = 0x3,
+	ATH11K_HTC_CONN_FLAGS_REDUCE_CREDIT_DRIBBLE	    = 0x4,
+	ATH11K_HTC_CONN_FLAGS_DISABLE_CREDIT_FLOW_CTRL	    = 0x8,
 };
 
-enum ath12k_htc_conn_svc_status {
-	ATH12K_HTC_CONN_SVC_STATUS_SUCCESS      = 0,
-	ATH12K_HTC_CONN_SVC_STATUS_NOT_FOUND    = 1,
-	ATH12K_HTC_CONN_SVC_STATUS_FAILED       = 2,
-	ATH12K_HTC_CONN_SVC_STATUS_NO_RESOURCES = 3,
-	ATH12K_HTC_CONN_SVC_STATUS_NO_MORE_EP   = 4
+enum ath11k_htc_conn_svc_status {
+	ATH11K_HTC_CONN_SVC_STATUS_SUCCESS      = 0,
+	ATH11K_HTC_CONN_SVC_STATUS_NOT_FOUND    = 1,
+	ATH11K_HTC_CONN_SVC_STATUS_FAILED       = 2,
+	ATH11K_HTC_CONN_SVC_STATUS_NO_RESOURCES = 3,
+	ATH11K_HTC_CONN_SVC_STATUS_NO_MORE_EP   = 4
 };
 
-struct ath12k_htc_ready {
+struct ath11k_htc_ready {
 	uint32_t id_credit_count;
 	uint32_t size_ep;
 } __packed;
 
-struct ath12k_htc_ready_extended {
-	struct ath12k_htc_ready base;
+struct ath11k_htc_ready_extended {
+	struct ath11k_htc_ready base;
 	uint32_t ver_bundle;
 } __packed;
 
-struct ath12k_htc_conn_svc {
+struct ath11k_htc_conn_svc {
 	uint32_t msg_svc_id;
 	uint32_t flags_len;
 } __packed;
 
-struct ath12k_htc_conn_svc_resp {
+struct ath11k_htc_conn_svc_resp {
 	uint32_t msg_svc_id;
 	uint32_t flags_len;
 	uint32_t svc_meta_pad;
 } __packed;
 
-#define ATH12K_GLOBAL_DISABLE_CREDIT_FLOW BIT(1)
+#define ATH11K_GLOBAL_DISABLE_CREDIT_FLOW BIT(1)
 
-struct ath12k_htc_setup_complete_extended {
+struct ath11k_htc_setup_complete_extended {
 	uint32_t msg_id;
 	uint32_t flags;
 	uint32_t max_msgs_per_bundled_recv;
 } __packed;
 
-struct ath12k_htc_msg {
+struct ath11k_htc_msg {
 	uint32_t msg_svc_id;
 	uint32_t flags_len;
 } __packed __aligned(4);
 
-enum ath12k_htc_record_id {
-	ATH12K_HTC_RECORD_NULL    = 0,
-	ATH12K_HTC_RECORD_CREDITS = 1
+enum ath11k_htc_record_id {
+	ATH11K_HTC_RECORD_NULL    = 0,
+	ATH11K_HTC_RECORD_CREDITS = 1
 };
 
-struct ath12k_htc_record_hdr {
-	uint8_t id; /* @enum ath12k_htc_record_id */
+struct ath11k_htc_record_hdr {
+	uint8_t id; /* @enum ath11k_htc_record_id */
 	uint8_t len;
 	uint8_t pad0;
 	uint8_t pad1;
 } __packed;
 
-struct ath12k_htc_credit_report {
-	uint8_t eid; /* @enum ath12k_htc_ep_id */
+struct ath11k_htc_credit_report {
+	uint8_t eid; /* @enum ath11k_htc_ep_id */
 	uint8_t credits;
 	uint8_t pad0;
 	uint8_t pad1;
 } __packed;
 
-struct ath12k_htc_record {
-	struct ath12k_htc_record_hdr hdr;
+struct ath11k_htc_record {
+	struct ath11k_htc_record_hdr hdr;
 	union {
-		struct ath12k_htc_credit_report credit_report[0];
+		struct ath11k_htc_credit_report credit_report[0];
 		uint8_t payload[0];
 	};
 } __packed __aligned(4);
@@ -10843,71 +10197,70 @@ struct ath12k_htc_record {
 /* note: the trailer offset is dynamic depending
  * on payload length. this is only a struct layout draft
  */
-struct ath12k_htc_frame {
-	struct ath12k_htc_hdr hdr;
+struct ath11k_htc_frame {
+	struct ath11k_htc_hdr hdr;
 	union {
-		struct ath12k_htc_msg msg;
+		struct ath11k_htc_msg msg;
 		uint8_t payload[0];
 	};
-	struct ath12k_htc_record trailer[0];
+	struct ath11k_htc_record trailer[0];
 } __packed __aligned(4);
 
-enum ath12k_htc_svc_gid {
-	ATH12K_HTC_SVC_GRP_RSVD = 0,
-	ATH12K_HTC_SVC_GRP_WMI = 1,
-	ATH12K_HTC_SVC_GRP_NMI = 2,
-	ATH12K_HTC_SVC_GRP_HTT = 3,
-	ATH12K_HTC_SVC_GRP_CFG = 4,
-	ATH12K_HTC_SVC_GRP_IPA = 5,
-	ATH12K_HTC_SVC_GRP_PKTLOG = 6,
+enum ath11k_htc_svc_gid {
+	ATH11K_HTC_SVC_GRP_RSVD = 0,
+	ATH11K_HTC_SVC_GRP_WMI = 1,
+	ATH11K_HTC_SVC_GRP_NMI = 2,
+	ATH11K_HTC_SVC_GRP_HTT = 3,
+	ATH11K_HTC_SVC_GRP_CFG = 4,
+	ATH11K_HTC_SVC_GRP_IPA = 5,
+	ATH11K_HTC_SVC_GRP_PKTLOG = 6,
 
-	ATH12K_HTC_SVC_GRP_TEST = 254,
-	ATH12K_HTC_SVC_GRP_LAST = 255,
+	ATH11K_HTC_SVC_GRP_TEST = 254,
+	ATH11K_HTC_SVC_GRP_LAST = 255,
 };
 
 #define SVC(group, idx) \
 	(int)(((int)(group) << 8) | (int)(idx))
 
-enum ath12k_htc_svc_id {
+enum ath11k_htc_svc_id {
 	/* NOTE: service ID of 0x0000 is reserved and should never be used */
-	ATH12K_HTC_SVC_ID_RESERVED	= 0x0000,
-	ATH12K_HTC_SVC_ID_UNUSED	= ATH12K_HTC_SVC_ID_RESERVED,
+	ATH11K_HTC_SVC_ID_RESERVED	= 0x0000,
+	ATH11K_HTC_SVC_ID_UNUSED	= ATH11K_HTC_SVC_ID_RESERVED,
 
-	ATH12K_HTC_SVC_ID_RSVD_CTRL	= SVC(ATH12K_HTC_SVC_GRP_RSVD, 1),
-	ATH12K_HTC_SVC_ID_WMI_CONTROL	= SVC(ATH12K_HTC_SVC_GRP_WMI, 0),
-	ATH12K_HTC_SVC_ID_WMI_DATA_BE	= SVC(ATH12K_HTC_SVC_GRP_WMI, 1),
-	ATH12K_HTC_SVC_ID_WMI_DATA_BK	= SVC(ATH12K_HTC_SVC_GRP_WMI, 2),
-	ATH12K_HTC_SVC_ID_WMI_DATA_VI	= SVC(ATH12K_HTC_SVC_GRP_WMI, 3),
-	ATH12K_HTC_SVC_ID_WMI_DATA_VO	= SVC(ATH12K_HTC_SVC_GRP_WMI, 4),
-	ATH12K_HTC_SVC_ID_WMI_CONTROL_MAC1 = SVC(ATH12K_HTC_SVC_GRP_WMI, 5),
-	ATH12K_HTC_SVC_ID_WMI_CONTROL_MAC2 = SVC(ATH12K_HTC_SVC_GRP_WMI, 6),
-	ATH12K_HTC_SVC_ID_WMI_CONTROL_DIAG = SVC(ATH12K_HTC_SVC_GRP_WMI, 7),
+	ATH11K_HTC_SVC_ID_RSVD_CTRL	= SVC(ATH11K_HTC_SVC_GRP_RSVD, 1),
+	ATH11K_HTC_SVC_ID_WMI_CONTROL	= SVC(ATH11K_HTC_SVC_GRP_WMI, 0),
+	ATH11K_HTC_SVC_ID_WMI_DATA_BE	= SVC(ATH11K_HTC_SVC_GRP_WMI, 1),
+	ATH11K_HTC_SVC_ID_WMI_DATA_BK	= SVC(ATH11K_HTC_SVC_GRP_WMI, 2),
+	ATH11K_HTC_SVC_ID_WMI_DATA_VI	= SVC(ATH11K_HTC_SVC_GRP_WMI, 3),
+	ATH11K_HTC_SVC_ID_WMI_DATA_VO	= SVC(ATH11K_HTC_SVC_GRP_WMI, 4),
+	ATH11K_HTC_SVC_ID_WMI_CONTROL_MAC1 = SVC(ATH11K_HTC_SVC_GRP_WMI, 5),
+	ATH11K_HTC_SVC_ID_WMI_CONTROL_MAC2 = SVC(ATH11K_HTC_SVC_GRP_WMI, 6),
 
-	ATH12K_HTC_SVC_ID_NMI_CONTROL	= SVC(ATH12K_HTC_SVC_GRP_NMI, 0),
-	ATH12K_HTC_SVC_ID_NMI_DATA	= SVC(ATH12K_HTC_SVC_GRP_NMI, 1),
+	ATH11K_HTC_SVC_ID_NMI_CONTROL	= SVC(ATH11K_HTC_SVC_GRP_NMI, 0),
+	ATH11K_HTC_SVC_ID_NMI_DATA	= SVC(ATH11K_HTC_SVC_GRP_NMI, 1),
 
-	ATH12K_HTC_SVC_ID_HTT_DATA_MSG	= SVC(ATH12K_HTC_SVC_GRP_HTT, 0),
+	ATH11K_HTC_SVC_ID_HTT_DATA_MSG	= SVC(ATH11K_HTC_SVC_GRP_HTT, 0),
 
 	/* raw stream service (i.e. flash, tcmd, calibration apps) */
-	ATH12K_HTC_SVC_ID_TEST_RAW_STREAMS = SVC(ATH12K_HTC_SVC_GRP_TEST, 0),
-	ATH12K_HTC_SVC_ID_IPA_TX = SVC(ATH12K_HTC_SVC_GRP_IPA, 0),
-	ATH12K_HTC_SVC_ID_PKT_LOG = SVC(ATH12K_HTC_SVC_GRP_PKTLOG, 0),
+	ATH11K_HTC_SVC_ID_TEST_RAW_STREAMS = SVC(ATH11K_HTC_SVC_GRP_TEST, 0),
+	ATH11K_HTC_SVC_ID_IPA_TX = SVC(ATH11K_HTC_SVC_GRP_IPA, 0),
+	ATH11K_HTC_SVC_ID_PKT_LOG = SVC(ATH11K_HTC_SVC_GRP_PKTLOG, 0),
 };
 
 #undef SVC
 
-enum ath12k_htc_ep_id {
-	ATH12K_HTC_EP_UNUSED = -1,
-	ATH12K_HTC_EP_0 = 0,
-	ATH12K_HTC_EP_1 = 1,
-	ATH12K_HTC_EP_2,
-	ATH12K_HTC_EP_3,
-	ATH12K_HTC_EP_4,
-	ATH12K_HTC_EP_5,
-	ATH12K_HTC_EP_6,
-	ATH12K_HTC_EP_7,
-	ATH12K_HTC_EP_8,
-	ATH12K_HTC_EP_COUNT,
+enum ath11k_htc_ep_id {
+	ATH11K_HTC_EP_UNUSED = -1,
+	ATH11K_HTC_EP_0 = 0,
+	ATH11K_HTC_EP_1 = 1,
+	ATH11K_HTC_EP_2,
+	ATH11K_HTC_EP_3,
+	ATH11K_HTC_EP_4,
+	ATH11K_HTC_EP_5,
+	ATH11K_HTC_EP_6,
+	ATH11K_HTC_EP_7,
+	ATH11K_HTC_EP_8,
+	ATH11K_HTC_EP_COUNT,
 };
 
 /*
@@ -10917,37 +10270,26 @@ enum ath12k_htc_ep_id {
 /* Target configuration defines */
 
 /* Num VDEVS per radio */
-#define TARGET_NUM_VDEVS	(16 + 1)
+#define TARGET_NUM_VDEVS(sc)	(sc->hw_params.num_vdevs)
 
-#define TARGET_NUM_PEERS_PDEV_SINGLE	(TARGET_NUM_STATIONS_SINGLE + \
-					 TARGET_NUM_VDEVS)
-#define TARGET_NUM_PEERS_PDEV_DBS	(TARGET_NUM_STATIONS_DBS + \
-					 TARGET_NUM_VDEVS)
-#define TARGET_NUM_PEERS_PDEV_DBS_SBS	(TARGET_NUM_STATIONS_DBS_SBS + \
-					 TARGET_NUM_VDEVS)
+#define TARGET_NUM_PEERS_PDEV(sc) (sc->hw_params.num_peers + TARGET_NUM_VDEVS(sc))
 
 /* Num of peers for Single Radio mode */
-#define TARGET_NUM_PEERS_SINGLE		(TARGET_NUM_PEERS_PDEV_SINGLE)
+#define TARGET_NUM_PEERS_SINGLE(sc) (TARGET_NUM_PEERS_PDEV(sc))
 
 /* Num of peers for DBS */
-#define TARGET_NUM_PEERS_DBS		(2 * TARGET_NUM_PEERS_PDEV_DBS)
+#define TARGET_NUM_PEERS_DBS(sc) (2 * TARGET_NUM_PEERS_PDEV(sc))
 
 /* Num of peers for DBS_SBS */
-#define TARGET_NUM_PEERS_DBS_SBS	(3 * TARGET_NUM_PEERS_PDEV_DBS_SBS)
+#define TARGET_NUM_PEERS_DBS_SBS(sc)	(3 * TARGET_NUM_PEERS_PDEV(sc))
 
-/* Max num of stations for Single Radio mode */
-#define TARGET_NUM_STATIONS_SINGLE	512
+/* Max num of stations (per radio) */
+#define TARGET_NUM_STATIONS(sc)	(sc->hw_params.num_peers)
 
-/* Max num of stations for DBS */
-#define TARGET_NUM_STATIONS_DBS		128
-
-/* Max num of stations for DBS_SBS */
-#define TARGET_NUM_STATIONS_DBS_SBS	128
-
-#define TARGET_NUM_PEERS(x)	TARGET_NUM_PEERS_##x
+#define TARGET_NUM_PEERS(sc, x)	TARGET_NUM_PEERS_##x(sc)
 #define TARGET_NUM_PEER_KEYS	2
-#define TARGET_NUM_TIDS(x)	(2 * TARGET_NUM_PEERS(x) + \
-				 4 * TARGET_NUM_VDEVS + 8)
+#define TARGET_NUM_TIDS(sc, x)	(2 * TARGET_NUM_PEERS(sc, x) +	\
+				 4 * TARGET_NUM_VDEVS(sc) + 8)
 
 #define TARGET_AST_SKID_LIMIT	16
 #define TARGET_NUM_OFFLD_PEERS	4
@@ -10981,42 +10323,115 @@ enum ath12k_htc_ep_id {
 #define TARGET_RX_BATCHMODE		1
 #define TARGET_EMA_MAX_PROFILE_PERIOD	8
 
-#define ATH12K_HW_MAX_QUEUES		4
-#define ATH12K_QUEUE_LEN		4096
+#define ATH11K_HW_MAX_QUEUES		4
+#define ATH11K_QUEUE_LEN		4096
 
-#define ATH12k_HW_RATECODE_CCK_SHORT_PREAM_MASK  0x4
+#define ATH11k_HW_RATECODE_CCK_SHORT_PREAM_MASK  0x4
 
-enum ath12k_hw_rate_cck {
-	ATH12K_HW_RATE_CCK_LP_11M = 0,
-	ATH12K_HW_RATE_CCK_LP_5_5M,
-	ATH12K_HW_RATE_CCK_LP_2M,
-	ATH12K_HW_RATE_CCK_LP_1M,
-	ATH12K_HW_RATE_CCK_SP_11M,
-	ATH12K_HW_RATE_CCK_SP_5_5M,
-	ATH12K_HW_RATE_CCK_SP_2M,
+enum ath11k_hw_rate_cck {
+	ATH11K_HW_RATE_CCK_LP_11M = 0,
+	ATH11K_HW_RATE_CCK_LP_5_5M,
+	ATH11K_HW_RATE_CCK_LP_2M,
+	ATH11K_HW_RATE_CCK_LP_1M,
+	ATH11K_HW_RATE_CCK_SP_11M,
+	ATH11K_HW_RATE_CCK_SP_5_5M,
+	ATH11K_HW_RATE_CCK_SP_2M,
 };
 
-enum ath12k_hw_rate_ofdm {
-	ATH12K_HW_RATE_OFDM_48M = 0,
-	ATH12K_HW_RATE_OFDM_24M,
-	ATH12K_HW_RATE_OFDM_12M,
-	ATH12K_HW_RATE_OFDM_6M,
-	ATH12K_HW_RATE_OFDM_54M,
-	ATH12K_HW_RATE_OFDM_36M,
-	ATH12K_HW_RATE_OFDM_18M,
-	ATH12K_HW_RATE_OFDM_9M,
+enum ath11k_hw_rate_ofdm {
+	ATH11K_HW_RATE_OFDM_48M = 0,
+	ATH11K_HW_RATE_OFDM_24M,
+	ATH11K_HW_RATE_OFDM_12M,
+	ATH11K_HW_RATE_OFDM_6M,
+	ATH11K_HW_RATE_OFDM_54M,
+	ATH11K_HW_RATE_OFDM_36M,
+	ATH11K_HW_RATE_OFDM_18M,
+	ATH11K_HW_RATE_OFDM_9M,
 };
 
-enum ath12k_bus {
-	ATH12K_BUS_AHB,
-	ATH12K_BUS_PCI,
+enum ath11k_bus {
+	ATH11K_BUS_AHB,
+	ATH11K_BUS_PCI,
 };
 
-#define ATH12K_EXT_IRQ_GRP_NUM_MAX 11
+#define ATH11K_EXT_IRQ_GRP_NUM_MAX 11
 
 /*
  * rx_desc.h
  */
+
+enum rx_desc_rxpcu_filter {
+	RX_DESC_RXPCU_FILTER_PASS,
+	RX_DESC_RXPCU_FILTER_MONITOR_CLIENT,
+	RX_DESC_RXPCU_FILTER_MONITOR_OTHER,
+};
+
+/* rxpcu_filter_pass
+ *		This MPDU passed the normal frame filter programming of rxpcu.
+ *
+ * rxpcu_filter_monitor_client
+ *		 This MPDU did not pass the regular frame filter and would
+ *		 have been dropped, were it not for the frame fitting into the
+ *		 'monitor_client' category.
+ *
+ * rxpcu_filter_monitor_other
+ *		This MPDU did not pass the regular frame filter and also did
+ *		not pass the rxpcu_monitor_client filter. It would have been
+ *		dropped accept that it did pass the 'monitor_other' category.
+ */
+
+#define RX_DESC_INFO0_RXPCU_MPDU_FITLER	GENMASK(1, 0)
+#define RX_DESC_INFO0_SW_FRAME_GRP_ID	GENMASK(8, 2)
+
+enum rx_desc_sw_frame_grp_id {
+	RX_DESC_SW_FRAME_GRP_ID_NDP_FRAME,
+	RX_DESC_SW_FRAME_GRP_ID_MCAST_DATA,
+	RX_DESC_SW_FRAME_GRP_ID_UCAST_DATA,
+	RX_DESC_SW_FRAME_GRP_ID_NULL_DATA,
+	RX_DESC_SW_FRAME_GRP_ID_MGMT_0000,
+	RX_DESC_SW_FRAME_GRP_ID_MGMT_0001,
+	RX_DESC_SW_FRAME_GRP_ID_MGMT_0010,
+	RX_DESC_SW_FRAME_GRP_ID_MGMT_0011,
+	RX_DESC_SW_FRAME_GRP_ID_MGMT_0100,
+	RX_DESC_SW_FRAME_GRP_ID_MGMT_0101,
+	RX_DESC_SW_FRAME_GRP_ID_MGMT_0110,
+	RX_DESC_SW_FRAME_GRP_ID_MGMT_0111,
+	RX_DESC_SW_FRAME_GRP_ID_MGMT_1000,
+	RX_DESC_SW_FRAME_GRP_ID_MGMT_1001,
+	RX_DESC_SW_FRAME_GRP_ID_MGMT_1010,
+	RX_DESC_SW_FRAME_GRP_ID_MGMT_1011,
+	RX_DESC_SW_FRAME_GRP_ID_MGMT_1100,
+	RX_DESC_SW_FRAME_GRP_ID_MGMT_1101,
+	RX_DESC_SW_FRAME_GRP_ID_MGMT_1110,
+	RX_DESC_SW_FRAME_GRP_ID_MGMT_1111,
+	RX_DESC_SW_FRAME_GRP_ID_CTRL_0000,
+	RX_DESC_SW_FRAME_GRP_ID_CTRL_0001,
+	RX_DESC_SW_FRAME_GRP_ID_CTRL_0010,
+	RX_DESC_SW_FRAME_GRP_ID_CTRL_0011,
+	RX_DESC_SW_FRAME_GRP_ID_CTRL_0100,
+	RX_DESC_SW_FRAME_GRP_ID_CTRL_0101,
+	RX_DESC_SW_FRAME_GRP_ID_CTRL_0110,
+	RX_DESC_SW_FRAME_GRP_ID_CTRL_0111,
+	RX_DESC_SW_FRAME_GRP_ID_CTRL_1000,
+	RX_DESC_SW_FRAME_GRP_ID_CTRL_1001,
+	RX_DESC_SW_FRAME_GRP_ID_CTRL_1010,
+	RX_DESC_SW_FRAME_GRP_ID_CTRL_1011,
+	RX_DESC_SW_FRAME_GRP_ID_CTRL_1100,
+	RX_DESC_SW_FRAME_GRP_ID_CTRL_1101,
+	RX_DESC_SW_FRAME_GRP_ID_CTRL_1110,
+	RX_DESC_SW_FRAME_GRP_ID_CTRL_1111,
+	RX_DESC_SW_FRAME_GRP_ID_UNSUPPORTED,
+	RX_DESC_SW_FRAME_GRP_ID_PHY_ERR,
+};
+
+#define DP_RX_MPDU_ERR_FCS			BIT(0)
+#define DP_RX_MPDU_ERR_DECRYPT			BIT(1)
+#define DP_RX_MPDU_ERR_TKIP_MIC			BIT(2)
+#define DP_RX_MPDU_ERR_AMSDU_ERR		BIT(3)
+#define DP_RX_MPDU_ERR_OVERFLOW			BIT(4)
+#define DP_RX_MPDU_ERR_MSDU_LEN			BIT(5)
+#define DP_RX_MPDU_ERR_MPDU_LEN			BIT(6)
+#define DP_RX_MPDU_ERR_UNENCRYPTED_FRAME	BIT(7)
 
 enum dp_rx_decap_type {
 	DP_RX_DECAP_TYPE_RAW,
@@ -11041,332 +10456,61 @@ enum rx_desc_decrypt_status_code {
 	RX_DESC_DECRYPT_STATUS_CODE_OTHER,
 };
 
-#define RX_MPDU_START_INFO0_REO_DEST_IND		GENMASK(4, 0)
-#define RX_MPDU_START_INFO0_LMAC_PEER_ID_MSB		GENMASK(6, 5)
-#define RX_MPDU_START_INFO0_FLOW_ID_TOEPLITZ		BIT(7)
-#define RX_MPDU_START_INFO0_PKT_SEL_FP_UCAST_DATA	BIT(8)
-#define RX_MPDU_START_INFO0_PKT_SEL_FP_MCAST_DATA	BIT(9)
-#define RX_MPDU_START_INFO0_PKT_SEL_FP_CTRL_BAR		BIT(10)
-#define RX_MPDU_START_INFO0_RXDMA0_SRC_RING_SEL		GENMASK(13, 11)
-#define RX_MPDU_START_INFO0_RXDMA0_DST_RING_SEL		GENMASK(16, 14)
-#define RX_MPDU_START_INFO0_MCAST_ECHO_DROP_EN		BIT(17)
-#define RX_MPDU_START_INFO0_WDS_LEARN_DETECT_EN		BIT(18)
-#define RX_MPDU_START_INFO0_INTRA_BSS_CHECK_EN		BIT(19)
-#define RX_MPDU_START_INFO0_USE_PPE			BIT(20)
-#define RX_MPDU_START_INFO0_PPE_ROUTING_EN		BIT(21)
+#define RX_ATTENTION_INFO1_FIRST_MPDU		BIT(0)
+#define RX_ATTENTION_INFO1_RSVD_1A		BIT(1)
+#define RX_ATTENTION_INFO1_MCAST_BCAST		BIT(2)
+#define RX_ATTENTION_INFO1_AST_IDX_NOT_FOUND	BIT(3)
+#define RX_ATTENTION_INFO1_AST_IDX_TIMEDOUT	BIT(4)
+#define RX_ATTENTION_INFO1_POWER_MGMT		BIT(5)
+#define RX_ATTENTION_INFO1_NON_QOS		BIT(6)
+#define RX_ATTENTION_INFO1_NULL_DATA		BIT(7)
+#define RX_ATTENTION_INFO1_MGMT_TYPE		BIT(8)
+#define RX_ATTENTION_INFO1_CTRL_TYPE		BIT(9)
+#define RX_ATTENTION_INFO1_MORE_DATA		BIT(10)
+#define RX_ATTENTION_INFO1_EOSP			BIT(11)
+#define RX_ATTENTION_INFO1_A_MSDU_ERROR		BIT(12)
+#define RX_ATTENTION_INFO1_FRAGMENT		BIT(13)
+#define RX_ATTENTION_INFO1_ORDER		BIT(14)
+#define RX_ATTENTION_INFO1_CCE_MATCH		BIT(15)
+#define RX_ATTENTION_INFO1_OVERFLOW_ERR		BIT(16)
+#define RX_ATTENTION_INFO1_MSDU_LEN_ERR		BIT(17)
+#define RX_ATTENTION_INFO1_TCP_UDP_CKSUM_FAIL	BIT(18)
+#define RX_ATTENTION_INFO1_IP_CKSUM_FAIL	BIT(19)
+#define RX_ATTENTION_INFO1_SA_IDX_INVALID	BIT(20)
+#define RX_ATTENTION_INFO1_DA_IDX_INVALID	BIT(21)
+#define RX_ATTENTION_INFO1_RSVD_1B		BIT(22)
+#define RX_ATTENTION_INFO1_RX_IN_TX_DECRYPT_BYP	BIT(23)
+#define RX_ATTENTION_INFO1_ENCRYPT_REQUIRED	BIT(24)
+#define RX_ATTENTION_INFO1_DIRECTED		BIT(25)
+#define RX_ATTENTION_INFO1_BUFFER_FRAGMENT	BIT(26)
+#define RX_ATTENTION_INFO1_MPDU_LEN_ERR		BIT(27)
+#define RX_ATTENTION_INFO1_TKIP_MIC_ERR		BIT(28)
+#define RX_ATTENTION_INFO1_DECRYPT_ERR		BIT(29)
+#define RX_ATTENTION_INFO1_UNDECRYPT_FRAME_ERR	BIT(30)
+#define RX_ATTENTION_INFO1_FCS_ERR		BIT(31)
 
-#define RX_MPDU_START_INFO1_REO_QUEUE_DESC_HI		GENMASK(7, 0)
-#define RX_MPDU_START_INFO1_RECV_QUEUE_NUM		GENMASK(23, 8)
-#define RX_MPDU_START_INFO1_PRE_DELIM_ERR_WARN		BIT(24)
-#define RX_MPDU_START_INFO1_FIRST_DELIM_ERR		BIT(25)
+#define RX_ATTENTION_INFO2_FLOW_IDX_TIMEOUT	BIT(0)
+#define RX_ATTENTION_INFO2_FLOW_IDX_INVALID	BIT(1)
+#define RX_ATTENTION_INFO2_WIFI_PARSER_ERR	BIT(2)
+#define RX_ATTENTION_INFO2_AMSDU_PARSER_ERR	BIT(3)
+#define RX_ATTENTION_INFO2_SA_IDX_TIMEOUT	BIT(4)
+#define RX_ATTENTION_INFO2_DA_IDX_TIMEOUT	BIT(5)
+#define RX_ATTENTION_INFO2_MSDU_LIMIT_ERR	BIT(6)
+#define RX_ATTENTION_INFO2_DA_IS_VALID		BIT(7)
+#define RX_ATTENTION_INFO2_DA_IS_MCBC		BIT(8)
+#define RX_ATTENTION_INFO2_SA_IS_VALID		BIT(9)
+#define RX_ATTENTION_INFO2_DCRYPT_STATUS_CODE	GENMASK(12, 10)
+#define RX_ATTENTION_INFO2_RX_BITMAP_NOT_UPDED	BIT(13)
+#define RX_ATTENTION_INFO2_MSDU_DONE		BIT(31)
 
-#define RX_MPDU_START_INFO2_EPD_EN			BIT(0)
-#define RX_MPDU_START_INFO2_ALL_FRAME_ENCPD		BIT(1)
-#define RX_MPDU_START_INFO2_ENC_TYPE			GENMASK(5, 2)
-#define RX_MPDU_START_INFO2_VAR_WEP_KEY_WIDTH		GENMASK(7, 6)
-#define RX_MPDU_START_INFO2_MESH_STA			GENMASK(9, 8)
-#define RX_MPDU_START_INFO2_BSSID_HIT			BIT(10)
-#define RX_MPDU_START_INFO2_BSSID_NUM			GENMASK(14, 11)
-#define RX_MPDU_START_INFO2_TID				GENMASK(18, 15)
-
-#define RX_MPDU_START_INFO3_RXPCU_MPDU_FLTR		GENMASK(1, 0)
-#define RX_MPDU_START_INFO3_SW_FRAME_GRP_ID		GENMASK(8, 2)
-#define RX_MPDU_START_INFO3_NDP_FRAME			BIT(9)
-#define RX_MPDU_START_INFO3_PHY_ERR			BIT(10)
-#define RX_MPDU_START_INFO3_PHY_ERR_MPDU_HDR		BIT(11)
-#define RX_MPDU_START_INFO3_PROTO_VER_ERR		BIT(12)
-#define RX_MPDU_START_INFO3_AST_LOOKUP_VALID		BIT(13)
-#define RX_MPDU_START_INFO3_RANGING			BIT(14)
-
-#define RX_MPDU_START_INFO4_MPDU_FCTRL_VALID		BIT(0)
-#define RX_MPDU_START_INFO4_MPDU_DUR_VALID		BIT(1)
-#define RX_MPDU_START_INFO4_MAC_ADDR1_VALID		BIT(2)
-#define RX_MPDU_START_INFO4_MAC_ADDR2_VALID		BIT(3)
-#define RX_MPDU_START_INFO4_MAC_ADDR3_VALID		BIT(4)
-#define RX_MPDU_START_INFO4_MAC_ADDR4_VALID		BIT(5)
-#define RX_MPDU_START_INFO4_MPDU_SEQ_CTRL_VALID		BIT(6)
-#define RX_MPDU_START_INFO4_MPDU_QOS_CTRL_VALID		BIT(7)
-#define RX_MPDU_START_INFO4_MPDU_HT_CTRL_VALID		BIT(8)
-#define RX_MPDU_START_INFO4_ENCRYPT_INFO_VALID		BIT(9)
-#define RX_MPDU_START_INFO4_MPDU_FRAG_NUMBER		GENMASK(13, 10)
-#define RX_MPDU_START_INFO4_MORE_FRAG_FLAG		BIT(14)
-#define RX_MPDU_START_INFO4_FROM_DS			BIT(16)
-#define RX_MPDU_START_INFO4_TO_DS			BIT(17)
-#define RX_MPDU_START_INFO4_ENCRYPTED			BIT(18)
-#define RX_MPDU_START_INFO4_MPDU_RETRY			BIT(19)
-#define RX_MPDU_START_INFO4_MPDU_SEQ_NUM		GENMASK(31, 20)
-
-#define RX_MPDU_START_INFO5_KEY_ID			GENMASK(7, 0)
-#define RX_MPDU_START_INFO5_NEW_PEER_ENTRY		BIT(8)
-#define RX_MPDU_START_INFO5_DECRYPT_NEEDED		BIT(9)
-#define RX_MPDU_START_INFO5_DECAP_TYPE			GENMASK(11, 10)
-#define RX_MPDU_START_INFO5_VLAN_TAG_C_PADDING		BIT(12)
-#define RX_MPDU_START_INFO5_VLAN_TAG_S_PADDING		BIT(13)
-#define RX_MPDU_START_INFO5_STRIP_VLAN_TAG_C		BIT(14)
-#define RX_MPDU_START_INFO5_STRIP_VLAN_TAG_S		BIT(15)
-#define RX_MPDU_START_INFO5_PRE_DELIM_COUNT		GENMASK(27, 16)
-#define RX_MPDU_START_INFO5_AMPDU_FLAG			BIT(28)
-#define RX_MPDU_START_INFO5_BAR_FRAME			BIT(29)
-#define RX_MPDU_START_INFO5_RAW_MPDU			BIT(30)
-
-#define RX_MPDU_START_INFO6_MPDU_LEN			GENMASK(13, 0)
-#define RX_MPDU_START_INFO6_FIRST_MPDU			BIT(14)
-#define RX_MPDU_START_INFO6_MCAST_BCAST			BIT(15)
-#define RX_MPDU_START_INFO6_AST_IDX_NOT_FOUND		BIT(16)
-#define RX_MPDU_START_INFO6_AST_IDX_TIMEOUT		BIT(17)
-#define RX_MPDU_START_INFO6_POWER_MGMT			BIT(18)
-#define RX_MPDU_START_INFO6_NON_QOS			BIT(19)
-#define RX_MPDU_START_INFO6_NULL_DATA			BIT(20)
-#define RX_MPDU_START_INFO6_MGMT_TYPE			BIT(21)
-#define RX_MPDU_START_INFO6_CTRL_TYPE			BIT(22)
-#define RX_MPDU_START_INFO6_MORE_DATA			BIT(23)
-#define RX_MPDU_START_INFO6_EOSP			BIT(24)
-#define RX_MPDU_START_INFO6_FRAGMENT			BIT(25)
-#define RX_MPDU_START_INFO6_ORDER			BIT(26)
-#define RX_MPDU_START_INFO6_UAPSD_TRIGGER		BIT(27)
-#define RX_MPDU_START_INFO6_ENCRYPT_REQUIRED		BIT(28)
-#define RX_MPDU_START_INFO6_DIRECTED			BIT(29)
-#define RX_MPDU_START_INFO6_AMSDU_PRESENT		BIT(30)
-
-#define RX_MPDU_START_INFO7_VDEV_ID			GENMASK(7, 0)
-#define RX_MPDU_START_INFO7_SERVICE_CODE		GENMASK(16, 8)
-#define RX_MPDU_START_INFO7_PRIORITY_VALID		BIT(17)
-#define RX_MPDU_START_INFO7_SRC_INFO			GENMASK(29, 18)
-
-#define RX_MPDU_START_INFO8_AUTH_TO_SEND_WDS		BIT(0)
-
-struct rx_mpdu_start_qcn9274 {
-	uint32_t info0;
-	uint32_t reo_queue_desc_lo;
-	uint32_t info1;
-	uint32_t pn[4];
-	uint32_t info2;
-	uint32_t peer_meta_data;
-	uint16_t info3;
+struct rx_attention {
+	uint16_t info0;
 	uint16_t phy_ppdu_id;
-	uint16_t ast_index;
-	uint16_t sw_peer_id;
-	uint32_t info4;
-	uint32_t info5;
-	uint32_t info6;
-	uint16_t frame_ctrl;
-	uint16_t duration;
-	uint8_t addr1[IEEE80211_ADDR_LEN];
-	uint8_t addr2[IEEE80211_ADDR_LEN];
-	uint8_t addr3[IEEE80211_ADDR_LEN];
-	uint16_t seq_ctrl;
-	uint8_t addr4[IEEE80211_ADDR_LEN];
-	uint16_t qos_ctrl;
-	uint32_t ht_ctrl;
-	uint32_t info7;
-	uint8_t multi_link_addr1[IEEE80211_ADDR_LEN];
-	uint8_t multi_link_addr2[IEEE80211_ADDR_LEN];
-	uint32_t info8;
-	uint32_t res0;
-	uint32_t res1;
+	uint32_t info1;
+	uint32_t info2;
 } __packed;
 
-#define QCN9274_MPDU_START_SELECT_MPDU_START_TAG			BIT(0)
-#define QCN9274_MPDU_START_SELECT_INFO0_REO_QUEUE_DESC_LO		BIT(1)
-#define QCN9274_MPDU_START_SELECT_INFO1_PN_31_0				BIT(2)
-#define QCN9274_MPDU_START_SELECT_PN_95_32				BIT(3)
-#define QCN9274_MPDU_START_SELECT_PN_127_96_INFO2			BIT(4)
-#define QCN9274_MPDU_START_SELECT_PEER_MDATA_INFO3_PHY_PPDU_ID		BIT(5)
-#define QCN9274_MPDU_START_SELECT_AST_IDX_SW_PEER_ID_INFO4		BIT(6)
-#define QCN9274_MPDU_START_SELECT_INFO5_INFO6				BIT(7)
-#define QCN9274_MPDU_START_SELECT_FRAME_CTRL_DURATION_ADDR1_31_0	BIT(8)
-#define QCN9274_MPDU_START_SELECT_ADDR2_47_0_ADDR1_47_32		BIT(9)
-#define QCN9274_MPDU_START_SELECT_ADDR3_47_0_SEQ_CTRL			BIT(10)
-#define QCN9274_MPDU_START_SELECT_ADDR4_47_0_QOS_CTRL			BIT(11)
-#define QCN9274_MPDU_START_SELECT_HT_CTRL_INFO7				BIT(12)
-#define QCN9274_MPDU_START_SELECT_ML_ADDR1_47_0_ML_ADDR2_15_0		BIT(13)
-#define QCN9274_MPDU_START_SELECT_ML_ADDR2_47_16_INFO8			BIT(14)
-#define QCN9274_MPDU_START_SELECT_RES_0_RES_1				BIT(15)
-
-#define QCN9274_MPDU_START_WMASK (QCN9274_MPDU_START_SELECT_INFO1_PN_31_0 |	\
-		QCN9274_MPDU_START_SELECT_PN_95_32 |				\
-		QCN9274_MPDU_START_SELECT_PN_127_96_INFO2 |			\
-		QCN9274_MPDU_START_SELECT_PEER_MDATA_INFO3_PHY_PPDU_ID |	\
-		QCN9274_MPDU_START_SELECT_AST_IDX_SW_PEER_ID_INFO4 |		\
-		QCN9274_MPDU_START_SELECT_INFO5_INFO6 |				\
-		QCN9274_MPDU_START_SELECT_FRAME_CTRL_DURATION_ADDR1_31_0 |	\
-		QCN9274_MPDU_START_SELECT_ADDR2_47_0_ADDR1_47_32 |		\
-		QCN9274_MPDU_START_SELECT_ADDR3_47_0_SEQ_CTRL |			\
-		QCN9274_MPDU_START_SELECT_ADDR4_47_0_QOS_CTRL)
-
-/* The below rx_mpdu_start_qcn9274_compact structure is tied with the mask
- * value QCN9274_MPDU_START_WMASK. If the mask value changes the structure
- * will also change.
- */
-
-struct rx_mpdu_start_qcn9274_compact {
-	uint32_t info1;
-	uint32_t pn[4];
-	uint32_t info2;
-	uint32_t peer_meta_data;
-	uint16_t info3;
-	uint16_t phy_ppdu_id;
-	uint16_t ast_index;
-	uint16_t sw_peer_id;
-	uint32_t info4;
-	uint32_t info5;
-	uint32_t info6;
-	uint16_t frame_ctrl;
-	uint16_t duration;
-	uint8_t addr1[IEEE80211_ADDR_LEN];
-	uint8_t addr2[IEEE80211_ADDR_LEN];
-	uint8_t addr3[IEEE80211_ADDR_LEN];
-	uint16_t seq_ctrl;
-	uint8_t addr4[IEEE80211_ADDR_LEN];
-	uint16_t qos_ctrl;
-} __packed;
-
-/* rx_mpdu_start
- *
- * reo_destination_indication
- *		The id of the reo exit ring where the msdu frame shall push
- *		after (MPDU level) reordering has finished. Values are defined
- *		in enum %HAL_RX_MSDU_DESC_REO_DEST_IND_.
- *
- * lmac_peer_id_msb
- *
- *		If use_flow_id_toeplitz_clfy is set and lmac_peer_id_'sb
- *		is 2'b00, Rx OLE uses a REO destination indicati'n of {1'b1,
- *		hash[3:0]} using the chosen Toeplitz hash from Common Parser
- *		if flow search fails.
- *		If use_flow_id_toeplitz_clfy is set and lmac_peer_id_msb
- *		's not 2'b00, Rx OLE uses a REO destination indication of
- *		{lmac_peer_id_msb, hash[2:0]} using the chosen Toeplitz
- *		hash from Common Parser if flow search fails.
- *
- * use_flow_id_toeplitz_clfy
- *		Indication to Rx OLE to enable REO destination routing based
- *		on the chosen Toeplitz hash from Common Parser, in case
- *		flow search fails
- *
- * pkt_selection_fp_ucast_data
- *		Filter pass Unicast data frame (matching rxpcu_filter_pass
- *		and sw_frame_group_Unicast_data) routing selection
- *
- * pkt_selection_fp_mcast_data
- *		Filter pass Multicast data frame (matching rxpcu_filter_pass
- *		and sw_frame_group_Multicast_data) routing selection
- *
- * pkt_selection_fp_ctrl_bar
- *		Filter pass BAR frame (matching rxpcu_filter_pass
- *		and sw_frame_group_ctrl_1000) routing selection
- *
- * rxdma0_src_ring_selection
- *		Field only valid when for the received frame type the corresponding
- *		pkt_selection_fp_... bit is set
- *
- * rxdma0_dst_ring_selection
- *		Field only valid when for the received frame type the corresponding
- *		pkt_selection_fp_... bit is set
- *
- * mcast_echo_drop_enable
- *		If set, for multicast packets, multicast echo check (i.e.
- *		SA search with mcast_echo_check = 1) shall be performed
- *		by RXOLE, and any multicast echo packets should be indicated
- *		 to RXDMA for release to WBM
- *
- * wds_learning_detect_en
- *		If set, WDS learning detection based on SA search and notification
- *		to FW (using RXDMA0 status ring) is enabled and the "timestamp"
- *		field in address search failure cache-only entry should
- *		be used to avoid multiple WDS learning notifications.
- *
- * intrabss_check_en
- *		If set, intra-BSS routing detection is enabled
- *
- * use_ppe
- *		Indicates to RXDMA to ignore the REO_destination_indication
- *		and use a programmed value corresponding to the REO2PPE
- *		ring
- *		This override to REO2PPE for packets requiring multiple
- *		buffers shall be disabled based on an RXDMA configuration,
- *		as PPE may not support such packets.
- *
- *		Supported only in full AP chips, not in client/soft
- *		chips
- *
- * ppe_routing_enable
- *		Global enable/disable bit for routing to PPE, used to disable
- *		PPE routing even if RXOLE CCE or flow search indicate 'Use_PPE'
- *		This is set by SW for peers which are being handled by a
- *		host SW/accelerator subsystem that also handles packet
- *		buffer management for WiFi-to-PPE routing.
- *
- *		This is cleared by SW for peers which are being handled
- *		by a different subsystem, completely disabling WiFi-to-PPE
- *		routing for such peers.
- *
- * rx_reo_queue_desc_addr_lo
- *		Address (lower 32 bits) of the REO queue descriptor.
- *
- * rx_reo_queue_desc_addr_hi
- *		Address (upper 8 bits) of the REO queue descriptor.
- *
- * receive_queue_number
- *		Indicates the MPDU queue ID to which this MPDU link
- *		descriptor belongs.
- *
- * pre_delim_err_warning
- *		Indicates that a delimiter FCS error was found in between the
- *		previous MPDU and this MPDU. Note that this is just a warning,
- *		and does not mean that this MPDU is corrupted in any way. If
- *		it is, there will be other errors indicated such as FCS or
- *		decrypt errors.
- *
- * first_delim_err
- *		Indicates that the first delimiter had a FCS failure.
- *
- * pn
- *		The PN number.
- *
- * epd_en
- *		Field only valid when AST_based_lookup_valid == 1.
- *		In case of ndp or phy_err or AST_based_lookup_valid == 0,
- *		this field will be set to 0
- *		If set to one use EPD instead of LPD
- *		In case of ndp or phy_err, this field will never be set.
- *
- * all_frames_shall_be_encrypted
- *		In case of ndp or phy_err or AST_based_lookup_valid == 0,
- *		this field will be set to 0
- *
- *		When set, all frames (data only ?) shall be encrypted. If
- *		not, RX CRYPTO shall set an error flag.
- *
- *
- * encrypt_type
- *		In case of ndp or phy_err or AST_based_lookup_valid == 0,
- *		this field will be set to 0
- *
- *		Indicates type of decrypt cipher used (as defined in the
- *		peer entry)
- *
- * wep_key_width_for_variable_key
- *
- *		Field only valid when key_type is set to wep_varied_width.
- *
- * mesh_sta
- *
- * bssid_hit
- *		When set, the BSSID of the incoming frame matched one of
- *		 the 8 BSSID register values
- * bssid_number
- *		Field only valid when bssid_hit is set.
- *		This number indicates which one out of the 8 BSSID register
- *		values matched the incoming frame
- *
- * tid
- *		Field only valid when mpdu_qos_control_valid is set
- *		The TID field in the QoS control field
- *
- * peer_meta_data
- *		Meta data that SW has programmed in the Peer table entry
- *		of the transmitting STA.
+/* rx_attention
  *
  * rxpcu_mpdu_filter_in_category
  *		Field indicates what the reason was that this mpdu frame
@@ -11377,156 +10521,9 @@ struct rx_mpdu_start_qcn9274_compact {
  *		SW processes frames based on certain classifications. Values
  *		are defined in enum %RX_DESC_SW_FRAME_GRP_ID_*.
  *
- * ndp_frame
- *		When set, the received frame was an NDP frame, and thus
- *		there will be no MPDU data.
- * phy_err
- *		When set, a PHY error was received before MAC received any
- *		data, and thus there will be no MPDU data.
- *
- * phy_err_during_mpdu_header
- *		When set, a PHY error was received before MAC received the
- *		complete MPDU header which was needed for proper decoding
- *
- * protocol_version_err
- *		Set when RXPCU detected a version error in the Frame control
- *		field
- *
- * ast_based_lookup_valid
- *		When set, AST based lookup for this frame has found a valid
- *		result.
- *
- * ranging
- *		When set, a ranging NDPA or a ranging NDP was received.
- *
  * phy_ppdu_id
  *		A ppdu counter value that PHY increments for every PPDU
  *		received. The counter value wraps around.
- *
- * ast_index
- *
- *		This field indicates the index of the AST entry corresponding
- *		to this MPDU. It is provided by the GSE module instantiated
- *		in RXPCU.
- *		A value of 0xFFFF indicates an invalid AST index, meaning
- *		that No AST entry was found or NO AST search was performed
- *
- * sw_peer_id
- *		In case of ndp or phy_err or AST_based_lookup_valid == 0,
- *		this field will be set to 0
- *		This field indicates a unique peer identifier. It is set
- *		equal to field 'sw_peer_id' from the AST entry
- *
- * frame_control_valid
- *		When set, the field Mpdu_Frame_control_field has valid information
- *
- * frame_duration_valid
- *		When set, the field Mpdu_duration_field has valid information
- *
- * mac_addr_ad1..4_valid
- *		When set, the fields mac_addr_adx_..... have valid information
- *
- * mpdu_seq_ctrl_valid
- *
- *		When set, the fields mpdu_sequence_control_field and mpdu_sequence_number
- *		have valid information as well as field
- *		For MPDUs without a sequence control field, this field will
- *		not be set.
- *
- * mpdu_qos_ctrl_valid, mpdu_ht_ctrl_valid
- *
- *		When set, the field mpdu_qos_control_field, mpdu_ht_control has valid
- *		information, For MPDUs without a QoS,HT control field, this field
- *		will not be set.
- *
- * frame_encryption_info_valid
- *
- *		When set, the encryption related info fields, like IV and
- *		PN are valid
- *		For MPDUs that are not encrypted, this will not be set.
- *
- * mpdu_fragment_number
- *
- *		Field only valid when Mpdu_sequence_control_valid is set
- *		AND Fragment_flag is set. The fragment number from the 802.11 header
- *
- * more_fragment_flag
- *
- *		The More Fragment bit setting from the MPDU header of the
- *		received frame
- *
- * fr_ds
- *
- *		Field only valid when Mpdu_frame_control_valid is set
- *		Set if the from DS bit is set in the frame control.
- *
- * to_ds
- *
- *		Field only valid when Mpdu_frame_control_valid is set
- *		Set if the to DS bit is set in the frame control.
- *
- * encrypted
- *
- *		Field only valid when Mpdu_frame_control_valid is set.
- *		Protected bit from the frame control.
- *
- * mpdu_retry
- *		Field only valid when Mpdu_frame_control_valid is set.
- *		Retry bit from the frame control.  Only valid when first_msdu is set
- *
- * mpdu_sequence_number
- *		Field only valid when Mpdu_sequence_control_valid is set.
- *
- *		The sequence number from the 802.11 header.
- * key_id
- *		The key ID octet from the IV.
- *		Field only valid when Frame_encryption_info_valid is set
- *
- * new_peer_entry
- *		Set if new RX_PEER_ENTRY TLV follows. If clear, RX_PEER_ENTRY
- *		doesn't follow so RX DECRYPTION module either uses old peer
- *		entry or not decrypt.
- *
- * decrypt_needed
- *		When RXPCU sets bit 'ast_index_not_found or ast_index_timeout',
- *		RXPCU will also ensure that this bit is NOT set. CRYPTO for that
- *		reason only needs to evaluate this bit and non of the other ones
- *
- * decap_type
- *		Used by the OLE during decapsulation. Values are defined in
- *		enum %MPDU_START_DECAP_TYPE_*.
- *
- * rx_insert_vlan_c_tag_padding
- * rx_insert_vlan_s_tag_padding
- *		Insert 4 byte of all zeros as VLAN tag or double VLAN tag if
- *		the rx payload does not have VLAN.
- *
- * strip_vlan_c_tag_decap
- * strip_vlan_s_tag_decap
- *		Strip VLAN or double VLAN during decapsulation.
- *
- * pre_delim_count
- *		The number of delimiters before this MPDU. Note that this
- *		number is cleared at PPDU start. If this MPDU is the first
- *		received MPDU in the PPDU and this MPDU gets filtered-in,
- *		this field will indicate the number of delimiters located
- *		after the last MPDU in the previous PPDU.
- *
- *		If this MPDU is located after the first received MPDU in
- *		an PPDU, this field will indicate the number of delimiters
- *		located between the previous MPDU and this MPDU.
- *
- * ampdu_flag
- *		Received frame was part of an A-MPDU.
- *
- * bar_frame
- *		Received frame is a BAR frame
- *
- * raw_mpdu
- *		Set when no 802.11 to nwifi/ethernet hdr conversion is done
- *
- * mpdu_length
- *		MPDU length before decapsulation.
  *
  * first_mpdu
  *		Indicates the first MSDU of the PPDU.  If both first_mpdu
@@ -11578,16 +10575,57 @@ struct rx_mpdu_start_qcn9274_compact {
  *		Set if the EOSP (end of service period) bit in the QoS
  *		control field is set.  Only set when first_msdu is set.
  *
+ * a_msdu_error
+ *		Set if number of MSDUs in A-MSDU is above a threshold or if the
+ *		size of the MSDU is invalid. This receive buffer will contain
+ *		all of the remainder of MSDUs in this MPDU w/o decapsulation.
  *
- * fragment_flag
- *		Fragment indication
+ * fragment
+ *		Indicates that this is an 802.11 fragment frame.  This is
+ *		set when either the more_frag bit is set in the frame
+ *		control or the fragment number is not zero.  Only set when
+ *		first_msdu is set.
  *
  * order
- *		Set if the order bit in the frame control is set.  Only
- *		set when first_msdu is set.
+ *		Set if the order bit in the frame control is set.  Only set
+ *		when first_msdu is set.
  *
- * u_apsd_trigger
- *		U-APSD trigger frame
+ * cce_match
+ *		Indicates that this status has a corresponding MSDU that
+ *		requires FW processing. The OLE will have classification
+ *		ring mask registers which will indicate the ring(s) for
+ *		packets and descriptors which need FW attention.
+ *
+ * overflow_err
+ *		PCU Receive FIFO does not have enough space to store the
+ *		full receive packet.  Enough space is reserved in the
+ *		receive FIFO for the status is written.  This MPDU remaining
+ *		packets in the PPDU will be filtered and no Ack response
+ *		will be transmitted.
+ *
+ * msdu_length_err
+ *		Indicates that the MSDU length from the 802.3 encapsulated
+ *		length field extends beyond the MPDU boundary.
+ *
+ * tcp_udp_chksum_fail
+ *		Indicates that the computed checksum (tcp_udp_chksum) did
+ *		not match the checksum in the TCP/UDP header.
+ *
+ * ip_chksum_fail
+ *		Indicates that the computed checksum did not match the
+ *		checksum in the IP header.
+ *
+ * sa_idx_invalid
+ *		Indicates no matching entry was found in the address search
+ *		table for the source MAC address.
+ *
+ * da_idx_invalid
+ *		Indicates no matching entry was found in the address search
+ *		table for the destination MAC address.
+ *
+ * rx_in_tx_decrypt_byp
+ *		Indicates that RX packet is not decrypted as Crypto is busy
+ *		with TX packet processing.
  *
  * encrypt_required
  *		Indicates that this data type frame is not encrypted even if
@@ -11599,54 +10637,475 @@ struct rx_mpdu_start_qcn9274_compact {
  *		our STA addresses.  In proxySTA it means that the TA matched
  *		an entry in our address search table with the corresponding
  *		'no_ack' bit is the address search entry cleared.
- * amsdu_present
- *		AMSDU present
  *
- * mpdu_frame_control_field
- *		Frame control field in header. Only valid when the field is marked valid.
+ * buffer_fragment
+ *		Indicates that at least one of the rx buffers has been
+ *		fragmented.  If set the FW should look at the rx_frag_info
+ *		descriptor described below.
  *
- * mpdu_duration_field
- *		Duration field in header. Only valid when the field is marked valid.
+ * mpdu_length_err
+ *		Indicates that the MPDU was pre-maturely terminated
+ *		resulting in a truncated MPDU.  Don't trust the MPDU length
+ *		field.
  *
- * mac_addr_adx
- *		MAC addresses in the received frame. Only valid when corresponding
- *		address valid bit is set
+ * tkip_mic_err
+ *		Indicates that the MPDU Michael integrity check failed
  *
- * mpdu_qos_control_field, mpdu_ht_control_field
- *		QoS/HT control fields from header. Valid only when corresponding fields
- *		are marked valid
+ * decrypt_err
+ *		Indicates that the MPDU decrypt integrity check failed
  *
- * vdev_id
- *		Virtual device associated with this peer
- *		RXOLE uses this to determine intra-BSS routing.
+ * fcs_err
+ *		Indicates that the MPDU FCS check failed
  *
- * service_code
- *		Opaque service code between PPE and Wi-Fi
- *		This field gets passed on by REO to PPE in the EDMA descriptor
- *		('REO_TO_PPE_RING').
+ * flow_idx_timeout
+ *		Indicates an unsuccessful flow search due to the expiring of
+ *		the search timer.
  *
- * priority_valid
- *		This field gets passed on by REO to PPE in the EDMA descriptor
- *		('REO_TO_PPE_RING').
+ * flow_idx_invalid
+ *		flow id is not valid.
  *
- * src_info
- *		Source (virtual) device/interface info. associated with
- *		this peer
- *		This field gets passed on by REO to PPE in the EDMA descriptor
- *		('REO_TO_PPE_RING').
+ * amsdu_parser_error
+ *		A-MSDU could not be properly de-agregated.
  *
- * multi_link_addr_ad1_ad2_valid
- *		If set, Rx OLE shall convert Address1 and Address2 of received
- *		data frames to multi-link addresses during decapsulation to eth/nwifi
+ * sa_idx_timeout
+ *		Indicates an unsuccessful search for the source MAC address
+ *		due to the expiring of the search timer.
  *
- * multi_link_addr_ad1,ad2
- *		Multi-link receiver address1,2. Only valid when corresponding
- *		valid bit is set
+ * da_idx_timeout
+ *		Indicates an unsuccessful search for the destination MAC
+ *		address due to the expiring of the search timer.
  *
- * authorize_to_send_wds
- *		If not set, RXDMA shall perform error-routing for WDS packets
- *		as the sender is not authorized and might misuse WDS frame
- *		format to inject packets with arbitrary DA/SA.
+ * msdu_limit_error
+ *		Indicates that the MSDU threshold was exceeded and thus
+ *		all the rest of the MSDUs will not be scattered and will not
+ *		be decapsulated but will be DMA'ed in RAW format as a single
+ *		MSDU buffer.
+ *
+ * da_is_valid
+ *		Indicates that OLE found a valid DA entry.
+ *
+ * da_is_mcbc
+ *		Field Only valid if da_is_valid is set. Indicates the DA address
+ *		was a Multicast or Broadcast address.
+ *
+ * sa_is_valid
+ *		Indicates that OLE found a valid SA entry.
+ *
+ * decrypt_status_code
+ *		Field provides insight into the decryption performed. Values are
+ *		defined in enum %RX_DESC_DECRYPT_STATUS_CODE*.
+ *
+ * rx_bitmap_not_updated
+ *		Frame is received, but RXPCU could not update the receive bitmap
+ *		due to (temporary) fifo constraints.
+ *
+ * msdu_done
+ *		If set indicates that the RX packet data, RX header data, RX
+ *		PPDU start descriptor, RX MPDU start/end descriptor, RX MSDU
+ *		start/end descriptors and RX Attention descriptor are all
+ *		valid.  This bit must be in the last octet of the
+ *		descriptor.
+ */
+
+#define RX_MPDU_START_INFO0_NDP_FRAME		BIT(9)
+#define RX_MPDU_START_INFO0_PHY_ERR		BIT(10)
+#define RX_MPDU_START_INFO0_PHY_ERR_MPDU_HDR	BIT(11)
+#define RX_MPDU_START_INFO0_PROTO_VER_ERR	BIT(12)
+#define RX_MPDU_START_INFO0_AST_LOOKUP_VALID	BIT(13)
+
+#define RX_MPDU_START_INFO1_MPDU_FCTRL_VALID	BIT(0)
+#define RX_MPDU_START_INFO1_MPDU_DUR_VALID	BIT(1)
+#define RX_MPDU_START_INFO1_MAC_ADDR1_VALID	BIT(2)
+#define RX_MPDU_START_INFO1_MAC_ADDR2_VALID	BIT(3)
+#define RX_MPDU_START_INFO1_MAC_ADDR3_VALID	BIT(4)
+#define RX_MPDU_START_INFO1_MAC_ADDR4_VALID	BIT(5)
+#define RX_MPDU_START_INFO1_MPDU_SEQ_CTRL_VALID	BIT(6)
+#define RX_MPDU_START_INFO1_MPDU_QOS_CTRL_VALID	BIT(7)
+#define RX_MPDU_START_INFO1_MPDU_HT_CTRL_VALID	BIT(8)
+#define RX_MPDU_START_INFO1_ENCRYPT_INFO_VALID	BIT(9)
+#define RX_MPDU_START_INFO1_MPDU_FRAG_NUMBER	GENMASK(13, 10)
+#define RX_MPDU_START_INFO1_MORE_FRAG_FLAG	BIT(14)
+#define RX_MPDU_START_INFO1_FROM_DS		BIT(16)
+#define RX_MPDU_START_INFO1_TO_DS		BIT(17)
+#define RX_MPDU_START_INFO1_ENCRYPTED		BIT(18)
+#define RX_MPDU_START_INFO1_MPDU_RETRY		BIT(19)
+#define RX_MPDU_START_INFO1_MPDU_SEQ_NUM	GENMASK(31, 20)
+
+#define RX_MPDU_START_INFO2_EPD_EN		BIT(0)
+#define RX_MPDU_START_INFO2_ALL_FRAME_ENCPD	BIT(1)
+#define RX_MPDU_START_INFO2_ENC_TYPE		GENMASK(5, 2)
+#define RX_MPDU_START_INFO2_VAR_WEP_KEY_WIDTH	GENMASK(7, 6)
+#define RX_MPDU_START_INFO2_MESH_STA		BIT(8)
+#define RX_MPDU_START_INFO2_BSSID_HIT		BIT(9)
+#define RX_MPDU_START_INFO2_BSSID_NUM		GENMASK(13, 10)
+#define RX_MPDU_START_INFO2_TID			GENMASK(17, 14)
+#define RX_MPDU_START_INFO2_TID_WCN6855		GENMASK(18, 15)
+
+#define RX_MPDU_START_INFO3_REO_DEST_IND		GENMASK(4, 0)
+#define RX_MPDU_START_INFO3_FLOW_ID_TOEPLITZ		BIT(7)
+#define RX_MPDU_START_INFO3_PKT_SEL_FP_UCAST_DATA	BIT(8)
+#define RX_MPDU_START_INFO3_PKT_SEL_FP_MCAST_DATA	BIT(9)
+#define RX_MPDU_START_INFO3_PKT_SEL_FP_CTRL_BAR		BIT(10)
+#define RX_MPDU_START_INFO3_RXDMA0_SRC_RING_SEL		GENMASK(12, 11)
+#define RX_MPDU_START_INFO3_RXDMA0_DST_RING_SEL		GENMASK(14, 13)
+
+#define RX_MPDU_START_INFO4_REO_QUEUE_DESC_HI	GENMASK(7, 0)
+#define RX_MPDU_START_INFO4_RECV_QUEUE_NUM	GENMASK(23, 8)
+#define RX_MPDU_START_INFO4_PRE_DELIM_ERR_WARN	BIT(24)
+#define RX_MPDU_START_INFO4_FIRST_DELIM_ERR	BIT(25)
+
+#define RX_MPDU_START_INFO5_KEY_ID		GENMASK(7, 0)
+#define RX_MPDU_START_INFO5_NEW_PEER_ENTRY	BIT(8)
+#define RX_MPDU_START_INFO5_DECRYPT_NEEDED	BIT(9)
+#define RX_MPDU_START_INFO5_DECAP_TYPE		GENMASK(11, 10)
+#define RX_MPDU_START_INFO5_VLAN_TAG_C_PADDING	BIT(12)
+#define RX_MPDU_START_INFO5_VLAN_TAG_S_PADDING	BIT(13)
+#define RX_MPDU_START_INFO5_STRIP_VLAN_TAG_C	BIT(14)
+#define RX_MPDU_START_INFO5_STRIP_VLAN_TAG_S	BIT(15)
+#define RX_MPDU_START_INFO5_PRE_DELIM_COUNT	GENMASK(27, 16)
+#define RX_MPDU_START_INFO5_AMPDU_FLAG		BIT(28)
+#define RX_MPDU_START_INFO5_BAR_FRAME		BIT(29)
+
+#define RX_MPDU_START_INFO6_MPDU_LEN		GENMASK(13, 0)
+#define RX_MPDU_START_INFO6_FIRST_MPDU		BIT(14)
+#define RX_MPDU_START_INFO6_MCAST_BCAST		BIT(15)
+#define RX_MPDU_START_INFO6_AST_IDX_NOT_FOUND	BIT(16)
+#define RX_MPDU_START_INFO6_AST_IDX_TIMEOUT	BIT(17)
+#define RX_MPDU_START_INFO6_POWER_MGMT		BIT(18)
+#define RX_MPDU_START_INFO6_NON_QOS		BIT(19)
+#define RX_MPDU_START_INFO6_NULL_DATA		BIT(20)
+#define RX_MPDU_START_INFO6_MGMT_TYPE		BIT(21)
+#define RX_MPDU_START_INFO6_CTRL_TYPE		BIT(22)
+#define RX_MPDU_START_INFO6_MORE_DATA		BIT(23)
+#define RX_MPDU_START_INFO6_EOSP		BIT(24)
+#define RX_MPDU_START_INFO6_FRAGMENT		BIT(25)
+#define RX_MPDU_START_INFO6_ORDER		BIT(26)
+#define RX_MPDU_START_INFO6_UAPSD_TRIGGER	BIT(27)
+#define RX_MPDU_START_INFO6_ENCRYPT_REQUIRED	BIT(28)
+#define RX_MPDU_START_INFO6_DIRECTED		BIT(29)
+
+#define RX_MPDU_START_RAW_MPDU			BIT(0)
+
+struct rx_mpdu_start_ipq8074 {
+	uint16_t info0;
+	uint16_t phy_ppdu_id;
+	uint16_t ast_index;
+	uint16_t sw_peer_id;
+	uint32_t info1;
+	uint32_t info2;
+	uint32_t pn[4];
+	uint32_t peer_meta_data;
+	uint32_t info3;
+	uint32_t reo_queue_desc_lo;
+	uint32_t info4;
+	uint32_t info5;
+	uint32_t info6;
+	uint16_t frame_ctrl;
+	uint16_t duration;
+	uint8_t addr1[IEEE80211_ADDR_LEN];
+	uint8_t addr2[IEEE80211_ADDR_LEN];
+	uint8_t addr3[IEEE80211_ADDR_LEN];
+	uint16_t seq_ctrl;
+	uint8_t addr4[IEEE80211_ADDR_LEN];
+	uint16_t qos_ctrl;
+	uint32_t ht_ctrl;
+	uint32_t raw;
+} __packed;
+
+#define RX_MPDU_START_INFO7_REO_DEST_IND		GENMASK(4, 0)
+#define RX_MPDU_START_INFO7_LMAC_PEER_ID_MSB		GENMASK(6, 5)
+#define RX_MPDU_START_INFO7_FLOW_ID_TOEPLITZ		BIT(7)
+#define RX_MPDU_START_INFO7_PKT_SEL_FP_UCAST_DATA	BIT(8)
+#define RX_MPDU_START_INFO7_PKT_SEL_FP_MCAST_DATA	BIT(9)
+#define RX_MPDU_START_INFO7_PKT_SEL_FP_CTRL_BAR		BIT(10)
+#define RX_MPDU_START_INFO7_RXDMA0_SRC_RING_SEL		GENMASK(12, 11)
+#define RX_MPDU_START_INFO7_RXDMA0_DST_RING_SEL		GENMASK(14, 13)
+
+#define RX_MPDU_START_INFO8_REO_QUEUE_DESC_HI		GENMASK(7, 0)
+#define RX_MPDU_START_INFO8_RECV_QUEUE_NUM		GENMASK(23, 8)
+#define RX_MPDU_START_INFO8_PRE_DELIM_ERR_WARN		BIT(24)
+#define RX_MPDU_START_INFO8_FIRST_DELIM_ERR		BIT(25)
+
+#define RX_MPDU_START_INFO9_EPD_EN			BIT(0)
+#define RX_MPDU_START_INFO9_ALL_FRAME_ENCPD		BIT(1)
+#define RX_MPDU_START_INFO9_ENC_TYPE			GENMASK(5, 2)
+#define RX_MPDU_START_INFO9_VAR_WEP_KEY_WIDTH		GENMASK(7, 6)
+#define RX_MPDU_START_INFO9_MESH_STA			GENMASK(9, 8)
+#define RX_MPDU_START_INFO9_BSSID_HIT			BIT(10)
+#define RX_MPDU_START_INFO9_BSSID_NUM			GENMASK(14, 11)
+#define RX_MPDU_START_INFO9_TID				GENMASK(18, 15)
+
+#define RX_MPDU_START_INFO10_RXPCU_MPDU_FLTR		GENMASK(1, 0)
+#define RX_MPDU_START_INFO10_SW_FRAME_GRP_ID		GENMASK(8, 2)
+#define RX_MPDU_START_INFO10_NDP_FRAME			BIT(9)
+#define RX_MPDU_START_INFO10_PHY_ERR			BIT(10)
+#define RX_MPDU_START_INFO10_PHY_ERR_MPDU_HDR		BIT(11)
+#define RX_MPDU_START_INFO10_PROTO_VER_ERR		BIT(12)
+#define RX_MPDU_START_INFO10_AST_LOOKUP_VALID		BIT(13)
+
+#define RX_MPDU_START_INFO11_MPDU_FCTRL_VALID		BIT(0)
+#define RX_MPDU_START_INFO11_MPDU_DUR_VALID		BIT(1)
+#define RX_MPDU_START_INFO11_MAC_ADDR1_VALID		BIT(2)
+#define RX_MPDU_START_INFO11_MAC_ADDR2_VALID		BIT(3)
+#define RX_MPDU_START_INFO11_MAC_ADDR3_VALID		BIT(4)
+#define RX_MPDU_START_INFO11_MAC_ADDR4_VALID		BIT(5)
+#define RX_MPDU_START_INFO11_MPDU_SEQ_CTRL_VALID	BIT(6)
+#define RX_MPDU_START_INFO11_MPDU_QOS_CTRL_VALID	BIT(7)
+#define RX_MPDU_START_INFO11_MPDU_HT_CTRL_VALID		BIT(8)
+#define RX_MPDU_START_INFO11_ENCRYPT_INFO_VALID		BIT(9)
+#define RX_MPDU_START_INFO11_MPDU_FRAG_NUMBER		GENMASK(13, 10)
+#define RX_MPDU_START_INFO11_MORE_FRAG_FLAG		BIT(14)
+#define RX_MPDU_START_INFO11_FROM_DS			BIT(16)
+#define RX_MPDU_START_INFO11_TO_DS			BIT(17)
+#define RX_MPDU_START_INFO11_ENCRYPTED			BIT(18)
+#define RX_MPDU_START_INFO11_MPDU_RETRY			BIT(19)
+#define RX_MPDU_START_INFO11_MPDU_SEQ_NUM		GENMASK(31, 20)
+
+#define RX_MPDU_START_INFO12_KEY_ID			GENMASK(7, 0)
+#define RX_MPDU_START_INFO12_NEW_PEER_ENTRY		BIT(8)
+#define RX_MPDU_START_INFO12_DECRYPT_NEEDED		BIT(9)
+#define RX_MPDU_START_INFO12_DECAP_TYPE			GENMASK(11, 10)
+#define RX_MPDU_START_INFO12_VLAN_TAG_C_PADDING		BIT(12)
+#define RX_MPDU_START_INFO12_VLAN_TAG_S_PADDING		BIT(13)
+#define RX_MPDU_START_INFO12_STRIP_VLAN_TAG_C		BIT(14)
+#define RX_MPDU_START_INFO12_STRIP_VLAN_TAG_S		BIT(15)
+#define RX_MPDU_START_INFO12_PRE_DELIM_COUNT		GENMASK(27, 16)
+#define RX_MPDU_START_INFO12_AMPDU_FLAG			BIT(28)
+#define RX_MPDU_START_INFO12_BAR_FRAME			BIT(29)
+#define RX_MPDU_START_INFO12_RAW_MPDU			BIT(30)
+
+#define RX_MPDU_START_INFO13_MPDU_LEN			GENMASK(13, 0)
+#define RX_MPDU_START_INFO13_FIRST_MPDU			BIT(14)
+#define RX_MPDU_START_INFO13_MCAST_BCAST		BIT(15)
+#define RX_MPDU_START_INFO13_AST_IDX_NOT_FOUND		BIT(16)
+#define RX_MPDU_START_INFO13_AST_IDX_TIMEOUT		BIT(17)
+#define RX_MPDU_START_INFO13_POWER_MGMT			BIT(18)
+#define RX_MPDU_START_INFO13_NON_QOS			BIT(19)
+#define RX_MPDU_START_INFO13_NULL_DATA			BIT(20)
+#define RX_MPDU_START_INFO13_MGMT_TYPE			BIT(21)
+#define RX_MPDU_START_INFO13_CTRL_TYPE			BIT(22)
+#define RX_MPDU_START_INFO13_MORE_DATA			BIT(23)
+#define RX_MPDU_START_INFO13_EOSP			BIT(24)
+#define RX_MPDU_START_INFO13_FRAGMENT			BIT(25)
+#define RX_MPDU_START_INFO13_ORDER			BIT(26)
+#define RX_MPDU_START_INFO13_UAPSD_TRIGGER		BIT(27)
+#define RX_MPDU_START_INFO13_ENCRYPT_REQUIRED		BIT(28)
+#define RX_MPDU_START_INFO13_DIRECTED			BIT(29)
+#define RX_MPDU_START_INFO13_AMSDU_PRESENT		BIT(30)
+
+struct rx_mpdu_start_qcn9074 {
+	uint32_t info7;
+	uint32_t reo_queue_desc_lo;
+	uint32_t info8;
+	uint32_t pn[4];
+	uint32_t info9;
+	uint32_t peer_meta_data;
+	uint16_t info10;
+	uint16_t phy_ppdu_id;
+	uint16_t ast_index;
+	uint16_t sw_peer_id;
+	uint32_t info11;
+	uint32_t info12;
+	uint32_t info13;
+	uint16_t frame_ctrl;
+	uint16_t duration;
+	uint8_t addr1[IEEE80211_ADDR_LEN];
+	uint8_t addr2[IEEE80211_ADDR_LEN];
+	uint8_t addr3[IEEE80211_ADDR_LEN];
+	uint16_t seq_ctrl;
+	uint8_t addr4[IEEE80211_ADDR_LEN];
+	uint16_t qos_ctrl;
+	uint32_t ht_ctrl;
+} __packed;
+
+struct rx_mpdu_start_wcn6855 {
+	uint32_t info3;
+	uint32_t reo_queue_desc_lo;
+	uint32_t info4;
+	uint32_t pn[4];
+	uint32_t info2;
+	uint32_t peer_meta_data;
+	uint16_t info0;
+	uint16_t phy_ppdu_id;
+	uint16_t ast_index;
+	uint16_t sw_peer_id;
+	uint32_t info1;
+	uint32_t info5;
+	uint32_t info6;
+	uint16_t frame_ctrl;
+	uint16_t duration;
+	uint8_t addr1[IEEE80211_ADDR_LEN];
+	uint8_t addr2[IEEE80211_ADDR_LEN];
+	uint8_t addr3[IEEE80211_ADDR_LEN];
+	uint16_t seq_ctrl;
+	uint8_t addr4[IEEE80211_ADDR_LEN];
+	uint16_t qos_ctrl;
+	uint32_t ht_ctrl;
+} __packed;
+
+/* rx_mpdu_start
+ *
+ * rxpcu_mpdu_filter_in_category
+ *		Field indicates what the reason was that this mpdu frame
+ *		was allowed to come into the receive path by rxpcu. Values
+ *		are defined in enum %RX_DESC_RXPCU_FILTER_*.
+ *		Note: for ndp frame, if it was expected because the preceding
+ *		NDPA was filter_pass, the setting rxpcu_filter_pass will be
+ *		used. This setting will also be used for every ndp frame in
+ *		case Promiscuous mode is enabled.
+ *
+ * sw_frame_group_id
+ *		SW processes frames based on certain classifications. Values
+ *		are defined in enum %RX_DESC_SW_FRAME_GRP_ID_*.
+ *
+ * ndp_frame
+ *		Indicates that the received frame was an NDP frame.
+ *
+ * phy_err
+ *		Indicates that PHY error was received before MAC received data.
+ *
+ * phy_err_during_mpdu_header
+ *		PHY error was received before MAC received the complete MPDU
+ *		header which was needed for proper decoding.
+ *
+ * protocol_version_err
+ *		RXPCU detected a version error in the frame control field.
+ *
+ * ast_based_lookup_valid
+ *		AST based lookup for this frame has found a valid result.
+ *
+ * phy_ppdu_id
+ *		A ppdu counter value that PHY increments for every PPDU
+ *		received. The counter value wraps around.
+ *
+ * ast_index
+ *		This field indicates the index of the AST entry corresponding
+ *		to this MPDU. It is provided by the GSE module instantiated in
+ *		RXPCU. A value of 0xFFFF indicates an invalid AST index.
+ *
+ * sw_peer_id
+ *		This field indicates a unique peer identifier. It is set equal
+ *		to field 'sw_peer_id' from the AST entry.
+ *
+ * mpdu_frame_control_valid, mpdu_duration_valid, mpdu_qos_control_valid,
+ * mpdu_ht_control_valid, frame_encryption_info_valid
+ *		Indicates that each fields have valid entries.
+ *
+ * mac_addr_adx_valid
+ *		Corresponding mac_addr_adx_{lo/hi} has valid entries.
+ *
+ * from_ds, to_ds
+ *		Valid only when mpdu_frame_control_valid is set. Indicates that
+ *		frame is received from DS and sent to DS.
+ *
+ * encrypted
+ *		Protected bit from the frame control.
+ *
+ * mpdu_retry
+ *		Retry bit from frame control. Only valid when first_msdu is set.
+ *
+ * mpdu_sequence_number
+ *		The sequence number from the 802.11 header.
+ *
+ * epd_en
+ *		If set, use EPD instead of LPD.
+ *
+ * all_frames_shall_be_encrypted
+ *		If set, all frames (data only?) shall be encrypted. If not,
+ *		RX CRYPTO shall set an error flag.
+ *
+ * encrypt_type
+ *		Values are defined in enum %HAL_ENCRYPT_TYPE_.
+ *
+ * mesh_sta
+ *		Indicates a Mesh (11s) STA.
+ *
+ * bssid_hit
+ *		 BSSID of the incoming frame matched one of the 8 BSSID
+ *		 register values.
+ *
+ * bssid_number
+ *		This number indicates which one out of the 8 BSSID register
+ *		values matched the incoming frame.
+ *
+ * tid
+ *		TID field in the QoS control field
+ *
+ * pn
+ *		The PN number.
+ *
+ * peer_meta_data
+ *		Meta data that SW has programmed in the Peer table entry
+ *		of the transmitting STA.
+ *
+ * rx_reo_queue_desc_addr_lo
+ *		Address (lower 32 bits) of the REO queue descriptor.
+ *
+ * rx_reo_queue_desc_addr_hi
+ *		Address (upper 8 bits) of the REO queue descriptor.
+ *
+ * receive_queue_number
+ *		Indicates the MPDU queue ID to which this MPDU link
+ *		descriptor belongs.
+ *
+ * pre_delim_err_warning
+ *		Indicates that a delimiter FCS error was found in between the
+ *		previous MPDU and this MPDU. Note that this is just a warning,
+ *		and does not mean that this MPDU is corrupted in any way. If
+ *		it is, there will be other errors indicated such as FCS or
+ *		decrypt errors.
+ *
+ * first_delim_err
+ *		Indicates that the first delimiter had a FCS failure.
+ *
+ * key_id
+ *		The key ID octet from the IV.
+ *
+ * new_peer_entry
+ *		Set if new RX_PEER_ENTRY TLV follows. If clear, RX_PEER_ENTRY
+ *		doesn't follow so RX DECRYPTION module either uses old peer
+ *		entry or not decrypt.
+ *
+ * decrypt_needed
+ *		When RXPCU sets bit 'ast_index_not_found or ast_index_timeout',
+ *		RXPCU will also ensure that this bit is NOT set. CRYPTO for that
+ *		reason only needs to evaluate this bit and non of the other ones
+ *
+ * decap_type
+ *		Used by the OLE during decapsulation. Values are defined in
+ *		enum %MPDU_START_DECAP_TYPE_*.
+ *
+ * rx_insert_vlan_c_tag_padding
+ * rx_insert_vlan_s_tag_padding
+ *		Insert 4 byte of all zeros as VLAN tag or double VLAN tag if
+ *		the rx payload does not have VLAN.
+ *
+ * strip_vlan_c_tag_decap
+ * strip_vlan_s_tag_decap
+ *		Strip VLAN or double VLAN during decapsulation.
+ *
+ * pre_delim_count
+ *		The number of delimiters before this MPDU. Note that this
+ *		number is cleared at PPDU start. If this MPDU is the first
+ *		received MPDU in the PPDU and this MPDU gets filtered-in,
+ *		this field will indicate the number of delimiters located
+ *		after the last MPDU in the previous PPDU.
+ *
+ *		If this MPDU is located after the first received MPDU in
+ *		an PPDU, this field will indicate the number of delimiters
+ *		located between the previous MPDU and this MPDU.
+ *
+ * ampdu_flag
+ *		Received frame was part of an A-MPDU.
+ *
+ * bar_frame
+ *		Received frame is a BAR frame
+ *
+ * mpdu_length
+ *		MPDU length before decapsulation.
+ *
+ * first_mpdu..directed
+ *		See definition in RX attention descriptor
  *
  */
 
@@ -11682,232 +11141,81 @@ enum rx_msdu_start_reception_type {
 	RX_MSDU_START_RECEPTION_TYPE_UL_MU_OFDMA_MIMO,
 };
 
-#define RX_MSDU_END_64_TLV_SRC_LINK_ID		GENMASK(24, 22)
+#define RX_MSDU_START_INFO1_MSDU_LENGTH		GENMASK(13, 0)
+#define RX_MSDU_START_INFO1_RSVD_1A		BIT(14)
+#define RX_MSDU_START_INFO1_IPSEC_ESP		BIT(15)
+#define RX_MSDU_START_INFO1_L3_OFFSET		GENMASK(22, 16)
+#define RX_MSDU_START_INFO1_IPSEC_AH		BIT(23)
+#define RX_MSDU_START_INFO1_L4_OFFSET		GENMASK(31, 24)
 
-#define RX_MSDU_END_INFO0_RXPCU_MPDU_FITLER	GENMASK(1, 0)
-#define RX_MSDU_END_INFO0_SW_FRAME_GRP_ID	GENMASK(8, 2)
+#define RX_MSDU_START_INFO2_MSDU_NUMBER		GENMASK(7, 0)
+#define RX_MSDU_START_INFO2_DECAP_TYPE		GENMASK(9, 8)
+#define RX_MSDU_START_INFO2_IPV4		BIT(10)
+#define RX_MSDU_START_INFO2_IPV6		BIT(11)
+#define RX_MSDU_START_INFO2_TCP			BIT(12)
+#define RX_MSDU_START_INFO2_UDP			BIT(13)
+#define RX_MSDU_START_INFO2_IP_FRAG		BIT(14)
+#define RX_MSDU_START_INFO2_TCP_ONLY_ACK	BIT(15)
+#define RX_MSDU_START_INFO2_DA_IS_BCAST_MCAST	BIT(16)
+#define RX_MSDU_START_INFO2_SELECTED_TOEPLITZ_HASH	GENMASK(18, 17)
+#define RX_MSDU_START_INFO2_IP_FIXED_HDR_VALID		BIT(19)
+#define RX_MSDU_START_INFO2_IP_EXTN_HDR_VALID		BIT(20)
+#define RX_MSDU_START_INFO2_IP_TCP_UDP_HDR_VALID	BIT(21)
+#define RX_MSDU_START_INFO2_MESH_CTRL_PRESENT		BIT(22)
+#define RX_MSDU_START_INFO2_LDPC			BIT(23)
+#define RX_MSDU_START_INFO2_IP4_IP6_NXT_HDR		GENMASK(31, 24)
+#define RX_MSDU_START_INFO2_DECAP_FORMAT		GENMASK(9, 8)
 
-#define RX_MSDU_END_INFO1_REPORTED_MPDU_LENGTH	GENMASK(13, 0)
+#define RX_MSDU_START_INFO3_USER_RSSI		GENMASK(7, 0)
+#define RX_MSDU_START_INFO3_PKT_TYPE		GENMASK(11, 8)
+#define RX_MSDU_START_INFO3_STBC		BIT(12)
+#define RX_MSDU_START_INFO3_SGI			GENMASK(14, 13)
+#define RX_MSDU_START_INFO3_RATE_MCS		GENMASK(18, 15)
+#define RX_MSDU_START_INFO3_RECV_BW		GENMASK(20, 19)
+#define RX_MSDU_START_INFO3_RECEPTION_TYPE	GENMASK(23, 21)
+#define RX_MSDU_START_INFO3_MIMO_SS_BITMAP	GENMASK(31, 24)
 
-#define RX_MSDU_END_INFO2_CCE_SUPER_RULE	GENMASK(13, 8)
-#define RX_MSDU_END_INFO2_CCND_TRUNCATE		BIT(14)
-#define RX_MSDU_END_INFO2_CCND_CCE_DIS		BIT(15)
-
-#define RX_MSDU_END_INFO3_DA_OFFSET		GENMASK(5, 0)
-#define RX_MSDU_END_INFO3_SA_OFFSET		GENMASK(11, 6)
-#define RX_MSDU_END_INFO3_DA_OFFSET_VALID	BIT(12)
-#define RX_MSDU_END_INFO3_SA_OFFSET_VALID	BIT(13)
-
-#define RX_MSDU_END_INFO4_TCP_FLAG		GENMASK(8, 0)
-#define RX_MSDU_END_INFO4_LRO_ELIGIBLE		BIT(9)
-
-#define RX_MSDU_END_INFO5_SA_IDX_TIMEOUT	BIT(0)
-#define RX_MSDU_END_INFO5_DA_IDX_TIMEOUT	BIT(1)
-#define RX_MSDU_END_INFO5_TO_DS			BIT(2)
-#define RX_MSDU_END_INFO5_TID			GENMASK(6, 3)
-#define RX_MSDU_END_INFO5_SA_IS_VALID		BIT(7)
-#define RX_MSDU_END_INFO5_DA_IS_VALID		BIT(8)
-#define RX_MSDU_END_INFO5_DA_IS_MCBC		BIT(9)
-#define RX_MSDU_END_INFO5_L3_HDR_PADDING	GENMASK(11, 10)
-#define RX_MSDU_END_INFO5_FIRST_MSDU		BIT(12)
-#define RX_MSDU_END_INFO5_LAST_MSDU		BIT(13)
-#define RX_MSDU_END_INFO5_FROM_DS		BIT(14)
-#define RX_MSDU_END_INFO5_IP_CHKSUM_FAIL_COPY	BIT(15)
-
-#define RX_MSDU_END_INFO6_MSDU_DROP		BIT(0)
-#define RX_MSDU_END_INFO6_REO_DEST_IND		GENMASK(5, 1)
-#define RX_MSDU_END_INFO6_FLOW_IDX		GENMASK(25, 6)
-#define RX_MSDU_END_INFO6_USE_PPE		BIT(26)
-#define RX_MSDU_END_INFO6_MESH_STA		GENMASK(28, 27)
-#define RX_MSDU_END_INFO6_VLAN_CTAG_STRIPPED	BIT(29)
-#define RX_MSDU_END_INFO6_VLAN_STAG_STRIPPED	BIT(30)
-#define RX_MSDU_END_INFO6_FRAGMENT_FLAG		BIT(31)
-
-#define RX_MSDU_END_INFO7_AGGR_COUNT		GENMASK(7, 0)
-#define RX_MSDU_END_INFO7_FLOW_AGGR_CONTN	BIT(8)
-#define RX_MSDU_END_INFO7_FISA_TIMEOUT		BIT(9)
-
-#define RX_MSDU_END_INFO7_TCPUDP_CSUM_FAIL_CPY	BIT(10)
-#define RX_MSDU_END_INFO7_MSDU_LIMIT_ERROR	BIT(11)
-#define RX_MSDU_END_INFO7_FLOW_IDX_TIMEOUT	BIT(12)
-#define RX_MSDU_END_INFO7_FLOW_IDX_INVALID	BIT(13)
-#define RX_MSDU_END_INFO7_CCE_MATCH		BIT(14)
-#define RX_MSDU_END_INFO7_AMSDU_PARSER_ERR	BIT(15)
-
-#define RX_MSDU_END_INFO8_KEY_ID		GENMASK(7, 0)
-
-#define RX_MSDU_END_INFO9_SERVICE_CODE		GENMASK(14, 6)
-#define RX_MSDU_END_INFO9_PRIORITY_VALID	BIT(15)
-#define RX_MSDU_END_INFO9_INRA_BSS		BIT(16)
-#define RX_MSDU_END_INFO9_DEST_CHIP_ID		GENMASK(18, 17)
-#define RX_MSDU_END_INFO9_MCAST_ECHO		BIT(19)
-#define RX_MSDU_END_INFO9_WDS_LEARN_EVENT	BIT(20)
-#define RX_MSDU_END_INFO9_WDS_ROAM_EVENT	BIT(21)
-#define RX_MSDU_END_INFO9_WDS_KEEP_ALIVE_EVENT	BIT(22)
-
-#define RX_MSDU_END_INFO10_MSDU_LENGTH		GENMASK(13, 0)
-#define RX_MSDU_END_INFO10_STBC			BIT(14)
-#define RX_MSDU_END_INFO10_IPSEC_ESP		BIT(15)
-#define RX_MSDU_END_INFO10_L3_OFFSET		GENMASK(22, 16)
-#define RX_MSDU_END_INFO10_IPSEC_AH		BIT(23)
-#define RX_MSDU_END_INFO10_L4_OFFSET		GENMASK(31, 24)
-
-#define RX_MSDU_END_INFO11_MSDU_NUMBER		GENMASK(7, 0)
-#define RX_MSDU_END_INFO11_DECAP_FORMAT		GENMASK(9, 8)
-#define RX_MSDU_END_INFO11_IPV4			BIT(10)
-#define RX_MSDU_END_INFO11_IPV6			BIT(11)
-#define RX_MSDU_END_INFO11_TCP			BIT(12)
-#define RX_MSDU_END_INFO11_UDP			BIT(13)
-#define RX_MSDU_END_INFO11_IP_FRAG		BIT(14)
-#define RX_MSDU_END_INFO11_TCP_ONLY_ACK		BIT(15)
-#define RX_MSDU_END_INFO11_DA_IS_BCAST_MCAST	BIT(16)
-#define RX_MSDU_END_INFO11_SEL_TOEPLITZ_HASH	GENMASK(18, 17)
-#define RX_MSDU_END_INFO11_IP_FIXED_HDR_VALID	BIT(19)
-#define RX_MSDU_END_INFO11_IP_EXTN_HDR_VALID	BIT(20)
-#define RX_MSDU_END_INFO11_IP_TCP_UDP_HDR_VALID	BIT(21)
-#define RX_MSDU_END_INFO11_MESH_CTRL_PRESENT	BIT(22)
-#define RX_MSDU_END_INFO11_LDPC			BIT(23)
-#define RX_MSDU_END_INFO11_IP4_IP6_NXT_HDR	GENMASK(31, 24)
-
-#define RX_MSDU_END_INFO12_USER_RSSI		GENMASK(7, 0)
-#define RX_MSDU_END_INFO12_PKT_TYPE		GENMASK(11, 8)
-#define RX_MSDU_END_INFO12_SGI			GENMASK(13, 12)
-#define RX_MSDU_END_INFO12_RATE_MCS		GENMASK(17, 14)
-#define RX_MSDU_END_INFO12_RECV_BW		GENMASK(20, 18)
-#define RX_MSDU_END_INFO12_RECEPTION_TYPE	GENMASK(23, 21)
-
-#define RX_MSDU_END_INFO12_MIMO_SS_BITMAP	GENMASK(30, 24)
-#define RX_MSDU_END_INFO12_MIMO_DONE_COPY	BIT(31)
-
-#define RX_MSDU_END_INFO13_FIRST_MPDU		BIT(0)
-#define RX_MSDU_END_INFO13_MCAST_BCAST		BIT(2)
-#define RX_MSDU_END_INFO13_AST_IDX_NOT_FOUND	BIT(3)
-#define RX_MSDU_END_INFO13_AST_IDX_TIMEDOUT	BIT(4)
-#define RX_MSDU_END_INFO13_POWER_MGMT		BIT(5)
-#define RX_MSDU_END_INFO13_NON_QOS		BIT(6)
-#define RX_MSDU_END_INFO13_NULL_DATA		BIT(7)
-#define RX_MSDU_END_INFO13_MGMT_TYPE		BIT(8)
-#define RX_MSDU_END_INFO13_CTRL_TYPE		BIT(9)
-#define RX_MSDU_END_INFO13_MORE_DATA		BIT(10)
-#define RX_MSDU_END_INFO13_EOSP			BIT(11)
-#define RX_MSDU_END_INFO13_A_MSDU_ERROR		BIT(12)
-#define RX_MSDU_END_INFO13_ORDER		BIT(14)
-#define RX_MSDU_END_INFO13_OVERFLOW_ERR		BIT(16)
-#define RX_MSDU_END_INFO13_MSDU_LEN_ERR		BIT(17)
-#define RX_MSDU_END_INFO13_TCP_UDP_CKSUM_FAIL	BIT(18)
-#define RX_MSDU_END_INFO13_IP_CKSUM_FAIL	BIT(19)
-#define RX_MSDU_END_INFO13_SA_IDX_INVALID	BIT(20)
-#define RX_MSDU_END_INFO13_DA_IDX_INVALID	BIT(21)
-#define RX_MSDU_END_INFO13_AMSDU_ADDR_MISMATCH	BIT(22)
-#define RX_MSDU_END_INFO13_RX_IN_TX_DECRYPT_BYP	BIT(23)
-#define RX_MSDU_END_INFO13_ENCRYPT_REQUIRED	BIT(24)
-#define RX_MSDU_END_INFO13_DIRECTED		BIT(25)
-#define RX_MSDU_END_INFO13_BUFFER_FRAGMENT	BIT(26)
-#define RX_MSDU_END_INFO13_MPDU_LEN_ERR		BIT(27)
-#define RX_MSDU_END_INFO13_TKIP_MIC_ERR		BIT(28)
-#define RX_MSDU_END_INFO13_DECRYPT_ERR		BIT(29)
-#define RX_MSDU_END_INFO13_UNDECRYPT_FRAME_ERR	BIT(30)
-#define RX_MSDU_END_INFO13_FCS_ERR		BIT(31)
-
-#define RX_MSDU_END_INFO13_WIFI_PARSER_ERR      BIT(15)
-
-#define RX_MSDU_END_INFO14_DECRYPT_STATUS_CODE	GENMASK(12, 10)
-#define RX_MSDU_END_INFO14_RX_BITMAP_NOT_UPDED	BIT(13)
-#define RX_MSDU_END_INFO14_MSDU_DONE		BIT(31)
-
-struct rx_msdu_end_qcn9274 {
+struct rx_msdu_start_ipq8074 {
 	uint16_t info0;
 	uint16_t phy_ppdu_id;
-	uint16_t ip_hdr_cksum;
-	uint16_t info1;
-	uint16_t info2;
-	uint16_t cumulative_l3_checksum;
-	uint32_t rule_indication0;
-	uint32_t ipv6_options_crc;
-	uint16_t info3;
-	uint16_t l3_type;
-	uint32_t rule_indication1;
-	uint32_t tcp_seq_num;
-	uint32_t tcp_ack_num;
-	uint16_t info4;
-	uint16_t window_size;
-	uint16_t sa_sw_peer_id;
-	uint16_t info5;
-	uint16_t sa_idx;
-	uint16_t da_idx_or_sw_peer_id;
-	uint32_t info6;
-	uint32_t fse_metadata;
-	uint16_t cce_metadata;
-	uint16_t tcp_udp_cksum;
-	uint16_t info7;
-	uint16_t cumulative_ip_length;
-	uint32_t info8;
-	uint32_t info9;
-	uint32_t info10;
-	uint32_t info11;
+	uint32_t info1;
+	uint32_t info2;
+	uint32_t toeplitz_hash;
+	uint32_t flow_id_toeplitz;
+	uint32_t info3;
+	uint32_t ppdu_start_timestamp;
+	uint32_t phy_meta_data;
+} __packed;
+
+struct rx_msdu_start_qcn9074 {
+	uint16_t info0;
+	uint16_t phy_ppdu_id;
+	uint32_t info1;
+	uint32_t info2;
+	uint32_t toeplitz_hash;
+	uint32_t flow_id_toeplitz;
+	uint32_t info3;
+	uint32_t ppdu_start_timestamp;
+	uint32_t phy_meta_data;
+	uint16_t vlan_ctag_c1;
+	uint16_t vlan_stag_c1;
+} __packed;
+
+struct rx_msdu_start_wcn6855 {
+	uint16_t info0;
+	uint16_t phy_ppdu_id;
+	uint32_t info1;
+	uint32_t info2;
+	uint32_t toeplitz_hash;
+	uint32_t flow_id_toeplitz;
+	uint32_t info3;
+	uint32_t ppdu_start_timestamp;
+	uint32_t phy_meta_data;
 	uint16_t vlan_ctag_ci;
 	uint16_t vlan_stag_ci;
-	uint32_t peer_meta_data;
-	uint32_t info12;
-	uint32_t flow_id_toeplitz;
-	uint32_t ppdu_start_timestamp_63_32;
-	uint32_t phy_meta_data;
-	uint32_t ppdu_start_timestamp_31_0;
-	uint32_t toeplitz_hash_2_or_4;
-	uint16_t res0;
-	uint16_t sa_15_0;
-	uint32_t sa_47_16;
-	uint32_t info13;
-	uint32_t info14;
 } __packed;
 
-#define QCN9274_MSDU_END_SELECT_MSDU_END_TAG				BIT(0)
-#define QCN9274_MSDU_END_SELECT_INFO0_PHY_PPDUID_IP_HDR_CSUM_INFO1	BIT(1)
-#define QCN9274_MSDU_END_SELECT_INFO2_CUMULATIVE_CSUM_RULE_IND_0	BIT(2)
-#define QCN9274_MSDU_END_SELECT_IPV6_OP_CRC_INFO3_TYPE13		BIT(3)
-#define QCN9274_MSDU_END_SELECT_RULE_IND_1_TCP_SEQ_NUM			BIT(4)
-#define QCN9274_MSDU_END_SELECT_TCP_ACK_NUM_INFO4_WINDOW_SIZE		BIT(5)
-#define QCN9274_MSDU_END_SELECT_SA_SW_PER_ID_INFO5_SA_DA_ID		BIT(6)
-#define QCN9274_MSDU_END_SELECT_INFO6_FSE_METADATA			BIT(7)
-#define QCN9274_MSDU_END_SELECT_CCE_MDATA_TCP_UDP_CSUM_INFO7_IP_LEN	BIT(8)
-#define QCN9274_MSDU_END_SELECT_INFO8_INFO9				BIT(9)
-#define QCN9274_MSDU_END_SELECT_INFO10_INFO11				BIT(10)
-#define QCN9274_MSDU_END_SELECT_VLAN_CTAG_STAG_CI_PEER_MDATA		BIT(11)
-#define QCN9274_MSDU_END_SELECT_INFO12_AND_FLOW_ID_TOEPLITZ		BIT(12)
-#define QCN9274_MSDU_END_SELECT_PPDU_START_TS_63_32_PHY_MDATA		BIT(13)
-#define QCN9274_MSDU_END_SELECT_PPDU_START_TS_31_0_TOEPLITZ_HASH_2_4	BIT(14)
-#define QCN9274_MSDU_END_SELECT_RES0_SA_47_0				BIT(15)
-#define QCN9274_MSDU_END_SELECT_INFO13_INFO14				BIT(16)
-
-#define QCN9274_MSDU_END_WMASK (QCN9274_MSDU_END_SELECT_MSDU_END_TAG |	\
-		QCN9274_MSDU_END_SELECT_SA_SW_PER_ID_INFO5_SA_DA_ID |	\
-		QCN9274_MSDU_END_SELECT_INFO10_INFO11 |			\
-		QCN9274_MSDU_END_SELECT_INFO12_AND_FLOW_ID_TOEPLITZ |	\
-		QCN9274_MSDU_END_SELECT_PPDU_START_TS_63_32_PHY_MDATA |	\
-		QCN9274_MSDU_END_SELECT_INFO13_INFO14)
-
-/* The below rx_msdu_end_qcn9274_compact structure is tied with the mask value
- * QCN9274_MSDU_END_WMASK. If the mask value changes the structure will also
- * change.
- */
-
-struct rx_msdu_end_qcn9274_compact {
-	uint64_t msdu_end_tag;
-	uint16_t sa_sw_peer_id;
-	uint16_t info5;
-	uint16_t sa_idx;
-	uint16_t da_idx_or_sw_peer_id;
-	uint32_t info10;
-	uint32_t info11;
-	uint32_t info12;
-	uint32_t flow_id_toeplitz;
-	uint32_t ppdu_start_timestamp_63_32;
-	uint32_t phy_meta_data;
-	uint32_t info13;
-	uint32_t info14;
-} __packed;
-
-/* rx_msdu_end
+/* rx_msdu_start
  *
  * rxpcu_mpdu_filter_in_category
  *		Field indicates what the reason was that this mpdu frame
@@ -11922,265 +11230,8 @@ struct rx_msdu_end_qcn9274_compact {
  *		A ppdu counter value that PHY increments for every PPDU
  *		received. The counter value wraps around.
  *
- * ip_hdr_cksum
- *		This can include the IP header checksum or the pseudo
- *		header checksum used by TCP/UDP checksum.
- *
- * reported_mpdu_length
- *		MPDU length before decapsulation. Only valid when first_msdu is
- *		set. This field is taken directly from the length field of the
- *		A-MPDU delimiter or the preamble length field for non-A-MPDU
- *		frames.
- *
- * cce_super_rule
- *		Indicates the super filter rule.
- *
- * cce_classify_not_done_truncate
- *		Classification failed due to truncated frame.
- *
- * cce_classify_not_done_cce_dis
- *		Classification failed due to CCE global disable
- *
- * cumulative_l3_checksum
- *		FISA: IP header checksum including the total MSDU length
- *		that is part of this flow aggregated so far, reported if
- *		'RXOLE_R0_FISA_CTRL. CHKSUM_CUM_IP_LEN_EN' is set
- *
- * rule_indication
- *		Bitmap indicating which of rules have matched.
- *
- * ipv6_options_crc
- *		32 bit CRC computed out of  IP v6 extension headers.
- *
- * da_offset
- *		Offset into MSDU buffer for DA.
- *
- * sa_offset
- *		Offset into MSDU buffer for SA.
- *
- * da_offset_valid
- *		da_offset field is valid. This will be set to 0 in case
- *		of a dynamic A-MSDU when DA is compressed.
- *
- * sa_offset_valid
- *		sa_offset field is valid. This will be set to 0 in case
- *		of a dynamic A-MSDU when SA is compressed.
- *
- * l3_type
- *		The 16-bit type value indicating the type of L3 later
- *		extracted from LLC/SNAP, set to zero if SNAP is not
- *		available.
- *
- * tcp_seq_number
- *		TCP sequence number.
- *
- * tcp_ack_number
- *		TCP acknowledge number.
- *
- * tcp_flag
- *		TCP flags {NS, CWR, ECE, URG, ACK, PSH, RST, SYN, FIN}.
- *
- * lro_eligible
- *		Computed out of TCP and IP fields to indicate that this
- *		MSDU is eligible for LRO.
- *
- * window_size
- *		TCP receive window size.
- *
- * sa_sw_peer_id
- *		sw_peer_id from the address search entry corresponding to the
- *		source address of the MSDU.
- *
- * sa_idx_timeout
- *		Indicates an unsuccessful MAC source address search due to the
- *		expiring of the search timer.
- *
- * da_idx_timeout
- *		Indicates an unsuccessful MAC destination address search due to
- *		the expiring of the search timer.
- *
- * to_ds
- *		Set if the to DS bit is set in the frame control.
- *
- * tid
- *		TID field in the QoS control field
- *
- * sa_is_valid
- *		Indicates that OLE found a valid SA entry.
- *
- * da_is_valid
- *		Indicates that OLE found a valid DA entry.
- *
- * da_is_mcbc
- *		Field Only valid if da_is_valid is set. Indicates the DA address
- *		was a Multicast of Broadcast address.
- *
- * l3_header_padding
- *		Number of bytes padded  to make sure that the L3 header will
- *		always start of a Dword boundary.
- *
- * first_msdu
- *		Indicates the first MSDU of A-MSDU. If both first_msdu and
- *		last_msdu are set in the MSDU then this is a non-aggregated MSDU
- *		frame: normal MPDU. Interior MSDU in an A-MSDU shall have both
- *		first_mpdu and last_mpdu bits set to 0.
- *
- * last_msdu
- *		Indicates the last MSDU of the A-MSDU. MPDU end status is only
- *		valid when last_msdu is set.
- *
- * fr_ds
- *		Set if the from DS bit is set in the frame control.
- *
- * ip_chksum_fail_copy
- *		Indicates that the computed checksum did not match the
- *		checksum in the IP header.
- *
- * sa_idx
- *		The offset in the address table which matches the MAC source
- *		address.
- *
- * da_idx_or_sw_peer_id
- *		Based on a register configuration in RXOLE, this field will
- *		contain:
- *		The offset in the address table which matches the MAC destination
- *		address
- *		OR:
- *		sw_peer_id from the address search entry corresponding to
- *		the destination address of the MSDU
- *
- * msdu_drop
- *		REO shall drop this MSDU and not forward it to any other ring.
- *
- *		The id of the reo exit ring where the msdu frame shall push
- *		after (MPDU level) reordering has finished. Values are defined
- *		in enum %HAL_RX_MSDU_DESC_REO_DEST_IND_.
- *
- * flow_idx
- *		Flow table index.
- *
- * use_ppe
- *		Indicates to RXDMA to ignore the REO_destination_indication
- *		and use a programmed value corresponding to the REO2PPE
- *		ring
- *
- * mesh_sta
- *		When set, this is a Mesh (11s) STA.
- *
- * vlan_ctag_stripped
- *		Set by RXOLE if it stripped 4-bytes of C-VLAN Tag from the
- *		packet
- *
- * vlan_stag_stripped
- *		Set by RXOLE if it stripped 4-bytes of S-VLAN Tag from the
- *		packet
- *
- * fragment_flag
- *		Indicates that this is an 802.11 fragment frame.  This is
- *		set when either the more_frag bit is set in the frame control
- *		or the fragment number is not zero.  Only set when first_msdu
- *		is set.
- *
- * fse_metadata
- *		FSE related meta data.
- *
- * cce_metadata
- *		CCE related meta data.
- *
- * tcp_udp_chksum
- *		The value of the computed TCP/UDP checksum.  A mode bit
- *		selects whether this checksum is the full checksum or the
- *		partial checksum which does not include the pseudo header.
- *
- * aggregation_count
- *		Number of MSDU's aggregated so far
- *
- * flow_aggregation_continuation
- *		To indicate that this MSDU can be aggregated with
- *		the previous packet with the same flow id
- *
- * fisa_timeout
- *		To indicate that the aggregation has restarted for
- *		this flow due to timeout
- *
- * tcp_udp_chksum_fail
- *		Indicates that the computed checksum (tcp_udp_chksum) did
- *		not match the checksum in the TCP/UDP header.
- *
- * msdu_limit_error
- *		Indicates that the MSDU threshold was exceeded and thus all the
- *		rest of the MSDUs will not be scattered and will not be
- *		decapsulated but will be DMA'ed in RAW format as a single MSDU.
- *
- * flow_idx_timeout
- *		Indicates an unsuccessful flow search due to the expiring of
- *		the search timer.
- *
- * flow_idx_invalid
- *		flow id is not valid.
- *
- * cce_match
- *		Indicates that this status has a corresponding MSDU that
- *		requires FW processing. The OLE will have classification
- *		ring mask registers which will indicate the ring(s) for
- *		packets and descriptors which need FW attention.
- *
- * amsdu_parser_error
- *		A-MSDU could not be properly de-agregated.
- *
- * cumulative_ip_length
- *		Total MSDU length that is part of this flow aggregated
- *		so far
- *
- * key_id
- *		The key ID octet from the IV. Only valid when first_msdu is set.
- *
- * service_code
- *		Opaque service code between PPE and Wi-Fi
- *
- * priority_valid
- *		This field gets passed on by REO to PPE in the EDMA descriptor
- *
- * intra_bss
- *		This packet needs intra-BSS routing by SW as the 'vdev_id'
- *		for the destination is the same as 'vdev_id' (from 'RX_MPDU_PCU_START')
- *		that this MSDU was got in.
- *
- * dest_chip_id
- *		If intra_bss is set, copied by RXOLE from 'ADDR_SEARCH_ENTRY'
- *		to support intra-BSS routing with multi-chip multi-link
- *		operation. This indicates into which chip's TCL the packet should be
- *		queueued
- *
- * multicast_echo
- *		If set, this packet is a multicast echo, i.e. the DA is
- *		multicast and Rx OLE SA search with mcast_echo_check = 1
- *		passed. RXDMA should release such packets to WBM.
- *
- * wds_learning_event
- *		If set, this packet has an SA search failure with WDS learning
- *		enabled for the peer. RXOLE should route this TLV to the
- *		RXDMA0 status ring to notify FW.
- *
- * wds_roaming_event
- *		If set, this packet's SA 'Sw_peer_id' mismatches the 'Sw_peer_id'
- *		of the peer through which the packet was got, indicating
- *		the SA node has roamed. RXOLE should route this TLV to
- *		the RXDMA0 status ring to notify FW.
- *
- * wds_keep_alive_event
- *		If set, the AST timestamp for this packet's SA is older
- *		than the current timestamp by more than a threshold programmed
- *		in RXOLE. RXOLE should route this TLV to the RXDMA0 status
- *		ring to notify FW to keep the AST entry for the SA alive.
- *
  * msdu_length
  *		MSDU length in bytes after decapsulation.
- *		This field is still valid for MPDU frames without A-MSDU.
- *		It still represents MSDU length after decapsulation
- *
- * stbc
- *		When set, use STBC transmission rates.
  *
  * ipsec_esp
  *		Set if IPv4/v6 packet is using IPsec ESP.
@@ -12271,23 +11322,34 @@ struct rx_msdu_end_qcn9274_compact {
  *		For IPv4, this is the 8 bit protocol field set). For IPv6 this
  *		is the 8 bit next_header field.
  *
+ * toeplitz_hash_2_or_4
+ *		Controlled by RxOLE register - If register bit set to 0,
+ *		Toeplitz hash is computed over 2-tuple IPv4 or IPv6 src/dest
+ *		addresses; otherwise, toeplitz hash is computed over 4-tuple
+ *		IPv4 or IPv6 src/dest addresses and src/dest ports.
  *
- * vlan_ctag_ci
- *		2 bytes of C-VLAN Tag Control Information from WHO_L2_LLC
+ * flow_id_toeplitz
+ *		Toeplitz hash of 5-tuple
+ *		{IP source address, IP destination address, IP source port, IP
+ *		destination port, L4 protocol}  in case of non-IPSec.
  *
- * vlan_stag_ci
- *		2 bytes of S-VLAN Tag Control Information from WHO_L2_LLC
- *		in case of double VLAN
+ *		In case of IPSec - Toeplitz hash of 4-tuple
+ *		{IP source address, IP destination address, SPI, L4 protocol}
  *
- * peer_meta_data
- *		Meta data that SW has programmed in the Peer table entry
- *		of the transmitting STA.
+ *		The relevant Toeplitz key registers are provided in RxOLE's
+ *		instance of common parser module. These registers are separate
+ *		from the Toeplitz keys used by ASE/FSE modules inside RxOLE.
+ *		The actual value will be passed on from common parser module
+ *		to RxOLE in one of the WHO_* TLVs.
  *
  * user_rssi
  *		RSSI for this user
  *
  * pkt_type
  *		Values are defined in enum %RX_MSDU_START_PKT_TYPE_*.
+ *
+ * stbc
+ *		When set, use STBC transmission rates.
  *
  * sgi
  *		Field only valid when pkt type is HT, VHT or HE. Values are
@@ -12317,27 +11379,6 @@ struct rx_msdu_end_qcn9274_compact {
  *		0 - spatial stream not used for this reception
  *		1 - spatial stream used for this reception
  *
- * msdu_done_copy
- *		If set indicates that the RX packet data, RX header data,
- *		RX PPDU start descriptor, RX MPDU start/end descriptor,
- *		RX MSDU start/end descriptors and RX Attention descriptor
- *		are all valid.  This bit is in the last 64-bit of the descriptor
- *		expected to be subscribed in future hardware.
- *
- * flow_id_toeplitz
- *		Toeplitz hash of 5-tuple
- *		{IP source address, IP destination address, IP source port, IP
- *		destination port, L4 protocol}  in case of non-IPSec.
- *
- *		In case of IPSec - Toeplitz hash of 4-tuple
- *		{IP source address, IP destination address, SPI, L4 protocol}
- *
- *		The relevant Toeplitz key registers are provided in RxOLE's
- *		instance of common parser module. These registers are separate
- *		from the Toeplitz keys used by ASE/FSE modules inside RxOLE.
- *		The actual value will be passed on from common parser module
- *		to RxOLE in one of the WHO_* TLVs.
- *
  * ppdu_start_timestamp
  *		Timestamp that indicates when the PPDU that contained this MPDU
  *		started on the medium.
@@ -12345,81 +11386,360 @@ struct rx_msdu_end_qcn9274_compact {
  * phy_meta_data
  *		SW programmed Meta data provided by the PHY. Can be used for SW
  *		to indicate the channel the device is on.
+ */
+
+#define RX_MSDU_END_INFO0_RXPCU_MPDU_FITLER	GENMASK(1, 0)
+#define RX_MSDU_END_INFO0_SW_FRAME_GRP_ID	GENMASK(8, 2)
+
+#define RX_MSDU_END_INFO1_KEY_ID		GENMASK(7, 0)
+#define RX_MSDU_END_INFO1_CCE_SUPER_RULE	GENMASK(13, 8)
+#define RX_MSDU_END_INFO1_CCND_TRUNCATE		BIT(14)
+#define RX_MSDU_END_INFO1_CCND_CCE_DIS		BIT(15)
+#define RX_MSDU_END_INFO1_EXT_WAPI_PN		GENMASK(31, 16)
+
+#define RX_MSDU_END_INFO2_REPORTED_MPDU_LEN	GENMASK(13, 0)
+#define RX_MSDU_END_INFO2_FIRST_MSDU		BIT(14)
+#define RX_MSDU_END_INFO2_FIRST_MSDU_WCN6855	BIT(28)
+#define RX_MSDU_END_INFO2_LAST_MSDU		BIT(15)
+#define RX_MSDU_END_INFO2_LAST_MSDU_WCN6855	BIT(29)
+#define RX_MSDU_END_INFO2_SA_IDX_TIMEOUT	BIT(16)
+#define RX_MSDU_END_INFO2_DA_IDX_TIMEOUT	BIT(17)
+#define RX_MSDU_END_INFO2_MSDU_LIMIT_ERR	BIT(18)
+#define RX_MSDU_END_INFO2_FLOW_IDX_TIMEOUT	BIT(19)
+#define RX_MSDU_END_INFO2_FLOW_IDX_INVALID	BIT(20)
+#define RX_MSDU_END_INFO2_WIFI_PARSER_ERR	BIT(21)
+#define RX_MSDU_END_INFO2_AMSDU_PARSET_ERR	BIT(22)
+#define RX_MSDU_END_INFO2_SA_IS_VALID		BIT(23)
+#define RX_MSDU_END_INFO2_DA_IS_VALID		BIT(24)
+#define RX_MSDU_END_INFO2_DA_IS_MCBC		BIT(25)
+#define RX_MSDU_END_INFO2_L3_HDR_PADDING	GENMASK(27, 26)
+
+#define RX_MSDU_END_INFO3_TCP_FLAG		GENMASK(8, 0)
+#define RX_MSDU_END_INFO3_LRO_ELIGIBLE		BIT(9)
+
+#define RX_MSDU_END_INFO4_DA_OFFSET		GENMASK(5, 0)
+#define RX_MSDU_END_INFO4_SA_OFFSET		GENMASK(11, 6)
+#define RX_MSDU_END_INFO4_DA_OFFSET_VALID	BIT(12)
+#define RX_MSDU_END_INFO4_SA_OFFSET_VALID	BIT(13)
+#define RX_MSDU_END_INFO4_L3_TYPE		GENMASK(31, 16)
+
+#define RX_MSDU_END_INFO5_MSDU_DROP		BIT(0)
+#define RX_MSDU_END_INFO5_REO_DEST_IND		GENMASK(5, 1)
+#define RX_MSDU_END_INFO5_FLOW_IDX		GENMASK(25, 6)
+
+struct rx_msdu_end_ipq8074 {
+	uint16_t info0;
+	uint16_t phy_ppdu_id;
+	uint16_t ip_hdr_cksum;
+	uint16_t tcp_udp_cksum;
+	uint32_t info1;
+	uint32_t ext_wapi_pn[2];
+	uint32_t info2;
+	uint32_t ipv6_options_crc;
+	uint32_t tcp_seq_num;
+	uint32_t tcp_ack_num;
+	uint16_t info3;
+	uint16_t window_size;
+	uint32_t info4;
+	uint32_t rule_indication[2];
+	uint16_t sa_idx;
+	uint16_t da_idx;
+	uint32_t info5;
+	uint32_t fse_metadata;
+	uint16_t cce_metadata;
+	uint16_t sa_sw_peer_id;
+} __packed;
+
+struct rx_msdu_end_wcn6855 {
+	uint16_t info0;
+	uint16_t phy_ppdu_id;
+	uint16_t ip_hdr_cksum;
+	uint16_t reported_mpdu_len;
+	uint32_t info1;
+	uint32_t ext_wapi_pn[2];
+	uint32_t info4;
+	uint32_t ipv6_options_crc;
+	uint32_t tcp_seq_num;
+	uint32_t tcp_ack_num;
+	uint16_t info3;
+	uint16_t window_size;
+	uint32_t info2;
+	uint16_t sa_idx;
+	uint16_t da_idx;
+	uint32_t info5;
+	uint32_t fse_metadata;
+	uint16_t cce_metadata;
+	uint16_t sa_sw_peer_id;
+	uint32_t rule_indication[2];
+	uint32_t info6;
+	uint32_t info7;
+} __packed;
+
+#define RX_MSDU_END_MPDU_LENGTH_INFO		GENMASK(13, 0)
+
+#define RX_MSDU_END_INFO2_DA_OFFSET		GENMASK(5, 0)
+#define RX_MSDU_END_INFO2_SA_OFFSET		GENMASK(11, 6)
+#define RX_MSDU_END_INFO2_DA_OFFSET_VALID	BIT(12)
+#define RX_MSDU_END_INFO2_SA_OFFSET_VALID	BIT(13)
+#define RX_MSDU_END_INFO2_L3_TYPE		GENMASK(31, 16)
+
+#define RX_MSDU_END_INFO4_SA_IDX_TIMEOUT	BIT(0)
+#define RX_MSDU_END_INFO4_DA_IDX_TIMEOUT	BIT(1)
+#define RX_MSDU_END_INFO4_MSDU_LIMIT_ERR	BIT(2)
+#define RX_MSDU_END_INFO4_FLOW_IDX_TIMEOUT	BIT(3)
+#define RX_MSDU_END_INFO4_FLOW_IDX_INVALID	BIT(4)
+#define RX_MSDU_END_INFO4_WIFI_PARSER_ERR	BIT(5)
+#define RX_MSDU_END_INFO4_AMSDU_PARSER_ERR	BIT(6)
+#define RX_MSDU_END_INFO4_SA_IS_VALID		BIT(7)
+#define RX_MSDU_END_INFO4_DA_IS_VALID		BIT(8)
+#define RX_MSDU_END_INFO4_DA_IS_MCBC		BIT(9)
+#define RX_MSDU_END_INFO4_L3_HDR_PADDING	GENMASK(11, 10)
+#define RX_MSDU_END_INFO4_FIRST_MSDU		BIT(12)
+#define RX_MSDU_END_INFO4_LAST_MSDU		BIT(13)
+
+#define RX_MSDU_END_INFO6_AGGR_COUNT		GENMASK(7, 0)
+#define RX_MSDU_END_INFO6_FLOW_AGGR_CONTN	BIT(8)
+#define RX_MSDU_END_INFO6_FISA_TIMEOUT		BIT(9)
+
+struct rx_msdu_end_qcn9074 {
+	uint16_t info0;
+	uint16_t phy_ppdu_id;
+	uint16_t ip_hdr_cksum;
+	uint16_t mpdu_length_info;
+	uint32_t info1;
+	uint32_t rule_indication[2];
+	uint32_t info2;
+	uint32_t ipv6_options_crc;
+	uint32_t tcp_seq_num;
+	uint32_t tcp_ack_num;
+	uint16_t info3;
+	uint16_t window_size;
+	uint16_t tcp_udp_cksum;
+	uint16_t info4;
+	uint16_t sa_idx;
+	uint16_t da_idx;
+	uint32_t info5;
+	uint32_t fse_metadata;
+	uint16_t cce_metadata;
+	uint16_t sa_sw_peer_id;
+	uint32_t info6;
+	uint16_t cum_l4_cksum;
+	uint16_t cum_ip_length;
+} __packed;
+
+/* rx_msdu_end
  *
- * toeplitz_hash_2_or_4
- *		Controlled by multiple RxOLE registers for TCP/UDP over
- *		IPv4/IPv6 - Either, Toeplitz hash computed over 2-tuple
- *		IPv4 or IPv6 src/dest addresses is reported; or, Toeplitz
- *		hash computed over 4-tuple IPv4 or IPv6 src/dest addresses
- *		and src/dest ports is reported. The Flow_id_toeplitz hash
- *		can also be reported here. Usually the hash reported here
- *		is the one used for hash-based REO routing (see use_flow_id_toeplitz_clfy
- *		in 'RXPT_CLASSIFY_INFO').
+ * rxpcu_mpdu_filter_in_category
+ *		Field indicates what the reason was that this mpdu frame
+ *		was allowed to come into the receive path by rxpcu. Values
+ *		are defined in enum %RX_DESC_RXPCU_FILTER_*.
  *
- * sa
- *		Source MAC address
+ * sw_frame_group_id
+ *		SW processes frames based on certain classifications. Values
+ *		are defined in enum %RX_DESC_SW_FRAME_GRP_ID_*.
  *
- * first_mpdu
- *		Indicates the first MSDU of the PPDU.  If both first_mpdu
- *		and last_mpdu are set in the MSDU then this is a not an
- *		A-MPDU frame but a stand alone MPDU.  Interior MPDU in an
- *		A-MPDU shall have both first_mpdu and last_mpdu bits set to
- *		0.  The PPDU start status will only be valid when this bit
- *		is set.
+ * phy_ppdu_id
+ *		A ppdu counter value that PHY increments for every PPDU
+ *		received. The counter value wraps around.
  *
- * mcast_bcast
- *		Multicast / broadcast indicator.  Only set when the MAC
- *		address 1 bit 0 is set indicating mcast/bcast and the BSSID
- *		matches one of the 4 BSSID registers. Only set when
- *		first_msdu is set.
+ * ip_hdr_cksum
+ *		This can include the IP header checksum or the pseudo
+ *		header checksum used by TCP/UDP checksum.
  *
- * ast_index_not_found
- *		Only valid when first_msdu is set. Indicates no AST matching
- *		entries within the max search count.
+ * tcp_udp_chksum
+ *		The value of the computed TCP/UDP checksum.  A mode bit
+ *		selects whether this checksum is the full checksum or the
+ *		partial checksum which does not include the pseudo header.
  *
- * ast_index_timeout
- *		Only valid when first_msdu is set. Indicates an unsuccessful
- *		search in the address search table due to timeout.
+ * key_id
+ *		The key ID octet from the IV. Only valid when first_msdu is set.
  *
- * power_mgmt
- *		Power management bit set in the 802.11 header.  Only set
- *		when first_msdu is set.
+ * cce_super_rule
+ *		Indicates the super filter rule.
  *
- * non_qos
- *		Set if packet is not a non-QoS data frame.  Only set when
- *		first_msdu is set.
+ * cce_classify_not_done_truncate
+ *		Classification failed due to truncated frame.
  *
- * null_data
- *		Set if frame type indicates either null data or QoS null
- *		data format.  Only set when first_msdu is set.
+ * cce_classify_not_done_cce_dis
+ *		Classification failed due to CCE global disable
  *
- * mgmt_type
- *		Set if packet is a management packet.  Only set when
- *		first_msdu is set.
+ * ext_wapi_pn*
+ *		Extension PN (packet number) which is only used by WAPI.
  *
- * ctrl_type
- *		Set if packet is a control packet.  Only set when first_msdu
- *		is set.
+ * reported_mpdu_length
+ *		MPDU length before decapsulation. Only valid when first_msdu is
+ *		set. This field is taken directly from the length field of the
+ *		A-MPDU delimiter or the preamble length field for non-A-MPDU
+ *		frames.
  *
- * more_data
- *		Set if more bit in frame control is set.  Only set when
- *		first_msdu is set.
+ * first_msdu
+ *		Indicates the first MSDU of A-MSDU. If both first_msdu and
+ *		last_msdu are set in the MSDU then this is a non-aggregated MSDU
+ *		frame: normal MPDU. Interior MSDU in an A-MSDU shall have both
+ *		first_mpdu and last_mpdu bits set to 0.
  *
- * eosp
- *		Set if the EOSP (end of service period) bit in the QoS
- *		control field is set.  Only set when first_msdu is set.
+ * last_msdu
+ *		Indicates the last MSDU of the A-MSDU. MPDU end status is only
+ *		valid when last_msdu is set.
  *
- * a_msdu_error
- *		Set if number of MSDUs in A-MSDU is above a threshold or if the
- *		size of the MSDU is invalid. This receive buffer will contain
- *		all of the remainder of MSDUs in this MPDU w/o decapsulation.
+ * sa_idx_timeout
+ *		Indicates an unsuccessful MAC source address search due to the
+ *		expiring of the search timer.
  *
- * order
- *		Set if the order bit in the frame control is set.  Only
- *		set when first_msdu is set.
+ * da_idx_timeout
+ *		Indicates an unsuccessful MAC destination address search due to
+ *		the expiring of the search timer.
  *
- * wifi_parser_error
- *		Indicates that the WiFi frame has one of the following errors
+ * msdu_limit_error
+ *		Indicates that the MSDU threshold was exceeded and thus all the
+ *		rest of the MSDUs will not be scattered and will not be
+ *		decapsulated but will be DMA'ed in RAW format as a single MSDU.
+ *
+ * flow_idx_timeout
+ *		Indicates an unsuccessful flow search due to the expiring of
+ *		the search timer.
+ *
+ * flow_idx_invalid
+ *		flow id is not valid.
+ *
+ * amsdu_parser_error
+ *		A-MSDU could not be properly de-agregated.
+ *
+ * sa_is_valid
+ *		Indicates that OLE found a valid SA entry.
+ *
+ * da_is_valid
+ *		Indicates that OLE found a valid DA entry.
+ *
+ * da_is_mcbc
+ *		Field Only valid if da_is_valid is set. Indicates the DA address
+ *		was a Multicast of Broadcast address.
+ *
+ * l3_header_padding
+ *		Number of bytes padded  to make sure that the L3 header will
+ *		always start of a Dword boundary.
+ *
+ * ipv6_options_crc
+ *		32 bit CRC computed out of  IP v6 extension headers.
+ *
+ * tcp_seq_number
+ *		TCP sequence number.
+ *
+ * tcp_ack_number
+ *		TCP acknowledge number.
+ *
+ * tcp_flag
+ *		TCP flags {NS, CWR, ECE, URG, ACK, PSH, RST, SYN, FIN}.
+ *
+ * lro_eligible
+ *		Computed out of TCP and IP fields to indicate that this
+ *		MSDU is eligible for LRO.
+ *
+ * window_size
+ *		TCP receive window size.
+ *
+ * da_offset
+ *		Offset into MSDU buffer for DA.
+ *
+ * sa_offset
+ *		Offset into MSDU buffer for SA.
+ *
+ * da_offset_valid
+ *		da_offset field is valid. This will be set to 0 in case
+ *		of a dynamic A-MSDU when DA is compressed.
+ *
+ * sa_offset_valid
+ *		sa_offset field is valid. This will be set to 0 in case
+ *		of a dynamic A-MSDU when SA is compressed.
+ *
+ * l3_type
+ *		The 16-bit type value indicating the type of L3 later
+ *		extracted from LLC/SNAP, set to zero if SNAP is not
+ *		available.
+ *
+ * rule_indication
+ *		Bitmap indicating which of rules have matched.
+ *
+ * sa_idx
+ *		The offset in the address table which matches MAC source address
+ *
+ * da_idx
+ *		The offset in the address table which matches MAC destination
+ *		address.
+ *
+ * msdu_drop
+ *		REO shall drop this MSDU and not forward it to any other ring.
+ *
+ * reo_destination_indication
+ *		The id of the reo exit ring where the msdu frame shall push
+ *		after (MPDU level) reordering has finished. Values are defined
+ *		in enum %HAL_RX_MSDU_DESC_REO_DEST_IND_.
+ *
+ * flow_idx
+ *		Flow table index.
+ *
+ * fse_metadata
+ *		FSE related meta data.
+ *
+ * cce_metadata
+ *		CCE related meta data.
+ *
+ * sa_sw_peer_id
+ *		sw_peer_id from the address search entry corresponding to the
+ *		source address of the MSDU.
+ */
+
+enum rx_mpdu_end_rxdma_dest_ring {
+	RX_MPDU_END_RXDMA_DEST_RING_RELEASE,
+	RX_MPDU_END_RXDMA_DEST_RING_FW,
+	RX_MPDU_END_RXDMA_DEST_RING_SW,
+	RX_MPDU_END_RXDMA_DEST_RING_REO,
+};
+
+#define RX_MPDU_END_INFO1_UNSUP_KTYPE_SHORT_FRAME	BIT(11)
+#define RX_MPDU_END_INFO1_RX_IN_TX_DECRYPT_BYT		BIT(12)
+#define RX_MPDU_END_INFO1_OVERFLOW_ERR			BIT(13)
+#define RX_MPDU_END_INFO1_MPDU_LEN_ERR			BIT(14)
+#define RX_MPDU_END_INFO1_TKIP_MIC_ERR			BIT(15)
+#define RX_MPDU_END_INFO1_DECRYPT_ERR			BIT(16)
+#define RX_MPDU_END_INFO1_UNENCRYPTED_FRAME_ERR		BIT(17)
+#define RX_MPDU_END_INFO1_PN_FIELDS_VALID		BIT(18)
+#define RX_MPDU_END_INFO1_FCS_ERR			BIT(19)
+#define RX_MPDU_END_INFO1_MSDU_LEN_ERR			BIT(20)
+#define RX_MPDU_END_INFO1_RXDMA0_DEST_RING		GENMASK(22, 21)
+#define RX_MPDU_END_INFO1_RXDMA1_DEST_RING		GENMASK(24, 23)
+#define RX_MPDU_END_INFO1_DECRYPT_STATUS_CODE		GENMASK(27, 25)
+#define RX_MPDU_END_INFO1_RX_BITMAP_NOT_UPD		BIT(28)
+
+struct rx_mpdu_end {
+	uint16_t info0;
+	uint16_t phy_ppdu_id;
+	uint32_t info1;
+} __packed;
+
+/* rx_mpdu_end
+ *
+ * rxpcu_mpdu_filter_in_category
+ *		Field indicates what the reason was that this mpdu frame
+ *		was allowed to come into the receive path by rxpcu. Values
+ *		are defined in enum %RX_DESC_RXPCU_FILTER_*.
+ *
+ * sw_frame_group_id
+ *		SW processes frames based on certain classifications. Values
+ *		are defined in enum %RX_DESC_SW_FRAME_GRP_ID_*.
+ *
+ * phy_ppdu_id
+ *		A ppdu counter value that PHY increments for every PPDU
+ *		received. The counter value wraps around.
+ *
+ * unsup_ktype_short_frame
+ *		This bit will be '1' when WEP or TKIP or WAPI key type is
+ *		received for 11ah short frame. Crypto will bypass the received
+ *		packet without decryption to RxOLE after setting this bit.
+ *
+ * rx_in_tx_decrypt_byp
+ *		Indicates that RX packet is not decrypted as Crypto is
+ *		busy with TX packet processing.
  *
  * overflow_err
  *		RXPCU Receive FIFO ran out of space to receive the full MPDU.
@@ -12434,66 +11754,36 @@ struct rx_msdu_end_qcn9274_compact {
  *		Set by RXPCU if the expected MPDU length does not correspond
  *		with the actually received number of bytes in the MPDU.
  *
- * tcp_udp_chksum_fail
- *		Indicates that the computed checksum (tcp_udp_chksum) did
- *		not match the checksum in the TCP/UDP header.
- *
- * ip_chksum_fail
- *		Indicates that the computed checksum did not match the
- *		checksum in the IP header.
- *
- * sa_idx_invalid
- *		Indicates no matching entry was found in the address search
- *		table for the source MAC address.
- *
- * da_idx_invalid
- *		Indicates no matching entry was found in the address search
- *		table for the destination MAC address.
- *
- * amsdu_addr_mismatch
- *		Indicates that an A-MSDU with 'from DS = 0' had an SA mismatching
- *		TA or an A-MDU with 'to DS = 0' had a DA mismatching RA
- *
- * rx_in_tx_decrypt_byp
- *		Indicates that RX packet is not decrypted as Crypto is busy
- *		with TX packet processing.
- *
- * encrypt_required
- *		Indicates that this data type frame is not encrypted even if
- *		the policy for this MPDU requires encryption as indicated in
- *		the peer table key type.
- *
- * directed
- *		MPDU is a directed packet which means that the RA matched
- *		our STA addresses.  In proxySTA it means that the TA matched
- *		an entry in our address search table with the corresponding
- *		'no_ack' bit is the address search entry cleared.
- *
- * buffer_fragment
- *		Indicates that at least one of the rx buffers has been
- *		fragmented.  If set the FW should look at the rx_frag_info
- *		descriptor described below.
- *
- * mpdu_length_err
- *		Indicates that the MPDU was pre-maturely terminated
- *		resulting in a truncated MPDU.  Don't trust the MPDU length
- *		field.
- *
  * tkip_mic_err
- *		Indicates that the MPDU Michael integrity check failed
+ *		Set by Rx crypto when crypto detected a TKIP MIC error for
+ *		this MPDU.
  *
  * decrypt_err
- *		Indicates that the MPDU decrypt integrity check failed
+ *		Set by RX CRYPTO when CRYPTO detected a decrypt error for this
+ *		MPDU or CRYPTO received an encrypted frame, but did not get a
+ *		valid corresponding key id in the peer entry.
+ *
+ * unencrypted_frame_err
+ *		Set by RX CRYPTO when CRYPTO detected an unencrypted frame while
+ *		in the peer entry field 'All_frames_shall_be_encrypted' is set.
+ *
+ * pn_fields_contain_valid_info
+ *		Set by RX CRYPTO to indicate that there is a valid PN field
+ *		present in this MPDU.
  *
  * fcs_err
- *		Indicates that the MPDU FCS check failed
+ *		Set by RXPCU when there is an FCS error detected for this MPDU.
  *
- * flow_idx_timeout
- *		Indicates an unsuccessful flow search due to the expiring of
- *		the search timer.
+ * msdu_length_err
+ *		Set by RXOLE when there is an msdu length error detected
+ *		in at least 1 of the MSDUs embedded within the MPDU.
  *
- * flow_idx_invalid
- *		flow id is not valid.
+ * rxdma0_destination_ring
+ * rxdma1_destination_ring
+ *		The ring to which RXDMA0/1 shall push the frame, assuming
+ *		no MPDU level errors are detected. In case of MPDU level
+ *		errors, RXDMA0/1 might change the RXDMA0/1 destination. Values
+ *		are defined in %enum RX_MPDU_END_RXDMA_DEST_RING_*.
  *
  * decrypt_status_code
  *		Field provides insight into the decryption performed. Values
@@ -12502,60 +11792,76 @@ struct rx_msdu_end_qcn9274_compact {
  * rx_bitmap_not_updated
  *		Frame is received, but RXPCU could not update the receive bitmap
  *		due to (temporary) fifo constraints.
- *
- * msdu_done
- *		If set indicates that the RX packet data, RX header data, RX
- *		PPDU start descriptor, RX MPDU start/end descriptor, RX MSDU
- *		start/end descriptors and RX Attention descriptor are all
- *		valid.  This bit must be in the last octet of the
- *		descriptor.
- *
  */
 
-struct hal_rx_desc_qcn9274 {
-	struct rx_msdu_end_qcn9274 msdu_end;
-	struct rx_mpdu_start_qcn9274 mpdu_start;
+/* Padding bytes to avoid TLV's spanning across 128 byte boundary */
+#define HAL_RX_DESC_PADDING0_BYTES	4
+#define HAL_RX_DESC_PADDING1_BYTES	16
+
+#define HAL_RX_DESC_HDR_STATUS_LEN	120
+
+struct hal_rx_desc_ipq8074 {
+	uint32_t msdu_end_tag;
+	struct rx_msdu_end_ipq8074 msdu_end;
+	uint32_t rx_attn_tag;
+	struct rx_attention attention;
+	uint32_t msdu_start_tag;
+	struct rx_msdu_start_ipq8074 msdu_start;
+	uint8_t rx_padding0[HAL_RX_DESC_PADDING0_BYTES];
+	uint32_t mpdu_start_tag;
+	struct rx_mpdu_start_ipq8074 mpdu_start;
+	uint32_t mpdu_end_tag;
+	struct rx_mpdu_end mpdu_end;
+	uint8_t rx_padding1[HAL_RX_DESC_PADDING1_BYTES];
+	uint32_t hdr_status_tag;
+	uint32_t phy_ppdu_id;
+	uint8_t hdr_status[HAL_RX_DESC_HDR_STATUS_LEN];
 	uint8_t msdu_payload[];
 } __packed;
 
-struct hal_rx_desc_qcn9274_compact {
-	struct rx_msdu_end_qcn9274_compact msdu_end;
-	struct rx_mpdu_start_qcn9274_compact mpdu_start;
+struct hal_rx_desc_qcn9074 {
+	uint32_t msdu_end_tag;
+	struct rx_msdu_end_qcn9074 msdu_end;
+	uint32_t rx_attn_tag;
+	struct rx_attention attention;
+	uint32_t msdu_start_tag;
+	struct rx_msdu_start_qcn9074 msdu_start;
+	uint8_t rx_padding0[HAL_RX_DESC_PADDING0_BYTES];
+	uint32_t mpdu_start_tag;
+	struct rx_mpdu_start_qcn9074 mpdu_start;
+	uint32_t mpdu_end_tag;
+	struct rx_mpdu_end mpdu_end;
+	uint8_t rx_padding1[HAL_RX_DESC_PADDING1_BYTES];
+	uint32_t hdr_status_tag;
+	uint32_t phy_ppdu_id;
+	uint8_t hdr_status[HAL_RX_DESC_HDR_STATUS_LEN];
 	uint8_t msdu_payload[];
 } __packed;
 
-/*
- * Empirically observed on WCN7850 hw2.0 fw 0x110cffff: the FW writes
- * mpdu_start_tag at descriptor offset 216 (not 144 as a literal reading
- * of upstream Linux/ath12k headers would suggest). The padding between
- * msdu_end and mpdu_start_tag is 80 bytes, not 8.
- */
-#define RX_BE_PADDING0_BYTES 8
-#define RX_BE_PADDING1_BYTES 8
-
-#define HAL_RX_BE_PKT_HDR_TLV_LEN 112
-
-struct rx_pkt_hdr_tlv {
-	uint64_t tag;
-	uint64_t phy_ppdu_id;
-	uint8_t rx_pkt_hdr[HAL_RX_BE_PKT_HDR_TLV_LEN];
-};
-
-struct hal_rx_desc_wcn7850 {
-	uint64_t msdu_end_tag;
-	struct rx_msdu_end_qcn9274 msdu_end;
-	uint8_t rx_padding0[RX_BE_PADDING0_BYTES];
-	uint64_t mpdu_start_tag;
-	struct rx_mpdu_start_qcn9274 mpdu_start;
-	struct rx_pkt_hdr_tlv pkt_hdr_tlv;
+struct hal_rx_desc_wcn6855 {
+	uint32_t msdu_end_tag;
+	struct rx_msdu_end_wcn6855 msdu_end;
+	uint32_t rx_attn_tag;
+	struct rx_attention attention;
+	uint32_t msdu_start_tag;
+	struct rx_msdu_start_wcn6855 msdu_start;
+	uint8_t rx_padding0[HAL_RX_DESC_PADDING0_BYTES];
+	uint32_t mpdu_start_tag;
+	struct rx_mpdu_start_wcn6855 mpdu_start;
+	uint32_t mpdu_end_tag;
+	struct rx_mpdu_end mpdu_end;
+	uint8_t rx_padding1[HAL_RX_DESC_PADDING1_BYTES];
+	uint32_t hdr_status_tag;
+	uint32_t phy_ppdu_id;
+	uint8_t hdr_status[HAL_RX_DESC_HDR_STATUS_LEN];
 	uint8_t msdu_payload[];
 } __packed;
 
 struct hal_rx_desc {
 	union {
-		struct hal_rx_desc_qcn9274 qcn9274;
-		struct hal_rx_desc_qcn9274_compact qcn9274_compact;
-		struct hal_rx_desc_wcn7850 wcn7850;
+		struct hal_rx_desc_ipq8074 ipq8074;
+		struct hal_rx_desc_qcn9074 qcn9074;
+		struct hal_rx_desc_wcn6855 wcn6855;
 	} u;
 } __packed;
 
@@ -12588,12 +11894,14 @@ struct hal_rx_desc {
 
 #define HTT_INVALID_PEER_ID	0xffff
 
-/* HTT tx completion is overlaid in wbm_release_ring (ath12k wifi7) */
-#define HTT_TX_WBM_COMP_INFO0_STATUS		GENMASK(16, 13)
-#define HTT_TX_WBM_COMP_INFO1_REINJECT_REASON	GENMASK(3, 0)
-#define HTT_TX_WBM_COMP_INFO1_EXCEPTION_FRAME	BIT(4)
+/* HTT tx completion is overlaid in wbm_release_ring */
+#define HTT_TX_WBM_COMP_INFO0_STATUS		GENMASK(12, 9)
+#define HTT_TX_WBM_COMP_INFO0_REINJECT_REASON	GENMASK(16, 13)
+#define HTT_TX_WBM_COMP_INFO0_REINJECT_REASON	GENMASK(16, 13)
 
-#define HTT_TX_WBM_COMP_INFO2_ACK_RSSI		GENMASK(31, 24)
+#define HTT_TX_WBM_COMP_INFO1_ACK_RSSI		GENMASK(31, 24)
+#define HTT_TX_WBM_COMP_INFO2_SW_PEER_ID	GENMASK(15, 0)
+#define HTT_TX_WBM_COMP_INFO2_VALID		BIT(21)
 
 struct htt_tx_wbm_completion {
 	uint32_t info0;
@@ -12951,30 +12259,8 @@ enum htt_ppdu_stats_tag_type {
 #define HTT_RX_RING_SELECTION_CFG_CMD_INFO0_RING_ID	GENMASK(23, 16)
 #define HTT_RX_RING_SELECTION_CFG_CMD_INFO0_SS		BIT(24)
 #define HTT_RX_RING_SELECTION_CFG_CMD_INFO0_PS		BIT(25)
-#define HTT_RX_RING_SELECTION_CFG_CMD_INFO0_OFFSET_VALID	BIT(26)
-#define HTT_RX_RING_SELECTION_CFG_CMD_INFO0_DROP_THRES_VAL	BIT(27)
-#define HTT_RX_RING_SELECTION_CFG_CMD_INFO0_EN_RXMON		BIT(28)
 
-#define HTT_RX_RING_SELECTION_CFG_CMD_INFO1_BUF_SIZE		GENMASK(15, 0)
-#define HTT_RX_RING_SELECTION_CFG_CMD_INFO1_CONF_LEN_MGMT	GENMASK(18, 16)
-#define HTT_RX_RING_SELECTION_CFG_CMD_INFO1_CONF_LEN_CTRL	GENMASK(21, 19)
-#define HTT_RX_RING_SELECTION_CFG_CMD_INFO1_CONF_LEN_DATA	GENMASK(24, 22)
-
-#define HTT_RX_RING_SELECTION_CFG_CMD_INFO2_DROP_THRESHOLD	GENMASK(9, 0)
-#define HTT_RX_RING_SELECTION_CFG_CMD_INFO2_EN_LOG_MGMT_TYPE	BIT(17)
-#define HTT_RX_RING_SELECTION_CFG_CMD_INFO2_EN_CTRL_TYPE	BIT(18)
-#define HTT_RX_RING_SELECTION_CFG_CMD_INFO2_EN_LOG_DATA_TYPE	BIT(19)
-
-#define HTT_RX_RING_SELECTION_CFG_CMD_INFO3_EN_TLV_PKT_OFFSET	BIT(0)
-#define HTT_RX_RING_SELECTION_CFG_CMD_INFO3_PKT_TLV_OFFSET	GENMASK(14, 1)
-
-#define HTT_RX_RING_SELECTION_CFG_RX_PACKET_OFFSET	GENMASK(15, 0)
-#define HTT_RX_RING_SELECTION_CFG_RX_HEADER_OFFSET	GENMASK(31, 16)
-#define HTT_RX_RING_SELECTION_CFG_RX_MPDU_END_OFFSET	GENMASK(15, 0)
-#define HTT_RX_RING_SELECTION_CFG_RX_MPDU_START_OFFSET	GENMASK(31, 16)
-#define HTT_RX_RING_SELECTION_CFG_RX_MSDU_END_OFFSET	GENMASK(15, 0)
-#define HTT_RX_RING_SELECTION_CFG_RX_MSDU_START_OFFSET	GENMASK(31, 16)
-#define HTT_RX_RING_SELECTION_CFG_RX_ATTENTION_OFFSET	GENMASK(15, 0)
+#define HTT_RX_RING_SELECTION_CFG_CMD_INFO1_BUF_SIZE	GENMASK(15, 0)
 
 enum htt_rx_filter_tlv_flags {
 	HTT_RX_FILTER_TLV_FLAGS_MPDU_START		= BIT(0),
@@ -12990,7 +12276,6 @@ enum htt_rx_filter_tlv_flags {
 	HTT_RX_FILTER_TLV_FLAGS_PPDU_END_USER_STATS	= BIT(10),
 	HTT_RX_FILTER_TLV_FLAGS_PPDU_END_USER_STATS_EXT	= BIT(11),
 	HTT_RX_FILTER_TLV_FLAGS_PPDU_END_STATUS_DONE	= BIT(12),
-	HTT_RX_FILTER_TLV_FLAGS_PPDU_START_USER_INFO	= BIT(13),
 };
 
 enum htt_rx_mgmt_pkt_filter_tlv_flags0 {
@@ -13269,23 +12554,6 @@ enum htt_rx_data_pkt_filter_tlv_flasg3 {
 		HTT_RX_FILTER_TLV_FLAGS_PPDU_END_USER_STATS_EXT | \
 		HTT_RX_FILTER_TLV_FLAGS_PPDU_END_STATUS_DONE)
 
-/* Linux ath12k: the filter the RXDMA buffer rings get while a monitor
- * vdev is up on a chip without rxdma1 (WCN7850). */
-#define HTT_RX_MON_FILTER_TLV_FLAGS_MON_DEST_RING \
-		(HTT_RX_FILTER_TLV_FLAGS_MPDU_START | \
-		HTT_RX_FILTER_TLV_FLAGS_MSDU_START | \
-		HTT_RX_FILTER_TLV_FLAGS_RX_PACKET | \
-		HTT_RX_FILTER_TLV_FLAGS_MSDU_END | \
-		HTT_RX_FILTER_TLV_FLAGS_MPDU_END | \
-		HTT_RX_FILTER_TLV_FLAGS_PACKET_HEADER | \
-		HTT_RX_FILTER_TLV_FLAGS_PER_MSDU_HEADER | \
-		HTT_RX_FILTER_TLV_FLAGS_PPDU_START | \
-		HTT_RX_FILTER_TLV_FLAGS_PPDU_END | \
-		HTT_RX_FILTER_TLV_FLAGS_PPDU_END_USER_STATS | \
-		HTT_RX_FILTER_TLV_FLAGS_PPDU_END_USER_STATS_EXT | \
-		HTT_RX_FILTER_TLV_FLAGS_PPDU_END_STATUS_DONE | \
-		HTT_RX_FILTER_TLV_FLAGS_PPDU_START_USER_INFO)
-
 #define HTT_RX_MON_FILTER_TLV_FLAGS_MON_BUF_RING \
 		(HTT_RX_FILTER_TLV_FLAGS_MPDU_START | \
 		HTT_RX_FILTER_TLV_FLAGS_MSDU_START | \
@@ -13304,15 +12572,6 @@ struct htt_rx_ring_selection_cfg_cmd {
 	uint32_t pkt_type_en_flags2;
 	uint32_t pkt_type_en_flags3;
 	uint32_t rx_filter_tlv;
-	uint32_t rx_packet_offset;	/* packet & header offsets */
-	uint32_t rx_mpdu_offset;	/* mpdu start & end offsets */
-	uint32_t rx_msdu_offset;	/* msdu start & end offsets */
-	uint32_t rx_attn_offset;	/* attention TLV offset */
-	uint32_t info2;
-	uint32_t reserved[2];
-	uint32_t rx_mpdu_start_end_mask;
-	uint32_t rx_msdu_end_word_mask;
-	uint32_t info3;
 } __packed;
 
 struct htt_rx_ring_tlv_filter {
@@ -13321,31 +12580,7 @@ struct htt_rx_ring_tlv_filter {
 	uint32_t pkt_filter_flags1; /* MGMT */
 	uint32_t pkt_filter_flags2; /* CTRL */
 	uint32_t pkt_filter_flags3; /* DATA */
-	int offset_valid;
-	uint16_t rx_packet_offset;
-	uint16_t rx_header_offset;
-	uint16_t rx_mpdu_end_offset;
-	uint16_t rx_mpdu_start_offset;
-	uint16_t rx_msdu_end_offset;
-	uint16_t rx_msdu_start_offset;
-	uint16_t rx_attn_offset;
-	/* Monitor-mode fields of the newer command (ath12k dp_htt.h). */
-	int drop_threshold_valid;
-	int en_rxmon;			/* HTT_RX_RING_SELECTION_CFG_CMD_INFO0_EN_RXMON */
-	uint16_t rx_drop_threshold;
-	uint8_t conf_len_mgmt;
-	uint8_t conf_len_ctrl;
-	uint8_t conf_len_data;
-	int enable_log_mgmt_type;
-	int enable_log_ctrl_type;
-	int enable_log_data_type;
-	int enable_rx_tlv_offset;
-	uint16_t rx_tlv_offset;
 };
-
-#define HTT_RX_RING_TLV_DROP_THRESHOLD_VALUE	32
-#define HTT_RX_RING_DEFAULT_DMA_LENGTH		0x7
-#define HTT_RX_RING_PKT_TLV_OFFSET		0x1
 
 #define HTT_RX_FULL_MON_MODE_CFG_CMD_INFO0_MSG_TYPE	GENMASK(7, 0)
 #define HTT_RX_FULL_MON_MODE_CFG_CMD_INFO0_PDEV_ID	GENMASK(15, 8)
@@ -13373,14 +12608,6 @@ struct htt_rx_full_monitor_mode_cfg_cmd {
 	uint32_t cfg;
 } __packed;
 
-#define WMI_HOST_RC_DS_FLAG			0x01
-#define WMI_HOST_RC_CW40_FLAG			0x02
-#define WMI_HOST_RC_SGI_FLAG			0x04
-#define WMI_HOST_RC_HT_FLAG			0x08
-#define WMI_HOST_RC_TX_STBC_FLAG		0x20
-#define WMI_HOST_RC_RX_STBC_FLAG_S		6
-#define WMI_HOST_RC_TS_FLAG			0x200
-
 /* HTT message target->host */
 
 enum htt_t2h_msg_type {
@@ -13395,7 +12622,6 @@ enum htt_t2h_msg_type {
 	HTT_T2H_MSG_TYPE_PPDU_STATS_IND = 0x1d,
 	HTT_T2H_MSG_TYPE_EXT_STATS_CONF = 0x1c,
 	HTT_T2H_MSG_TYPE_BKPRESSURE_EVENT_IND = 0x24,
-	HTT_T2H_MSG_TYPE_PRIMARY_LINK_PEER_MIGRATE_IND = 0x30,
 };
 
 #define HTT_TARGET_VERSION_MAJOR 3
@@ -13538,7 +12764,7 @@ enum htt_backpressure_lmac_ringid {
 #define HTT_T2H_PPDU_STATS_INFO_PDEV_ID GENMASK(11, 10)
 #define HTT_T2H_PPDU_STATS_INFO_PAYLOAD_SIZE GENMASK(31, 16)
 
-struct ath12k_htt_ppdu_stats_msg {
+struct ath11k_htt_ppdu_stats_msg {
 	uint32_t info;
 	uint32_t ppdu_id;
 	uint32_t timestamp;
@@ -14013,7 +13239,7 @@ struct htt_ext_stats_cfg_params {
 #define HTT_T2H_EXT_STATS_INFO1_DONE	BIT(11)
 #define HTT_T2H_EXT_STATS_INFO1_LENGTH   GENMASK(31, 16)
 
-struct ath12k_htt_extd_stats_msg {
+struct ath11k_htt_extd_stats_msg {
 	uint32_t info0;
 	uint64_t cookie;
 	uint32_t info1;
@@ -14027,15 +13253,44 @@ struct ath12k_htt_extd_stats_msg {
 #define	HTT_MAC_ADDR_H16_0	GENMASK(7, 0)
 #define	HTT_MAC_ADDR_H16_1	GENMASK(15, 8)
 
-/*
- * hal_rx.h
- */
+#define WMI_HOST_RC_DS_FLAG			0x01
+#define WMI_HOST_RC_CW40_FLAG			0x02
+#define WMI_HOST_RC_SGI_FLAG			0x04
+#define WMI_HOST_RC_HT_FLAG			0x08
+#define WMI_HOST_RC_RTSCTS_FLAG			0x10
+#define WMI_HOST_RC_TX_STBC_FLAG		0x20
+#define WMI_HOST_RC_RX_STBC_FLAG		0xC0
+#define WMI_HOST_RC_RX_STBC_FLAG_S		6
+#define WMI_HOST_RC_WEP_TKIP_FLAG		0x100
+#define WMI_HOST_RC_TS_FLAG			0x200
+#define WMI_HOST_RC_UAPSD_FLAG			0x400
 
-#define HAL_RX_MPDU_ERR_FCS			BIT(0)
-#define HAL_RX_MPDU_ERR_DECRYPT			BIT(1)
-#define HAL_RX_MPDU_ERR_TKIP_MIC		BIT(2)
-#define HAL_RX_MPDU_ERR_AMSDU_ERR		BIT(3)
-#define HAL_RX_MPDU_ERR_OVERFLOW		BIT(4)
-#define HAL_RX_MPDU_ERR_MSDU_LEN		BIT(5)
-#define HAL_RX_MPDU_ERR_MPDU_LEN		BIT(6)
-#define HAL_RX_MPDU_ERR_UNENCRYPTED_FRAME	BIT(7)
+#define WMI_HT_CAP_ENABLED			0x0001
+#define WMI_HT_CAP_HT20_SGI			0x0002
+#define WMI_HT_CAP_DYNAMIC_SMPS			0x0004
+#define WMI_HT_CAP_TX_STBC			0x0008
+#define WMI_HT_CAP_TX_STBC_MASK_SHIFT		3
+#define WMI_HT_CAP_RX_STBC			0x0030
+#define WMI_HT_CAP_RX_STBC_MASK_SHIFT		4
+#define WMI_HT_CAP_LDPC				0x0040
+#define WMI_HT_CAP_L_SIG_TXOP_PROT		0x0080
+#define WMI_HT_CAP_MPDU_DENSITY			0x0700
+#define WMI_HT_CAP_MPDU_DENSITY_MASK_SHIFT	8
+#define WMI_HT_CAP_HT40_SGI			0x0800
+#define WMI_HT_CAP_RX_LDPC			0x1000
+#define WMI_HT_CAP_TX_LDPC			0x2000
+#define WMI_HT_CAP_IBF_BFER			0x4000
+
+/* These macros should be used when we wish to advertise STBC support for
+ * only 1SS or 2SS or 3SS.
+ */
+#define WMI_HT_CAP_RX_STBC_1SS			0x0010
+#define WMI_HT_CAP_RX_STBC_2SS			0x0020
+#define WMI_HT_CAP_RX_STBC_3SS			0x0030
+
+#define WMI_HT_CAP_DEFAULT_ALL (WMI_HT_CAP_ENABLED    | \
+				WMI_HT_CAP_HT20_SGI   | \
+				WMI_HT_CAP_HT40_SGI   | \
+				WMI_HT_CAP_TX_STBC    | \
+				WMI_HT_CAP_RX_STBC    | \
+				WMI_HT_CAP_LDPC)

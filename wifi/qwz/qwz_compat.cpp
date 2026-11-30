@@ -1324,17 +1324,27 @@ m_copyback(mbuf_t m, int off, int len, const void *src, int how)
 int
 loadfirmware(const char *name, u_char **bufp, size_t *lenp)
 {
+	char alt[128];
+	const char *lookup = name;
 	int i;
 
-	for (i = 0; i < qwz_fw_count; i++) {
-		if (strcmp(qwz_fw_table[i].name, name) != 0)
-			continue;
-		*bufp = (u_char *)qwz_malloc(qwz_fw_table[i].size, M_DEVBUF, M_WAITOK);
-		if (*bufp == NULL)
-			return ENOMEM;
-		memcpy(*bufp, qwz_fw_table[i].data, qwz_fw_table[i].size);
-		*lenp = qwz_fw_table[i].size;
-		return 0;
+	for (int pass = 0; pass < 2; pass++) {
+		for (i = 0; i < qwz_fw_count; i++) {
+			if (strcmp(qwz_fw_table[i].name, lookup) != 0)
+				continue;
+			*bufp = (u_char *)qwz_malloc(qwz_fw_table[i].size, M_DEVBUF, M_WAITOK);
+			if (*bufp == NULL)
+				return ENOMEM;
+			memcpy(*bufp, qwz_fw_table[i].data, qwz_fw_table[i].size);
+			*lenp = qwz_fw_table[i].size;
+			return 0;
+		}
+		if (pass == 0 && strncmp(name, "qwx-wcn6855-hw2.1-", 18) == 0) {
+			snprintf(alt, sizeof(alt), "qwx-wcn6855-hw2.0-%s", name + 18);
+			lookup = alt;
+		} else {
+			break;
+		}
 	}
 	QWZLOG("firmware %s is not built in", name);
 	return ENOENT;

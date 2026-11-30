@@ -317,6 +317,11 @@ IOReturn BluetoothWCN7850::setup(bool &loaded) {
         if (board) snprintf(name, sizeof name, "nvm_usb_%08x%s_%04x.bin", ver.rom_version, variant, board);
         else       snprintf(name, sizeof name, "nvm_usb_%08x%s.bin", ver.rom_version, variant);
         const qca_fw_entry *fw = lookupFirmware(name);
+        if (!fw && board) {
+            LOG("no embedded %s, falling back to generic NVM", name);
+            snprintf(name, sizeof name, "nvm_usb_%08x%s.bin", ver.rom_version, variant);
+            fw = lookupFirmware(name);
+        }
         if (!fw) { LOG("no embedded %s", name); return kIOReturnNotFound; }
         if (mStageLimit < kStageConfigure) return kIOReturnNotReady;
         stage(kStageConfigure);

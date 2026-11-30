@@ -1,4 +1,4 @@
-/*	$OpenBSD: qwzvar.h,v 1.29 2026/10/01 17:37:59 kirill Exp $	*/
+/*	$OpenBSD: qwzvar.h,v 1.39 2026/07/18 09:47:52 stsp Exp $	*/
 
 /*
  * Copyright (c) 2018-2019 The Linux Foundation.
@@ -33,10 +33,6 @@
  * ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include "QwzSignal.hpp"
-#include "qwz_radio_rx.h"
-#include "qwz_scanfix.h"
-
 #ifdef QWZ_DEBUG
 #define DPRINTF(x...)		do { if (qwz_debug) printf(x); } while(0)
 #define DNPRINTF(n,x...)	do { if (qwz_debug & n) printf(x); } while(0)
@@ -55,33 +51,98 @@ extern uint32_t	qwz_debug;
 #define DNPRINTF(n,x...)
 #endif
 
-struct qwz_softc;
+#include "qwz_life.h"
+#include "qwz_signal.h"
+#include "qwz_awdl.h"
 
-#define ATH12K_EXT_IRQ_GRP_NUM_MAX 11
+#define ath12k_peer ath11k_peer
+#define ATH12K_HTC_EP_COUNT ATH11K_HTC_EP_COUNT
+#define ATH12K_FLAG_CRASH_FLUSH ATH11K_FLAG_CRASH_FLUSH
+#define ATH12K_WMI_FW_HANG_ASSERT_TYPE 1
+#define ATH12K_WMI_FW_HANG_DELAY 0
 
-struct ath12k_hw_ring_mask {
-	uint8_t tx[ATH12K_EXT_IRQ_GRP_NUM_MAX];
-	uint8_t rx_mon_dest[ATH12K_EXT_IRQ_GRP_NUM_MAX];
-	uint8_t rx[ATH12K_EXT_IRQ_GRP_NUM_MAX];
-	uint8_t rx_err[ATH12K_EXT_IRQ_GRP_NUM_MAX];
-	uint8_t rx_wbm_rel[ATH12K_EXT_IRQ_GRP_NUM_MAX];
-	uint8_t reo_status[ATH12K_EXT_IRQ_GRP_NUM_MAX];
-	uint8_t host2rxdma[ATH12K_EXT_IRQ_GRP_NUM_MAX];
-	uint8_t tx_mon_dest[ATH12K_EXT_IRQ_GRP_NUM_MAX];
+#define QWZ_STAT_MAX		24
+#define QWZ_STAT_HTT0		0
+#define QWZ_STAT_TQM0		8
+#define QWZ_STAT_ENOSPC		16
+#define QWZ_STAT_TXWALL		17
+#define QWZ_STAT_AWDL_TX	18
+#define QWZ_STAT_AWDL_DONE	19
+#define QWZ_STAT_AWDL_CAP	20
+#define QWZ_STAT_AWDL_DROP	21
+#define QWZ_STAT_PM_OK		22
+#define QWZ_STAT_PM_FAIL	23
+#define QWZ_TXF_AWDL		0x01
+#define QWZ_TXF_EAPOL		0x02
+#define QWZ_AWDL_INFLIGHT_MAX	32
+struct qwz_flight_ent { uint32_t t_ms; uint32_t id; };
+#define QWZ_MON_RS_MAX		64
+
+struct qwz_awdl_slot {
+	bus_dmamap_t	map;
+	struct mbuf	*m;
+	uint64_t	t_ns;
+	uint32_t	cookie;
+	uint32_t	epoch;
+	uint16_t	len, seq;
+	uint8_t		cls, fmt;
+	uint8_t		stuck;
+	uint8_t		pad;
+};
+struct qwz_awdl_pool {
+	struct qwz_awdl_slot	slot[QWZ_AWDL_POOL];
+	int			ready;
+	int			inflight, inflight_data;
+	uint64_t		scan_end_ns;
+	struct {
+		uint8_t		ta[6];
+		uint8_t		used, pad;
+		uint16_t	next;
+	}			seq[2];
+	uint32_t		sub[QWZ_AWDL_CLS_MAX];
+	uint32_t		cmp[QWZ_AWDL_CLS_MAX][5];
+	uint32_t		ref[QWZ_AWDL_CLS_MAX][4];
+	uint32_t		fmtn[3];
+	uint32_t		reaped, stray, degraded, injected;
+	uint32_t		disc_run;
+	uint64_t		disc_first_ns;
+	uint32_t		force_noack;
+	unsigned int		log_ref, log_tx[QWZ_AWDL_CLS_MAX], log_cmp, log_cmp_bad, log_stray, log_ens, log_svc;
+	uint32_t		log_sig;
+	uint64_t		log_ns;
+	qwz_awdl_txdone_fn	done_fn;
+	void			*done_arg;
 };
 
-#define ATH12K_FW_DIR			"qwz"
+struct qwz_softc;
 
-#define ATH12K_BOARD_MAGIC		"QCA-ATH12K-BOARD"
-#define ATH12K_BOARD_API2_FILE		"board-2"
-#define ATH12K_DEFAULT_BOARD_FILE	"board"
-#define ATH12K_DEFAULT_CAL_FILE		"caldata"
-#define ATH12K_AMSS_FILE		"amss"
-#define ATH12K_M3_FILE			"m3"
+#define ATH11K_EXT_IRQ_GRP_NUM_MAX 11
+
+struct ath11k_hw_ring_mask {
+	uint8_t tx[ATH11K_EXT_IRQ_GRP_NUM_MAX];
+	uint8_t rx_mon_status[ATH11K_EXT_IRQ_GRP_NUM_MAX];
+	uint8_t rx[ATH11K_EXT_IRQ_GRP_NUM_MAX];
+	uint8_t rx_err[ATH11K_EXT_IRQ_GRP_NUM_MAX];
+	uint8_t rx_wbm_rel[ATH11K_EXT_IRQ_GRP_NUM_MAX];
+	uint8_t reo_status[ATH11K_EXT_IRQ_GRP_NUM_MAX];
+	uint8_t rxdma2host[ATH11K_EXT_IRQ_GRP_NUM_MAX];
+	uint8_t host2rxdma[ATH11K_EXT_IRQ_GRP_NUM_MAX];
+};
+
+#define ATH11K_FW_DIR			"qwx"
+
+#define ATH11K_BOARD_MAGIC		"QCA-ATH11K-BOARD"
+#define ATH11K_BOARD_API2_FILE		"board-2"
+#define ATH11K_DEFAULT_BOARD_FILE	"board"
+#define ATH11K_DEFAULT_CAL_FILE		"caldata"
+#define ATH11K_AMSS_FILE		"amss"
+#define ATH11K_M3_FILE			"m3"
+#define ATH11K_REGDB_FILE		"regdb"
 
 #define QWZ_FW_BUILD_ID_MASK "QC_IMAGE_VERSION_STRING="
 
-struct ath12k_hal_tcl_to_wbm_rbm_map {
+struct ath11k_hw_tcl2wbm_rbm_map {
+	uint8_t tcl_ring_num;
 	uint8_t wbm_ring_num;
 	uint8_t rbm_id;
 };
@@ -90,38 +151,29 @@ struct ath12k_hal_tcl_to_wbm_rbm_map {
  * enum hal_rx_buf_return_buf_manager
  *
  * @HAL_RX_BUF_RBM_WBM_IDLE_BUF_LIST: Buffer returned to WBM idle buffer list
- * @HAL_RX_BUF_RBM_WBM_CHIP0_IDLE_DESC_LIST: Descriptor returned to WBM idle
- * 	descriptor list, where the chip 0 WBM is chosen in case of a
- *  	multi-chip config
+ * @HAL_RX_BUF_RBM_WBM_IDLE_DESC_LIST: Descriptor returned to WBM idle
+ *	descriptor list.
  * @HAL_RX_BUF_RBM_FW_BM: Buffer returned to FW
  * @HAL_RX_BUF_RBM_SW0_BM: For Tx completion -- returned to host
  * @HAL_RX_BUF_RBM_SW1_BM: For Tx completion -- returned to host
  * @HAL_RX_BUF_RBM_SW2_BM: For Tx completion -- returned to host
  * @HAL_RX_BUF_RBM_SW3_BM: For Rx release -- returned to host
- * @HAL_RX_BUF_RBM_SW4_BM: For Tx completion -- returned to host
- * @HAL_RX_BUF_RBM_SW5_BM: For ring 5 -- returned to host
- * @HAL_RX_BUF_RBM_SW6_BM: For ring 6 -- returned to host
  */
 
 enum hal_rx_buf_return_buf_manager {
 	HAL_RX_BUF_RBM_WBM_IDLE_BUF_LIST,
-	HAL_RX_BUF_RBM_WBM_DEV0_IDLE_DESC_LIST,
-	HAL_RX_BUF_RBM_WBM_DEV1_IDLE_DESC_LIST,
-	HAL_RX_BUF_RBM_WBM_DEV2_IDLE_DESC_LIST,
+	HAL_RX_BUF_RBM_WBM_IDLE_DESC_LIST,
 	HAL_RX_BUF_RBM_FW_BM,
 	HAL_RX_BUF_RBM_SW0_BM,
 	HAL_RX_BUF_RBM_SW1_BM,
 	HAL_RX_BUF_RBM_SW2_BM,
 	HAL_RX_BUF_RBM_SW3_BM,
 	HAL_RX_BUF_RBM_SW4_BM,
-	HAL_RX_BUF_RBM_SW5_BM,
-	HAL_RX_BUF_RBM_SW6_BM,
 };
 
-struct ath12k_hw_hal_params {
+struct ath11k_hw_hal_params {
 	enum hal_rx_buf_return_buf_manager rx_buf_rbm;
-	const struct ath12k_hw_tcl2wbm_rbm_map *tcl2wbm_rbm_map;
-	uint32_t wbm2sw_cc_enable;
+	const struct ath11k_hw_tcl2wbm_rbm_map *tcl2wbm_rbm_map;
 };
 
 struct hal_tx_info {
@@ -145,8 +197,6 @@ struct hal_tx_info {
 	uint8_t dscp_tid_tbl_idx;
 	bool enable_mesh;
 	uint8_t rbm_id;
-	uint8_t bank_id;	/* WCN7850/WiFi7: pre-configured TX bank index */
-	uint8_t vdev_id;	/* WCN7850/WiFi7: VDEV ID in tcl_data_cmd info3 */
 };
 
 /* TODO: Check if the actual desc macros can be used instead */
@@ -173,15 +223,7 @@ struct hal_tx_status {
 	uint32_t rate_stats;
 };
 
-struct hal_ops {
-	int (*create_srng_config)(struct qwz_softc *);
-	uint16_t (*rxdma_ring_wmask_rx_mpdu_start)(void);
-	uint32_t (*rxdma_ring_wmask_rx_msdu_end)(void);
-	const struct hal_rx_ops *(*get_hal_rx_compact_ops)(void);
-	const struct ath12k_hal_tcl_to_wbm_rbm_map *tcl_to_wbm_rbm_map;
-};
-
-struct ath12k_hw_params {
+struct ath11k_hw_params {
 	const char *name;
 	uint16_t hw_rev;
 	uint8_t max_radios;
@@ -193,12 +235,12 @@ struct ath12k_hw_params {
 		size_t cal_offset;
 	} fw;
 
-	const struct ath12k_hw_ops *hw_ops;
-	const struct ath12k_hw_ring_mask *ring_mask;
+	const struct ath11k_hw_ops *hw_ops;
+	const struct ath11k_hw_ring_mask *ring_mask;
 
 	bool internal_sleep_clock;
 
-	const struct ath12k_hw_regs *regs;
+	const struct ath11k_hw_regs *regs;
 	uint32_t qmi_service_ins_id;
 	const struct ce_attr *host_ce_config;
 	uint32_t ce_count;
@@ -211,7 +253,6 @@ struct ath12k_hw_params {
 
 	bool rxdma1_enable;
 	int num_rxmda_per_pdev;
-	int num_rxdma_dst_ring;
 	bool rx_mac_buf_ring;
 	bool vdev_start_delay;
 	bool htt_peer_map_v2;
@@ -229,29 +270,40 @@ struct ath12k_hw_params {
 	bool supports_monitor;
 	bool full_monitor_mode;
 #endif
-	bool reoq_lut_support;
 	bool supports_shadow_regs;
 	bool idle_ps;
 	bool supports_sta_ps;
+	bool cold_boot_calib;
+	bool cbcal_restart_fw;
+	int fw_mem_mode;
+	uint32_t num_vdevs;
+	uint32_t num_peers;
 	bool supports_suspend;
 	uint32_t hal_desc_sz;
+	bool supports_regdb;
 	bool fix_l1ss;
-	uint32_t num_tcl_banks;
-	uint32_t max_tx_ring;
-	const struct ath12k_hw_hal_params *hal_params;
-	void (*wmi_init)(struct qwz_softc *sc,
-	    struct wmi_resource_config_arg *config);
-	const struct hal_ops *hal_ops;
-	uint64_t qmi_cnss_feature_bitmap;
+	bool credit_flow;
+	uint8_t max_tx_ring;
+	const struct ath11k_hw_hal_params *hal_params;
 #if notyet
 	bool supports_dynamic_smps_6ghz;
 	bool alloc_cacheable_memory;
 	bool supports_rssi_stats;
 #endif
+	bool fw_wmi_diag_event;
 	bool current_cc_support;
 	bool dbr_debug_support;
+	bool global_reset;
 #ifdef notyet
 	const struct cfg80211_sar_capa *bios_sar_capa;
+#endif
+	bool m3_fw_support;
+	bool fixed_bdf_addr;
+	bool fixed_mem_region;
+	bool static_window_map;
+	bool hybrid_bus_type;
+	bool fixed_fw_mem;
+#if notyet
 	bool support_off_channel_tx;
 	bool supports_multi_bssid;
 
@@ -263,22 +315,21 @@ struct ath12k_hw_params {
 	bool tcl_ring_retry;
 #endif
 	uint32_t tx_ring_size;
-	uint32_t rddm_size;
 	bool smp2p_wow_exit;
 };
 
-struct ath12k_hw_ops {
+struct ath11k_hw_ops {
 	uint8_t (*get_hw_mac_from_pdev_id)(int pdev_id);
-	int (*mac_id_to_pdev_id)(struct ath12k_hw_params *hw, int mac_id);
-	int (*mac_id_to_srng_id)(struct ath12k_hw_params *hw, int mac_id);
-	bool (*dp_srng_is_tx_comp_ring)(int ring_num);
-};
-
-struct hal_rx_ops {
-	int (*rx_desc_get_first_msdu)(struct hal_rx_desc *desc);
+	void (*wmi_init_config)(struct qwz_softc *sc,
+	    struct target_resource_config *config);
+	int (*mac_id_to_pdev_id)(struct ath11k_hw_params *hw, int mac_id);
+	int (*mac_id_to_srng_id)(struct ath11k_hw_params *hw, int mac_id);
 #if notyet
-	bool (*rx_desc_get_last_msdu)(struct hal_rx_desc *desc);
+	void (*tx_mesh_enable)(struct ath11k_base *ab,
+			       struct hal_tcl_data_cmd *tcl_cmd);
 #endif
+	int (*rx_desc_get_first_msdu)(struct hal_rx_desc *desc);
+	int (*rx_desc_get_last_msdu)(struct hal_rx_desc *desc);
 	uint8_t (*rx_desc_get_l3_pad_bytes)(struct hal_rx_desc *desc);
 	uint8_t *(*rx_desc_get_hdr_status)(struct hal_rx_desc *desc);
 	int (*rx_desc_encrypt_valid)(struct hal_rx_desc *desc);
@@ -286,59 +337,55 @@ struct hal_rx_ops {
 	uint8_t (*rx_desc_get_decap_type)(struct hal_rx_desc *desc);
 #ifdef notyet
 	uint8_t (*rx_desc_get_mesh_ctl)(struct hal_rx_desc *desc);
+	bool (*rx_desc_get_ldpc_support)(struct hal_rx_desc *desc);
 	bool (*rx_desc_get_mpdu_seq_ctl_vld)(struct hal_rx_desc *desc);
+	bool (*rx_desc_get_mpdu_fc_valid)(struct hal_rx_desc *desc);
 #endif
 	uint16_t (*rx_desc_get_mpdu_start_seq_no)(struct hal_rx_desc *desc);
-	bool (*rx_desc_get_mpdu_fc_valid)(struct hal_rx_desc *desc);
 	uint16_t (*rx_desc_get_msdu_len)(struct hal_rx_desc *desc);
 	uint8_t (*rx_desc_get_msdu_sgi)(struct hal_rx_desc *desc);
-	uint8_t (*rx_desc_get_msdu_rx_bw)(struct hal_rx_desc *desc);
 	uint8_t (*rx_desc_get_msdu_rate_mcs)(struct hal_rx_desc *desc);
-	uint8_t (*rx_desc_get_msdu_rssi)(struct hal_rx_desc *desc);
+	uint8_t (*rx_desc_get_msdu_rx_bw)(struct hal_rx_desc *desc);
 	uint32_t (*rx_desc_get_msdu_freq)(struct hal_rx_desc *desc);
 	uint8_t (*rx_desc_get_msdu_pkt_type)(struct hal_rx_desc *desc);
 	uint8_t (*rx_desc_get_msdu_nss)(struct hal_rx_desc *desc);
 	uint8_t (*rx_desc_get_mpdu_tid)(struct hal_rx_desc *desc);
 	uint16_t (*rx_desc_get_mpdu_peer_id)(struct hal_rx_desc *desc);
-	void (*rx_desc_copy_end_tlv)(struct hal_rx_desc *fdesc,
-				     struct hal_rx_desc *ldesc);
+#if 0
+	void (*rx_desc_copy_attn_end_tlv)(struct hal_rx_desc *fdesc,
+					  struct hal_rx_desc *ldesc);
 	uint32_t (*rx_desc_get_mpdu_start_tag)(struct hal_rx_desc *desc);
 	uint32_t (*rx_desc_get_mpdu_ppdu_id)(struct hal_rx_desc *desc);
 	void (*rx_desc_set_msdu_len)(struct hal_rx_desc *desc, uint16_t len);
+#endif
+	struct rx_attention *(*rx_desc_get_attention)(struct hal_rx_desc *desc);
 #ifdef notyet
 	uint8_t *(*rx_desc_get_msdu_payload)(struct hal_rx_desc *desc);
-	uint32_t (*rx_desc_get_mpdu_start_offset)(void);
-	uint32_t (*rx_desc_get_msdu_end_offset)(void);
+#endif
+	void (*reo_setup)(struct qwz_softc *);
+#ifdef notyet
+	uint16_t (*mpdu_info_get_peerid)(uint8_t *tlv_data);
 	bool (*rx_desc_mac_addr2_valid)(struct hal_rx_desc *desc);
 	uint8_t* (*rx_desc_mpdu_start_addr2)(struct hal_rx_desc *desc);
-#endif
-	int (*rx_desc_is_da_mcbc)(struct hal_rx_desc *desc);
-#ifdef notyet
-	void (*rx_desc_get_dot11_hdr)(struct hal_rx_desc *desc,
-				      struct ieee80211_hdr *hdr);
-	uint16_t (*rx_desc_get_mpdu_frame_ctl)(struct hal_rx_desc *desc);
-	void (*rx_desc_get_crypto_header)(struct hal_rx_desc *desc,
-					  uint8_t *crypto_hdr,
-					  enum hal_encrypt_type enctype);
-#endif
-	bool (*dp_rx_h_msdu_done)(struct hal_rx_desc *desc);
-#ifdef notyet
-	bool (*dp_rx_h_l4_cksum_fail)(struct hal_rx_desc *desc);
-	bool (*dp_rx_h_ip_cksum_fail)(struct hal_rx_desc *desc);
-#endif
-	int (*dp_rx_h_is_decrypted)(struct hal_rx_desc *desc);
-	uint32_t (*dp_rx_h_mpdu_err)(struct hal_rx_desc *desc);
-	uint32_t (*rx_desc_get_desc_size)(void);
-#ifdef notyet
-	uint8_t (*rx_desc_get_msdu_src_link_id)(struct hal_rx_desc *desc);
+	uint32_t (*get_ring_selector)(struct sk_buff *skb);
 #endif
 };
 
-extern const struct hal_rx_ops hal_rx_wcn7850_ops;
+extern const struct ath11k_hw_ops ipq8074_ops;
+extern const struct ath11k_hw_ops ipq6018_ops;
+extern const struct ath11k_hw_ops qca6390_ops;
+extern const struct ath11k_hw_ops qcn9074_ops;
+extern const struct ath11k_hw_ops wcn6855_ops;
+extern const struct ath11k_hw_ops wcn6750_ops;
 
-extern const struct ath12k_hw_ring_mask ath12k_hw_ring_mask_wcn7850;
+extern const struct ath11k_hw_ring_mask ath11k_hw_ring_mask_ipq8074;
+extern const struct ath11k_hw_ring_mask ath11k_hw_ring_mask_qca6390;
+extern const struct ath11k_hw_ring_mask ath11k_hw_ring_mask_qcn9074;
+extern const struct ath11k_hw_ring_mask ath11k_hw_ring_mask_wcn6750;
 
-struct ath12k_hw_regs {
+struct ath11k_hw_regs {
+	uint32_t hal_tcl1_ring_base_lsb;
+	uint32_t hal_tcl1_ring_base_msb;
 	uint32_t hal_tcl1_ring_id;
 	uint32_t hal_tcl1_ring_misc;
 	uint32_t hal_tcl1_ring_tp_addr_lsb;
@@ -348,38 +395,11 @@ struct ath12k_hw_regs {
 	uint32_t hal_tcl1_ring_msi1_base_lsb;
 	uint32_t hal_tcl1_ring_msi1_base_msb;
 	uint32_t hal_tcl1_ring_msi1_data;
+	uint32_t hal_tcl2_ring_base_lsb;
 	uint32_t hal_tcl_ring_base_lsb;
 
 	uint32_t hal_tcl_status_ring_base_lsb;
 
-	uint32_t hal_wbm_idle_ring_base_lsb;
-	uint32_t hal_wbm_idle_ring_misc_addr;
-	uint32_t hal_wbm_r0_idle_list_cntl_addr;
-	uint32_t hal_wbm_r0_idle_list_size_addr;
-	uint32_t hal_wbm_scattered_ring_base_lsb;
-	uint32_t hal_wbm_scattered_ring_base_msb;
-	uint32_t hal_wbm_scattered_desc_head_info_ix0;
-	uint32_t hal_wbm_scattered_desc_head_info_ix1;
-	uint32_t hal_wbm_scattered_desc_tail_info_ix0;
-	uint32_t hal_wbm_scattered_desc_tail_info_ix1;
-	uint32_t hal_wbm_scattered_desc_ptr_hp_addr;
-
-	uint32_t hal_wbm_sw_release_ring_base_lsb;
-	uint32_t hal_wbm_sw1_release_ring_base_lsb;
-	uint32_t hal_wbm0_release_ring_base_lsb;
-	uint32_t hal_wbm1_release_ring_base_lsb;
-
-	uint32_t pcie_qserdes_sysclk_en_sel;
-	uint32_t pcie_pcs_osc_dtct_config_base;
-
-	uint32_t hal_ppe_rel_ring_base;
-
-	uint32_t hal_reo2_ring_base;
-	uint32_t hal_reo1_misc_ctrl_addr;
-	uint32_t hal_reo1_sw_cookie_cfg0;
-	uint32_t hal_reo1_sw_cookie_cfg1;
-	uint32_t hal_reo1_qdesc_lut_base0;
-	uint32_t hal_reo1_qdesc_lut_base1;
 	uint32_t hal_reo1_ring_base_lsb;
 	uint32_t hal_reo1_ring_base_msb;
 	uint32_t hal_reo1_ring_id;
@@ -390,74 +410,89 @@ struct ath12k_hw_regs {
 	uint32_t hal_reo1_ring_msi1_base_lsb;
 	uint32_t hal_reo1_ring_msi1_base_msb;
 	uint32_t hal_reo1_ring_msi1_data;
-	uint32_t hal_reo1_aging_thres_ix0;
-	uint32_t hal_reo1_aging_thres_ix1;
-	uint32_t hal_reo1_aging_thres_ix2;
-	uint32_t hal_reo1_aging_thres_ix3;
+	uint32_t hal_reo2_ring_base_lsb;
+	uint32_t hal_reo1_aging_thresh_ix_0;
+	uint32_t hal_reo1_aging_thresh_ix_1;
+	uint32_t hal_reo1_aging_thresh_ix_2;
+	uint32_t hal_reo1_aging_thresh_ix_3;
 
-	uint32_t hal_reo2_sw0_ring_base;
+	uint32_t hal_reo1_ring_hp;
+	uint32_t hal_reo1_ring_tp;
+	uint32_t hal_reo2_ring_hp;
 
-	uint32_t hal_sw2reo_ring_base;
-	uint32_t hal_sw2reo1_ring_base;
+	uint32_t hal_reo_tcl_ring_base_lsb;
+	uint32_t hal_reo_tcl_ring_hp;
 
-	uint32_t hal_reo_cmd_ring_base;
+	uint32_t hal_reo_status_ring_base_lsb;
+	uint32_t hal_reo_status_hp;
 
-	uint32_t hal_reo_status_ring_base;
+	uint32_t hal_reo_cmd_ring_base_lsb;
+	uint32_t hal_reo_cmd_ring_hp;
+
+	uint32_t hal_sw2reo_ring_base_lsb;
+	uint32_t hal_sw2reo_ring_hp;
+
+	uint32_t hal_seq_wcss_umac_ce0_src_reg;
+	uint32_t hal_seq_wcss_umac_ce0_dst_reg;
+	uint32_t hal_seq_wcss_umac_ce1_src_reg;
+	uint32_t hal_seq_wcss_umac_ce1_dst_reg;
+
+	uint32_t hal_wbm_idle_link_ring_base_lsb;
+	uint32_t hal_wbm_idle_link_ring_misc;
+
+	uint32_t hal_wbm_release_ring_base_lsb;
+
+	uint32_t hal_wbm0_release_ring_base_lsb;
+	uint32_t hal_wbm1_release_ring_base_lsb;
+
+	uint32_t pcie_qserdes_sysclk_en_sel;
+	uint32_t pcie_pcs_osc_dtct_config_base;
+
+	uint32_t hal_shadow_base_addr;
+	uint32_t hal_reo1_misc_ctl;
 };
 
-extern const struct ath12k_hw_regs wcn7850_regs;
+extern const struct ath11k_hw_regs ipq8074_regs;
+extern const struct ath11k_hw_regs qca6390_regs;
+extern const struct ath11k_hw_regs qcn9074_regs;
+extern const struct ath11k_hw_regs wcn6855_regs;
+extern const struct ath11k_hw_regs wcn6750_regs;
 
-enum ath12k_dev_flags {
-	ATH12K_CAC_RUNNING,
-	ATH12K_FLAG_CORE_REGISTERED,
-	ATH12K_FLAG_CRASH_FLUSH,
-	ATH12K_FLAG_RAW_MODE,
-	ATH12K_FLAG_HW_CRYPTO_DISABLED,
-	ATH12K_FLAG_BTCOEX,
-	ATH12K_FLAG_RECOVERY,
-	ATH12K_FLAG_UNREGISTERING,
-	ATH12K_FLAG_REGISTERED,
-	ATH12K_FLAG_QMI_FAIL,
-	ATH12K_FLAG_HTC_SUSPEND_COMPLETE,
-	ATH12K_FLAG_CE_IRQ_ENABLED,
-	ATH12K_FLAG_EXT_IRQ_ENABLED,
-	ATH12K_FLAG_FIXED_MEM_RGN,
-	ATH12K_FLAG_DEVICE_INIT_DONE,
-	ATH12K_FLAG_MULTI_MSI_VECTORS,
+enum ath11k_dev_flags {
+	ATH11K_CAC_RUNNING,
+	ATH11K_FLAG_CORE_REGISTERED,
+	ATH11K_FLAG_CRASH_FLUSH,
+	ATH11K_FLAG_RAW_MODE,
+	ATH11K_FLAG_HW_CRYPTO_DISABLED,
+	ATH11K_FLAG_BTCOEX,
+	ATH11K_FLAG_RECOVERY,
+	ATH11K_FLAG_UNREGISTERING,
+	ATH11K_FLAG_REGISTERED,
+	ATH11K_FLAG_QMI_FAIL,
+	ATH11K_FLAG_HTC_SUSPEND_COMPLETE,
+	ATH11K_FLAG_CE_IRQ_ENABLED,
+	ATH11K_FLAG_EXT_IRQ_ENABLED,
+	ATH11K_FLAG_FIXED_MEM_RGN,
+	ATH11K_FLAG_DEVICE_INIT_DONE,
+	ATH11K_FLAG_MULTI_MSI_VECTORS,
+
+	QWZ_FLAG_ROAMING,
 };
 
-#include "qwz_life.h"
-#include "qwz_awdl.h"		/* WP4 (M2a): lane M */
-#define QWZ_STAT_MAX	24		/* counters in the health line, names in qwz_stat_names[] (C26) */
-#define QWZ_STAT_HTT0		0	/* 8 slots: HAL_WBM_REL_HTT_TX_COMP_STATUS_* 0..6, slot 7 = anything above (C19) */
-#define QWZ_STAT_TQM0		8	/* 8 slots: HAL_WBM_TQM_REL_REASON_* 0..6, slot 7 = above (C19) */
-#define QWZ_STAT_ENOSPC		16	/* qwz_dp_tx returned ENOSPC (C20) */
-#define QWZ_STAT_TXWALL		17	/* the slot at cur was occupied: a never-completed slot (C20) */
-#define QWZ_STAT_AWDL_TX	18	/* AWDL data frames handed to qwz_dp_tx (C20) */
-#define QWZ_STAT_AWDL_DONE	19	/* ... completed through either path (C20) */
-#define QWZ_STAT_AWDL_CAP	20	/* ... refused by the in-flight cap (C20) */
-#define QWZ_STAT_AWDL_DROP	21	/* ... dropped by probe 0, the control (C24) */
-#define QWZ_STAT_PM_OK		22	/* probe 1: management-path data frames completed with status 0 (C24) */
-#define QWZ_STAT_PM_FAIL	23	/* ... with another status (C24) */
-#define QWZ_TXF_AWDL		0x01	/* struct qwz_tx_data.flags: slot holds an AWDL frame (C20) */
-#define QWZ_TXF_EAPOL		0x02	/* JL: slot holds a key-handshake (EAPOL) frame: its completion status goes to the ring */
-#define QWZ_AWDL_INFLIGHT_MAX	32	/* C20 */
-struct qwz_flight_ent { uint32_t t_ms; uint32_t id; };
-
-enum ath12k_scan_state {
-	ATH12K_SCAN_IDLE,
-	ATH12K_SCAN_STARTING,
-	ATH12K_SCAN_RUNNING,
-	ATH12K_SCAN_ABORTING,
+enum ath11k_scan_state {
+	ATH11K_SCAN_IDLE,
+	ATH11K_SCAN_STARTING,
+	ATH11K_SCAN_RUNNING,
+	ATH11K_SCAN_ABORTING,
 };
 
-enum ath12k_11d_state {
-	ATH12K_11D_IDLE,
-	ATH12K_11D_PREPARING,
-	ATH12K_11D_RUNNING,
+enum ath11k_11d_state {
+	ATH11K_11D_IDLE,
+	ATH11K_11D_PREPARING,
+	ATH11K_11D_RUNNING,
 };
 
-/* enum ath12k_spectral_mode:
+/* enum ath11k_spectral_mode:
  *
  * @SPECTRAL_DISABLED: spectral mode is disabled
  * @SPECTRAL_BACKGROUND: hardware sends samples when it is not busy with
@@ -465,10 +500,10 @@ enum ath12k_11d_state {
  * @SPECTRAL_MANUAL: spectral scan is enabled, triggering for samples
  *	is performed manually.
  */
-enum ath12k_spectral_mode {
-	ATH12K_SPECTRAL_DISABLED = 0,
-	ATH12K_SPECTRAL_BACKGROUND,
-	ATH12K_SPECTRAL_MANUAL,
+enum ath11k_spectral_mode {
+	ATH11K_SPECTRAL_DISABLED = 0,
+	ATH11K_SPECTRAL_BACKGROUND,
+	ATH11K_SPECTRAL_MANUAL,
 };
 
 #define QWZ_SCAN_11D_INTERVAL		600000
@@ -531,8 +566,9 @@ enum hal_srng_dir {
 #define HAL_SRNG_FLAGS_DATA_TLV_SWAP		0x00000020
 #define HAL_SRNG_FLAGS_LOW_THRESH_INTR_EN	0x00010000
 #define HAL_SRNG_FLAGS_MSI_INTR			0x00020000
-#define HAL_SRNG_FLAGS_HIGH_THRESH_INTR_EN	0x00080000
+#define HAL_SRNG_FLAGS_CACHED                   0x20000000
 #define HAL_SRNG_FLAGS_LMAC_RING		0x80000000
+#define HAL_SRNG_FLAGS_REMAP_CE_RING        0x10000000
 
 #define HAL_SRNG_TLV_HDR_TAG		GENMASK(9, 1)
 #define HAL_SRNG_TLV_HDR_LEN		GENMASK(25, 10)
@@ -672,17 +708,7 @@ enum hal_ring_type {
 	HAL_RXDMA_MONITOR_DST,
 	HAL_RXDMA_MONITOR_DESC,
 	HAL_RXDMA_DIR_BUF,
-	HAL_PPE2TCL,
-	HAL_PPE_RELEASE,
-	HAL_TX_MONITOR_BUF,
-	HAL_TX_MONITOR_DST,
 	HAL_MAX_RING_TYPES,
-};
-
-enum hal_srng_mac_type {
-	ATH12K_HAL_SRNG_UMAC,
-	ATH12K_HAL_SRNG_DMAC,
-	ATH12K_HAL_SRNG_PMAC
 };
 
 /* HW SRNG configuration table */
@@ -692,7 +718,7 @@ struct hal_srng_config {
 	uint16_t entry_size;
 	uint32_t reg_start[HAL_SRNG_NUM_REG_GRP];
 	uint16_t reg_size[HAL_SRNG_NUM_REG_GRP];
-	enum hal_srng_mac_type mac_type;
+	uint8_t lmac_ring;
 	enum hal_srng_dir ring_dir;
 	uint32_t max_size;
 };
@@ -796,13 +822,13 @@ struct hal_reo_status {
 /* HAL context to be used to access SRNG APIs (currently used by data path
  * and transport (CE) modules)
  */
-struct ath12k_hal {
+struct ath11k_hal {
 	/* HAL internal state for all SRNG rings.
 	 */
 	struct hal_srng srng_list[HAL_SRNG_RING_ID_MAX];
 
 	/* SRNG configuration table */
-	struct hal_srng_config *srng_config;
+	struct hal_srng_config srng_config[QWZ_NUM_SRNG_CFG];
 
 	/* Remote pointer memory for HW/FW updates */
 	struct qwz_dmamem *rdpmem;
@@ -829,8 +855,6 @@ struct ath12k_hal {
 #ifdef notyet
 	struct lock_class_key srng_key[HAL_SRNG_RING_ID_MAX];
 #endif
-
-	uint32_t hal_desc_sz;
 };
 
 enum hal_pn_type {
@@ -874,6 +898,7 @@ struct ce_attr {
 	unsigned int dest_nentries;
 
 	void (*recv_cb)(struct qwz_softc *, struct mbuf *);
+	void (*send_cb)(struct qwz_softc *, struct mbuf *);
 };
 
 #define CE_DESC_RING_ALIGN 8
@@ -913,48 +938,9 @@ struct qwz_tx_data {
 	uint8_t eid;
 	uint8_t flags;
 	uint32_t cipher;
-	uint32_t t_ms;		/* M0 (C20): submit time in ms since boot; qwz_dp_tx stamps it at the publish, the health line reads the slot age from it (0: unstamped) */
+	uint32_t t_ms;
 };
 
-/*
- * WP4 (M2a): the lane M slot pool (qwz.c, "the own slot pool"). The DMA maps are created on first use and kept until
- * detach; a slot is free when m is NULL. No ieee80211 node is referenced.
- */
-struct qwz_awdl_slot {
-	bus_dmamap_t	map;
-	struct mbuf	*m;		/* the frame in flight; NULL: the slot is free */
-	uint64_t	t_ns;		/* submit time */
-	uint32_t	cookie;		/* AirportItlwm's handle for the frame (its gate entry); 0: none */
-	uint32_t	epoch;		/* sc_fw_epoch at submit */
-	uint16_t	len, seq;
-	uint8_t		cls, fmt;	/* QWZ_AWDL_CLS_*; 0 plain MGMT_TX_SEND, 1 with tx_params, 2 as OFFCHAN_DATA_TX_SEND */
-	uint8_t		stuck;		/* the health sampler has reported it */
-	uint8_t		pad;
-};
-struct qwz_awdl_pool {
-	struct qwz_awdl_slot	slot[QWZ_AWDL_POOL];
-	int			ready;		/* the maps exist */
-	int			inflight, inflight_data;
-	uint64_t		scan_end_ns;	/* the infra scan finished (qwz_mac_scan_finish); kept only while awdltx >= 2 */
-	struct {
-		uint8_t		ta[6];
-		uint8_t		used, pad;
-		uint16_t	next;
-	}			seq[2];		/* the 12-bit sequence counters, one per transmitter address */
-	uint32_t		sub[QWZ_AWDL_CLS_MAX];
-	uint32_t		cmp[QWZ_AWDL_CLS_MAX][5];	/* completions by status 0 to 3, other */
-	uint32_t		ref[QWZ_AWDL_CLS_MAX][4];	/* refusals: no room, no WMI credit, lane closed for tx_params, other */
-	uint32_t		fmtn[3];
-	uint32_t		reaped, stray, degraded, injected;
-	uint32_t		disc_run;
-	uint64_t		disc_first_ns;
-	uint32_t		force_noack;	/* debug.qwz.awdltest=10: the next unicast completions are reported as NO_ACK */
-	unsigned int		log_ref, log_tx[QWZ_AWDL_CLS_MAX], log_cmp, log_cmp_bad, log_stray, log_ens, log_svc;
-	uint32_t		log_sig;	/* qwz_awdl_pool_log (fix1, logging L3): the signature of the counters, the occupancy and the switches at the last print */
-	uint64_t		log_ns;		/* and the time of that print (0: nothing printed yet): a print is due when the signature moved or 60 s passed */
-	qwz_awdl_txdone_fn	done_fn;	/* AirportItlwm's completion callback, with done_arg */
-	void			*done_arg;
-};
 struct qwz_ce_ring {
 	/* Number of entries in this ring; must be power of 2 */
 	unsigned int nentries;
@@ -988,7 +974,7 @@ struct qwz_ce_ring {
 	uint32_t hal_ring_id;
 
 	/*
-	 * Per-transfer data.
+	 * Per-transfer data. 
 	 * Size and type of this data depends on how the ring is used.
 	 *
 	 * For transfers using DMA, the context contains pointers to
@@ -998,7 +984,7 @@ struct qwz_ce_ring {
 	 * to load mbufs for DMA transfers.
 	 * In this case, the pointers MUST NOT be cleared until the device
 	 * is stopped. Otherwise we'd lose track of our DMA mappings!
-	 * The Linux ath12k driver works differently because it can store
+	 * The Linux ath11k driver works differently because it can store
 	 * DMA mapping information in a Linux socket buffer structure, which
 	 * is not possible with mbufs.
 	 *
@@ -1007,6 +993,7 @@ struct qwz_ce_ring {
 	void *per_transfer_context[0];
 };
 
+void qwz_htc_tx_completion_handler(struct qwz_softc *, struct mbuf *);
 void qwz_htc_rx_completion_handler(struct qwz_softc *, struct mbuf *);
 void qwz_dp_htt_htc_t2h_msg_handler(struct qwz_softc *, struct mbuf *);
 
@@ -1031,7 +1018,8 @@ struct qwz_dp_htt_wbm_tx_status {
 
 #define DP_BA_WIN_SZ_MAX	256
 
-#define DP_TCL_NUM_RING_MAX	4
+#define DP_TCL_NUM_RING_MAX	3
+#define DP_TCL_NUM_RING_MAX_QCA6390	1
 
 #define DP_IDLE_SCATTER_BUFS_MAX 16
 
@@ -1056,12 +1044,6 @@ struct qwz_dp_htt_wbm_tx_status {
 #define DP_RXDMA_MONITOR_BUF_RING_SIZE	4096
 #define DP_RXDMA_MONITOR_DST_RING_SIZE	2048
 #define DP_RXDMA_MONITOR_DESC_RING_SIZE	4096
-#define DP_TX_MONITOR_BUF_RING_SIZE	4096
-#define DP_TX_MONITOR_DEST_RING_SIZE	2048
-
-#define DP_TX_MONITOR_BUF_SIZE		2048
-#define DP_TX_MONITOR_BUF_SIZE_MIN	48
-#define DP_TX_MONITOR_BUF_SIZE_MAX	8192
 
 #define DP_RX_RELEASE_RING_NUM	3
 
@@ -1079,76 +1061,8 @@ struct qwz_dp_htt_wbm_tx_status {
 #define DP_TX_DESC_ID_MSDU_ID GENMASK(18, 2)
 #define DP_TX_DESC_ID_POOL_ID GENMASK(20, 19)
 
-#define ATH12K_NUM_POOL_TX_DESC	32768
-
-/* TODO: revisit this count during testing */
-#define ATH12K_RX_DESC_COUNT	(12288)
-
-#define ATH12K_PAGE_SIZE	PAGE_SIZE
-
-/* Total 1024 entries in PPT, i.e 4K/4 considering 4K aligned
- * SPT pages which makes lower 12bits 0
- */
-#define ATH12K_MAX_PPT_ENTRIES	1024
-
-/* Total 512 entries in a SPT, i.e 4K Page/8 */
-#define ATH12K_MAX_SPT_ENTRIES	512
-
-#define ATH12K_NUM_RX_SPT_PAGES	((ATH12K_RX_DESC_COUNT) / ATH12K_MAX_SPT_ENTRIES)
-
-#define ATH12K_TX_SPT_PAGES_PER_POOL (ATH12K_NUM_POOL_TX_DESC / \
-					  ATH12K_MAX_SPT_ENTRIES)
-#define ATH12K_NUM_TX_SPT_PAGES	(ATH12K_TX_SPT_PAGES_PER_POOL * ATH12K_HW_MAX_QUEUES)
-#define ATH12K_NUM_SPT_PAGES	(ATH12K_NUM_RX_SPT_PAGES + ATH12K_NUM_TX_SPT_PAGES)
-
-#define ATH12K_TX_SPT_PAGE_OFFSET 0
-#define ATH12K_RX_SPT_PAGE_OFFSET ATH12K_NUM_TX_SPT_PAGES
-
-/* The SPT pages are divided for RX and TX, first block for RX
- * and remaining for TX
- */
-#define ATH12K_NUM_TX_SPT_PAGE_START ATH12K_NUM_RX_SPT_PAGES
-
-#define ATH12K_DP_RX_DESC_MAGIC	0xBABABABA
-
-/* 4K aligned address have last 12 bits set to 0, this check is done
- * so that two spt pages address can be stored per 8bytes
- * of CMEM (PPT)
- */
-#define ATH12K_SPT_4K_ALIGN_CHECK 0xFFF
-#define ATH12K_SPT_4K_ALIGN_OFFSET 12
-#define ATH12K_PPT_ADDR_OFFSET(ppt_index) (4 * (ppt_index))
-
-/* To indicate HW of CMEM address, b0-31 are cmem base received via QMI */
-#define ATH12K_CMEM_ADDR_MSB 0x10
-
-/* Of 20 bits cookie, b0-b8 is to indicate SPT offset and b9-19 for PPT */
-#define ATH12K_CC_SPT_MSB 8
-#define ATH12K_CC_PPT_MSB 19
-#define ATH12K_CC_PPT_SHIFT 9
-#define ATH12K_DP_CC_COOKIE_SPT	GENMASK(8, 0)
-#define ATH12K_DP_CC_COOKIE_PPT	GENMASK(19, 9)
-
-#define DP_REO_QREF_NUM		GENMASK(31, 16)
-#define DP_MAX_PEER_ID		2047
-
-/* Total size of the LUT is based on 2K peers, each having reference
- * for 17tids, note each entry is of type ath12k_reo_queue_ref
- * hence total size is 2048 * 17 * 8 = 278528
- */
-#define DP_REOQ_LUT_SIZE	278528
-
-/* Invalid TX Bank ID value */
-#define DP_INVALID_BANK_ID -1
-
-struct ath12k_dp_tx_bank_profile {
-	uint8_t is_configured;
-	uint32_t num_users;
-	uint32_t bank_config;
-};
-
 struct qwz_hp_update_timer {
-	qwz_timeout_t timer;
+	struct timeout timer;
 	int started;
 	int init;
 	uint32_t tx_num;
@@ -1156,32 +1070,6 @@ struct qwz_hp_update_timer {
 	uint32_t ring_id;
 	uint32_t interval;
 	struct qwz_softc *sc;
-};
-
-struct ath12k_rx_desc_info {
-	TAILQ_ENTRY(ath12k_rx_desc_info) entry;
-	struct mbuf	*m;
-	bus_dmamap_t	map;
-	uint32_t cookie;
-	uint32_t magic;
-	uint8_t in_use		: 1,
-	        reserved	: 7;
-	struct qwz_rx_msdu rx_msdu;
-};
-
-struct ath12k_tx_desc_info {
-	TAILQ_ENTRY(ath12k_tx_desc_info) entry;
-	struct mbuf	*m;
-	bus_dmamap_t	map;
-	uint32_t desc_id; /* Cookie */
-	uint8_t mac_id;
-	uint8_t pool_id;
-};
-
-struct ath12k_spt_info {
-	struct qwz_dmamem *mem;
-	struct ath12k_rx_desc_info *rxbaddr[ATH12K_NUM_RX_SPT_PAGES];
-	struct ath12k_tx_desc_info *txbaddr[ATH12K_NUM_TX_SPT_PAGES];
 };
 
 struct dp_rx_tid {
@@ -1203,27 +1091,22 @@ struct dp_rx_tid {
 
 	/* Timer info related to fragments */
 	struct timer_list frag_timer;
-	struct ath12k_base *ab;
+	struct ath11k_base *ab;
 #endif
 };
 
+#define DP_REO_DESC_FREE_THRESHOLD  64
+#define DP_REO_DESC_FREE_TIMEOUT_MS 1000
 #define DP_MON_PURGE_TIMEOUT_MS     100
 #define DP_MON_SERVICE_BUDGET       128
 
-enum qwz_rx_tid_retire_state {
-	QWZ_RX_TID_REUSABLE,
-	QWZ_RX_TID_DELETE_READY,
-	QWZ_RX_TID_DELETE_PENDING,
-	QWZ_RX_TID_FLUSH_READY,
-	QWZ_RX_TID_FLUSH_PENDING,
-	QWZ_RX_TID_RETIRE_FAILED,
+struct dp_reo_cache_flush_elem {
+	TAILQ_ENTRY(dp_reo_cache_flush_elem) entry;
+	struct dp_rx_tid data;
+	uint64_t ts;
 };
 
-struct qwz_rx_tid_retire {
-	struct dp_rx_tid data;
-	enum qwz_rx_tid_retire_state state;
-	uint32_t flush_offset;
-};
+TAILQ_HEAD(dp_reo_cmd_cache_flush_head, dp_reo_cache_flush_elem);
 
 struct dp_reo_cmd {
 	TAILQ_ENTRY(dp_reo_cmd) entry;
@@ -1241,6 +1124,7 @@ struct dp_srng {
 	bus_addr_t paddr;
 	int size;
 	uint32_t ring_id;
+	uint8_t cached;
 };
 
 struct dp_tx_ring {
@@ -1267,92 +1151,49 @@ struct dp_link_desc_bank {
 #define DP_LINK_DESC_ALLOC_SIZE_THRESH 0x200000
 #define DP_LINK_DESC_BANKS_MAX 8
 
-#define DP_LINK_DESC_START	0x4000
-#define DP_LINK_DESC_SHIFT	3
-
-#define DP_LINK_DESC_COOKIE_SET(id, page) \
-	((((id) + DP_LINK_DESC_START) << DP_LINK_DESC_SHIFT) | (page))
-
-#define DP_LINK_DESC_BANK_MASK	GENMASK(2, 0)
-
 struct hal_wbm_idle_scatter_list {
 	struct qwz_dmamem *mem;
 	bus_addr_t paddr;
 	struct hal_wbm_link_desc *vaddr;
 };
 
-struct dp_rxdma_mon_ring {
-	struct dp_srng refill_buf_ring;
-#if 0
-	struct idr bufs_idr;
-	/* Protects bufs_idr */
-	spinlock_t idr_lock;
-#else
-	struct qwz_rx_data *rx_data;
-#endif
-	int bufs_max;
-	uint8_t freemap[howmany(DP_RXDMA_BUF_RING_SIZE, 8)];
-};
-
-struct dp_rxdma_ring {
-	struct dp_srng refill_buf_ring;
-	struct qwz_rx_data *rx_data;
-	int bufs_max;
-};
-
-#define MAX_RXDMA_PER_PDEV     2
-
 struct qwz_dp {
 	struct qwz_softc *sc;
-	uint8_t num_bank_profiles;
-	struct ath12k_dp_tx_bank_profile *bank_profiles;
-	enum ath12k_htc_ep_id eid;
+	enum ath11k_htc_ep_id eid;
 	int htt_tgt_version_received;
+	int rx_tid_retire[1];
 	uint8_t htt_tgt_ver_major;
 	uint8_t htt_tgt_ver_minor;
 	struct dp_link_desc_bank link_desc_banks[DP_LINK_DESC_BANKS_MAX];
 	struct dp_srng wbm_idle_ring;
 	struct dp_srng wbm_desc_rel_ring;
+	struct dp_srng tcl_cmd_ring;
+	struct dp_srng tcl_status_ring;
 	struct dp_srng reo_reinject_ring;
 	struct dp_srng rx_rel_ring;
 	struct dp_srng reo_except_ring;
 	struct dp_srng reo_cmd_ring;
 	struct dp_srng reo_status_ring;
-	enum peer_metadata_version peer_metadata_ver;
 	struct dp_srng reo_dst_ring[DP_REO_DST_RING_MAX];
 	struct dp_tx_ring tx_ring[DP_TCL_NUM_RING_MAX];
 	struct hal_wbm_idle_scatter_list scatter_list[DP_IDLE_SCATTER_BUFS_MAX];
 	struct dp_reo_cmd_head reo_cmd_list;
+	struct dp_reo_cmd_cache_flush_head reo_cmd_cache_flush_list;
 #if 0
 	struct list_head dp_full_mon_mpdu_list;
 #endif
-	enum hal_rx_buf_return_buf_manager idle_link_rbm;
+	uint32_t reo_cmd_cache_flush_count;
 #if 0
 	/**
 	 * protects access to below fields,
 	 * - reo_cmd_list
+	 * - reo_cmd_cache_flush_list
+	 * - reo_cmd_cache_flush_count
 	 */
 	spinlock_t reo_cmd_lock;
 #endif
 	struct qwz_hp_update_timer reo_cmd_timer;
 	struct qwz_hp_update_timer tx_ring_timer[DP_TCL_NUM_RING_MAX];
-	struct ath12k_spt_info *spt_info;
-	uint32_t num_spt_pages;
-	TAILQ_HEAD(,ath12k_rx_desc_info) rx_desc_free_list;
-#ifdef notyet
-	/* protects the free desc list */
-	spinlock_t rx_desc_lock;
-#endif
-	TAILQ_HEAD(,ath12k_tx_desc_info) tx_desc_free_list[ATH12K_HW_MAX_QUEUES];
-	TAILQ_HEAD(,ath12k_tx_desc_info) tx_desc_used_list[ATH12K_HW_MAX_QUEUES];
-#ifdef notyet
-	/* protects the free and used desc lists */
-	spinlock_t tx_desc_lock[ATH12K_HW_MAX_QUEUES];
-#endif
-	struct dp_rxdma_ring rx_refill_buf_ring;
-	struct dp_srng rx_mac_buf_ring[MAX_RXDMA_PER_PDEV];
-	struct dp_srng rxdma_err_dst_ring[MAX_RXDMA_PER_PDEV];
-	struct dp_rxdma_mon_ring rxdma_mon_buf_ring;
 
 	/*
 	 * Cache of DMA memory regions used for Rx aggregation.
@@ -1364,11 +1205,10 @@ struct qwz_dp {
 	 * support for HostAP mode gets added to the driver.
 	 */
 	struct qwz_dmamem *rx_tid_mem[HAL_DESC_REO_NON_QOS_TID + 1];
-	struct qwz_rx_tid_retire rx_tid_retire[HAL_DESC_REO_NON_QOS_TID + 1];
 };
 
-#define ATH12K_SHADOW_DP_TIMER_INTERVAL 20
-#define ATH12K_SHADOW_CTRL_TIMER_INTERVAL 10
+#define ATH11K_SHADOW_DP_TIMER_INTERVAL 20
+#define ATH11K_SHADOW_CTRL_TIMER_INTERVAL 10
 
 struct qwz_ce_pipe {
 	struct qwz_softc *sc;
@@ -1377,7 +1217,7 @@ struct qwz_ce_pipe {
 	unsigned int buf_sz;
 	unsigned int rx_buf_needed;
 
-	int (*send_cb)(struct qwz_ce_pipe *pipe);
+	void (*send_cb)(struct qwz_softc *, struct mbuf *);
 	void (*recv_cb)(struct qwz_softc *, struct mbuf *);
 
 #ifdef notyet
@@ -1395,17 +1235,18 @@ struct qwz_ce {
 	/* Protects rings of all ce pipes */
 	spinlock_t ce_lock;
 #endif
+	struct qwz_hp_update_timer hp_timer[CE_COUNT_MAX];
 };
 
 
 /* XXX This may be non-zero on AHB but is always zero on PCI. */
-#define ATH12K_CE_OFFSET(sc)	(0)
+#define ATH11K_CE_OFFSET(sc)	(0)
 
 struct qwz_qmi_ce_cfg {
 	const uint8_t *shadow_reg;
 	int shadow_reg_len;
-	uint32_t *shadow_reg_v3;
-	uint32_t shadow_reg_v3_len;
+	uint32_t *shadow_reg_v2;
+	uint32_t shadow_reg_v2_len;
 };
 
 struct qwz_qmi_target_info {
@@ -1415,23 +1256,18 @@ struct qwz_qmi_target_info {
 	uint32_t soc_id;
 	uint32_t fw_version;
 	uint32_t eeprom_caldata;
-	char fw_build_timestamp[ATH12K_QMI_WLANFW_MAX_TIMESTAMP_LEN_V01 + 1];
-	char fw_build_id[ATH12K_QMI_WLANFW_MAX_BUILD_ID_LEN_V01 + 1];
-	char bdf_ext[ATH12K_QMI_BDF_EXT_STR_LENGTH];
+	char fw_build_timestamp[ATH11K_QMI_WLANFW_MAX_TIMESTAMP_LEN_V01 + 1];
+	char fw_build_id[ATH11K_QMI_WLANFW_MAX_BUILD_ID_LEN_V01 + 1];
+	char bdf_ext[ATH11K_QMI_BDF_EXT_STR_LENGTH];
 };
 
-struct qwz_qmi_dev_mem_info {
-	uint64_t start;
-	uint64_t size;
-};
-
-enum ath12k_bdf_search {
-	ATH12K_BDF_SEARCH_DEFAULT,
-	ATH12K_BDF_SEARCH_BUS_AND_BOARD,
+enum ath11k_bdf_search {
+	ATH11K_BDF_SEARCH_DEFAULT,
+	ATH11K_BDF_SEARCH_BUS_AND_BOARD,
 };
 
 struct qwz_device_id {
-	enum ath12k_bdf_search bdf_search;
+	enum ath11k_bdf_search bdf_search;
 	uint32_t vendor;
 	uint32_t device;
 	uint32_t subsystem_vendor;
@@ -1442,9 +1278,10 @@ struct qwz_wmi_base;
 
 struct qwz_pdev_wmi {
 	struct qwz_wmi_base *wmi;
-	enum ath12k_htc_ep_id eid;
+	enum ath11k_htc_ep_id eid;
 	const struct wmi_peer_flags_map *peer_flags;
 	uint32_t rx_decap_mode;
+	int tx_ce_desc;
 };
 
 #define QWZ_MAX_RADIOS 3
@@ -1452,7 +1289,7 @@ struct qwz_pdev_wmi {
 struct qwz_wmi_base {
 	struct qwz_softc *sc;
 	struct qwz_pdev_wmi wmi[QWZ_MAX_RADIOS];
-	enum ath12k_htc_ep_id wmi_endpoint_id[QWZ_MAX_RADIOS];
+	enum ath11k_htc_ep_id wmi_endpoint_id[QWZ_MAX_RADIOS];
 	uint32_t max_msg_len[QWZ_MAX_RADIOS];
 	int service_ready;
 	int unified_ready;
@@ -1465,7 +1302,7 @@ struct qwz_wmi_base {
 	struct wmi_host_mem_chunk mem_chunks[WMI_MAX_MEM_REQS];
 	enum wmi_host_hw_mode_config_type preferred_hw_mode;
 	struct target_resource_config  wlan_resource_config;
-	struct ath12k_targ_cap *targ_cap;
+	struct ath11k_targ_cap *targ_cap;
 };
 
 struct wmi_tlv_policy {
@@ -1482,7 +1319,7 @@ struct wmi_tlv_dma_ring_caps_parse {
 };
 
 struct wmi_tlv_svc_rdy_ext_parse {
-	struct ath12k_service_ext_param param;
+	struct ath11k_service_ext_param param;
 	struct wmi_soc_mac_phy_hw_mode_caps *hw_caps;
 	struct wmi_hw_mode_capabilities *hw_mode_caps;
 	uint32_t n_hw_mode_caps;
@@ -1514,7 +1351,7 @@ struct wmi_tlv_rdy_parse {
 };
 
 struct wmi_tlv_dma_buf_release_parse {
-	struct ath12k_wmi_dma_buf_release_fixed_param fixed;
+	struct ath11k_wmi_dma_buf_release_fixed_param fixed;
 	struct wmi_dma_buf_release_entry *buf_entry;
 	struct wmi_dma_buf_release_meta_data *meta_data;
 	uint32_t num_buf_entry;
@@ -1526,7 +1363,7 @@ struct wmi_tlv_dma_buf_release_parse {
 struct wmi_tlv_fw_stats_parse {
 	const struct wmi_stats_event *ev;
 	const struct wmi_per_chain_rssi_stats *rssi;
-	struct ath12k_fw_stats *stats;
+	struct ath11k_fw_stats *stats;
 	int rssi_num;
 	bool chain_rssi_done;
 };
@@ -1556,24 +1393,24 @@ struct qwz_htc_svc_conn_req {
 struct qwz_htc_svc_conn_resp {
 	uint8_t buffer_len;
 	uint8_t actual_len;
-	enum ath12k_htc_ep_id eid;
+	enum ath11k_htc_ep_id eid;
 	unsigned int max_msg_len;
 	uint8_t connect_resp_code;
 };
 
-#define ATH12K_NUM_CONTROL_TX_BUFFERS 2
-#define ATH12K_HTC_MAX_LEN 4096
-#define ATH12K_HTC_MAX_CTRL_MSG_LEN 256
-#define ATH12K_HTC_WAIT_TIMEOUT_HZ (1 * HZ)
-#define ATH12K_HTC_CONTROL_BUFFER_SIZE (ATH12K_HTC_MAX_CTRL_MSG_LEN + \
-					sizeof(struct ath12k_htc_hdr))
-#define ATH12K_HTC_CONN_SVC_TIMEOUT_HZ (1 * HZ)
-#define ATH12K_HTC_MAX_SERVICE_ALLOC_ENTRIES 8
+#define ATH11K_NUM_CONTROL_TX_BUFFERS 2
+#define ATH11K_HTC_MAX_LEN 4096
+#define ATH11K_HTC_MAX_CTRL_MSG_LEN 256
+#define ATH11K_HTC_WAIT_TIMEOUT_HZ (1 * HZ)
+#define ATH11K_HTC_CONTROL_BUFFER_SIZE (ATH11K_HTC_MAX_CTRL_MSG_LEN + \
+					sizeof(struct ath11k_htc_hdr))
+#define ATH11K_HTC_CONN_SVC_TIMEOUT_HZ (1 * HZ)
+#define ATH11K_HTC_MAX_SERVICE_ALLOC_ENTRIES 8
 
 struct qwz_htc_ep {
 	struct qwz_htc *htc;
-	enum ath12k_htc_ep_id eid;
-	enum ath12k_htc_svc_id service_id;
+	enum ath11k_htc_ep_id eid;
+	enum ath11k_htc_svc_id service_id;
 	struct qwz_htc_ep_ops ep_ops;
 
 	int max_tx_queue_depth;
@@ -1593,19 +1430,19 @@ struct qwz_htc_svc_tx_credits {
 
 struct qwz_htc {
 	struct qwz_softc *sc;
-	struct qwz_htc_ep endpoint[ATH12K_HTC_EP_COUNT];
+	struct qwz_htc_ep endpoint[ATH11K_HTC_EP_COUNT];
 #ifdef notyet
 	/* protects endpoints */
 	spinlock_t tx_lock;
 #endif
-	uint8_t control_resp_buffer[ATH12K_HTC_MAX_CTRL_MSG_LEN];
+	uint8_t control_resp_buffer[ATH11K_HTC_MAX_CTRL_MSG_LEN];
 	int control_resp_len;
 
 	int ctl_resp;
 
 	int total_transmit_credits;
 	struct qwz_htc_svc_tx_credits
-		service_alloc_table[ATH12K_HTC_MAX_SERVICE_ALLOC_ENTRIES];
+		service_alloc_table[ATH11K_HTC_MAX_SERVICE_ALLOC_ENTRIES];
 	int target_credit_size;
 	uint8_t wmi_ep_count;
 };
@@ -1623,18 +1460,18 @@ struct qwz_msi_config {
 	uint16_t hw_rev;
 };
 
-struct ath12k_band_cap {
+struct ath11k_band_cap {
 	uint32_t phy_id;
 	uint32_t max_bw_supported;
 	uint32_t ht_cap_info;
 	uint32_t he_cap_info[2];
 	uint32_t he_mcs;
 	uint32_t he_cap_phy_info[PSOC_HOST_MAX_PHY_SIZE];
-	struct ath12k_ppe_threshold he_ppet;
+	struct ath11k_ppe_threshold he_ppet;
 	uint16_t he_6ghz_capa;
 };
 
-struct ath12k_pdev_cap {
+struct ath11k_pdev_cap {
 	uint32_t supported_bands;
 	uint32_t ampdu_density;
 	uint32_t vht_cap;
@@ -1644,7 +1481,7 @@ struct ath12k_pdev_cap {
 	uint32_t rx_chain_mask;
 	uint32_t tx_chain_mask_shift;
 	uint32_t rx_chain_mask_shift;
-	struct ath12k_band_cap band[WMI_NUM_SUPPORTED_BAND_MAX];
+	struct ath11k_band_cap band[WMI_NUM_SUPPORTED_BAND_MAX];
 	int nss_ratio_enabled;
 	uint8_t nss_ratio_info;
 };
@@ -1652,7 +1489,7 @@ struct ath12k_pdev_cap {
 struct qwz_pdev {
 	struct qwz_softc *sc;
 	uint32_t pdev_id;
-	struct ath12k_pdev_cap cap;
+	struct ath11k_pdev_cap cap;
 	uint8_t mac_addr[IEEE80211_ADDR_LEN];
 };
 
@@ -1662,6 +1499,19 @@ struct qwz_dbring_cap {
 	uint32_t min_elem;
 	uint32_t min_buf_sz;
 	uint32_t min_buf_align;
+};
+
+struct dp_rxdma_ring {
+	struct dp_srng refill_buf_ring;
+#if 0
+	struct idr bufs_idr;
+	/* Protects bufs_idr */
+	spinlock_t idr_lock;
+#else
+	struct qwz_rx_data *rx_data;
+#endif
+	int bufs_max;
+	uint8_t freemap[howmany(DP_RXDMA_BUF_RING_SIZE, 8)];
 };
 
 enum hal_rx_mon_status {
@@ -1707,8 +1557,6 @@ struct hal_rx_wbm_rel_info {
 	uint32_t err_code;
 	int first_msdu;
 	int last_msdu;
-	int continuation;
-	uint16_t peer_id;
 };
 
 #define HAL_INVALID_PEERID 0xffff
@@ -1846,14 +1694,22 @@ struct qwz_mon_data {
 };
 
 
+#define MAX_RXDMA_PER_PDEV     2
+
 struct qwz_pdev_dp {
 	uint32_t mac_id;
+	uint32_t mon_dest_ring_stuck_cnt;
 #if 0
 	atomic_t num_tx_pending;
 	wait_queue_head_t tx_empty_waitq;
 #endif
-	struct dp_srng rxdma_mon_dst_ring[MAX_RXDMA_PER_PDEV];
-	struct dp_srng tx_mon_dst_ring[MAX_RXDMA_PER_PDEV];
+	struct dp_rxdma_ring rx_refill_buf_ring;
+	struct dp_srng rx_mac_buf_ring[MAX_RXDMA_PER_PDEV];
+	struct dp_srng rxdma_err_dst_ring[MAX_RXDMA_PER_PDEV];
+	struct dp_srng rxdma_mon_dst_ring;
+	struct dp_srng rxdma_mon_desc_ring;
+	struct dp_rxdma_ring rxdma_mon_buf_ring;
+	struct dp_rxdma_ring rx_mon_status_refill_ring[MAX_RXDMA_PER_PDEV];
 #if 0
 	struct ieee80211_rx_status rx_status;
 #endif
@@ -1861,13 +1717,12 @@ struct qwz_pdev_dp {
 };
 
 struct qwz_txmgmt_queue {
-	struct qwz_tx_data data[64];	/* M3: 8 overflowed during an AirDrop transfer (owly: radio full 769) */
+	struct qwz_tx_data data[64];
 	int cur;
 	int queued;
 };
 
-/* Completions may arrive out of order. A count below capacity does not make
- * cur free: select an unowned slot within this vif's descriptor partition. */
+
 static inline int
 qwz_txmgmt_find_free(const struct qwz_txmgmt_queue *q, int first, int limit)
 {
@@ -1887,9 +1742,7 @@ qwz_txmgmt_find_free(const struct qwz_txmgmt_queue *q, int first, int limit)
 
 struct qwz_vif {
 	uint32_t vdev_id;
-#ifdef __APPLE__
-	uint8_t vdev_addr[IEEE80211_ADDR_LEN];	/* address the vdev was created with */
-#endif
+	uint8_t vdev_addr[IEEE80211_ADDR_LEN];
 	enum wmi_vdev_type vdev_type;
 	enum wmi_vdev_subtype vdev_subtype;
 	uint32_t beacon_interval;
@@ -1899,7 +1752,6 @@ struct qwz_vif {
 	uint16_t tcl_metadata;
 	uint8_t hal_addr_search_flags;
 	uint8_t search_type;
-	int8_t bank_id;	/* WCN7850/WiFi7 TX bank profile id, -1 if unset */
 
 	uint16_t tx_seq_no;
 	struct wmi_wmm_params_all_arg wmm_params;
@@ -1939,23 +1791,13 @@ struct qwz_vif {
 	bool bcca_zero_sent;
 	bool do_not_send_tmpl;
 	struct ieee80211_channel *chan;
-#ifdef __APPLE__
-	/* Channel mode and centre the vdev was last (re)started with. */
-	uint32_t chan_mode;
-	uint32_t chan_cfreq1;
-	/*
-	 * The BSS advertised HE at scan time and HE is allowed (itlwm_he=1,
-	 * debug.qwz.he): the vdev starts in an HE phy mode.  Set in qwz_auth.
-	 */
-	bool he_bss;
-#endif
 #if 0
-	struct ath12k_arp_ns_offload arp_ns_offload;
-	struct ath12k_rekey_data rekey_data;
+	struct ath11k_arp_ns_offload arp_ns_offload;
+	struct ath11k_rekey_data rekey_data;
 #endif
-#ifdef CONFIG_ATH12K_DEBUGFS
+#ifdef CONFIG_ATH11K_DEBUGFS
 	struct dentry *debugfs_twt;
-#endif /* CONFIG_ATH12K_DEBUGFS */
+#endif /* CONFIG_ATH11K_DEBUGFS */
 
 	struct qwz_txmgmt_queue txmgmt;
 };
@@ -1966,12 +1808,12 @@ struct qwz_survey_info {
 	uint64_t time_busy;
 };
 
-#define ATH12K_IRQ_NUM_MAX 52
-#define ATH12K_EXT_IRQ_NUM_MAX	16
+#define ATH11K_IRQ_NUM_MAX 52
+#define ATH11K_EXT_IRQ_NUM_MAX	16
 
 struct qwz_ext_irq_grp {
 	struct qwz_softc *sc;
-	uint32_t irqs[ATH12K_EXT_IRQ_NUM_MAX];
+	uint32_t irqs[ATH11K_EXT_IRQ_NUM_MAX];
 	uint32_t num_irq;
 	uint32_t grp_id;
 	uint64_t timestamp;
@@ -1984,18 +1826,22 @@ struct qwz_ext_irq_grp {
 
 struct qwz_rx_radiotap_header {
 	struct ieee80211_radiotap_header wr_ihdr;
+	uint64_t	wr_tsft;
 	uint8_t		wr_flags;
 	uint8_t		wr_rate;
 	uint16_t	wr_chan_freq;
 	uint16_t	wr_chan_flags;
 	int8_t		wr_dbm_antsignal;
+	int8_t		wr_dbm_antnoise;
 } __packed;
 
 #define QWZ_RX_RADIOTAP_PRESENT						\
-	((1 << IEEE80211_RADIOTAP_FLAGS) |				\
+	((1 << IEEE80211_RADIOTAP_TSFT) |				\
+	 (1 << IEEE80211_RADIOTAP_FLAGS) |				\
 	 (1 << IEEE80211_RADIOTAP_RATE) |				\
 	 (1 << IEEE80211_RADIOTAP_CHANNEL) |				\
-	 (1 << IEEE80211_RADIOTAP_DBM_ANTSIGNAL))
+	 (1 << IEEE80211_RADIOTAP_DBM_ANTSIGNAL) |			\
+	 (1 << IEEE80211_RADIOTAP_DBM_ANTNOISE))
 
 struct qwz_tx_radiotap_header {
 	struct ieee80211_radiotap_header wt_ihdr;
@@ -2018,13 +1864,8 @@ struct qwz_setkey_task_arg {
 #define QWZ_DEL_KEY	2
 };
 
-struct qwz_ba_task_data {
-	uint32_t		start_tidmask;
-	uint32_t		stop_tidmask;
-};
-
-struct ath12k_peer {
-	TAILQ_ENTRY(ath12k_peer) entry;
+struct ath11k_peer {
+	TAILQ_ENTRY(ath11k_peer) entry;
 #if 0
 	struct ieee80211_sta *sta;
 #endif
@@ -2034,9 +1875,6 @@ struct ath12k_peer {
 	uint16_t ast_hash;
 	uint8_t pdev_id;
 	uint16_t hw_peer_id;
-	int is_mapped;
-	int delete_pending;
-	int delete_done;
 #if 0
 	/* protected by ab->data_lock */
 	struct ieee80211_key_conf *keys[WMI_MAX_KEY_INDEX + 1];
@@ -2062,42 +1900,109 @@ struct ath12k_peer {
 	bool dp_setup_done;
 #endif
 };
-TAILQ_HEAD(qwz_peer_list, ath12k_peer);
+TAILQ_HEAD(qwz_peer_list, ath11k_peer);
 
-#define QWZ_MON_RS_MAX	64	/* RS (f2u): native data frames that may wait for another try */
+struct qwz_ba_task_data {
+	uint32_t		start_tidmask;
+	uint32_t		stop_tidmask;
+};
 
 struct qwz_softc {
 	struct device			sc_dev;
-	struct ieee80211com		sc_ic;
-	uint32_t			sc_flags;
-	/* M0 (docs/m0-spec.md): atomic words only; set_bit()/clear_bit() are plain read-modify-write (qwz.c:75-77) */
-	volatile uint32_t		sc_life;		/* QWZ_LIFE_* (C04) */
-	volatile uint32_t		sc_dead_reason;		/* enum qwz_dead_reason of the open episode */
+	volatile uint32_t		sc_life;
+	volatile uint32_t		sc_dead_reason;
 	uint32_t			sc_dead_episodes, sc_dead_dups;
 	uint64_t			sc_dead_ns;
-	volatile uint32_t		sc_fw_rx_events;	/* CE RX completions from the firmware, any pipe (C07) */
-	uint32_t			sc_fw_epoch;		/* ++ at every firmware start (C06) */
-	volatile uint64_t		sc_gate_ok_ns;		/* last time the sentinel got the gate (C14) */
-	uint32_t			sc_silent_count;	/* silent response timeouts in a row (C07) */
+	volatile uint32_t		sc_fw_rx_events;
+	uint32_t			sc_fw_epoch;
+	volatile uint64_t		sc_gate_ok_ns;
+	uint32_t			sc_silent_count;
 	uint64_t			sc_silent_first_ns;
-	volatile uint32_t		sc_inject;		/* QWZ_INJ_* flags (C33) */
-	uint32_t			sc_inject_hold_ms;	/* C33 */
+	volatile uint32_t		sc_inject;
+	uint32_t			sc_inject_hold_ms;
 	uint32_t			sc_inject_powerup_fail;
 	volatile uint64_t		sc_inject_ones_until_ns;
-	volatile uint32_t		sc_awdl_quiesce;	/* C17, C22 */
-	int				sc_awdl_inflight;	/* C20 */
-	uint8_t				sc_awdl_pmask;		/* C24: management slots holding a probe-1 data frame */
-	struct ieee80211_node		*sc_awdl_zombie[16];	/* C21 */
-	int				sc_awdl_nzombie;
-	struct qwz_awdl_pool		sc_awdl_pool;		/* WP4 (M2a): the lane M slot pool */
-	uint32_t			sc_stall_mgmt_seen, sc_stall_data_seen;	/* C23 */
-	uint32_t			sc_stat[QWZ_STAT_MAX];	/* C26 */
-	struct qwz_flight_ent		sc_flight[2][32];	/* C26: [0] WMI commands sent, [1] events received */
+	volatile uint32_t		sc_awdl_quiesce;
+	int				sc_awdl_inflight;
+	uint8_t				sc_awdl_pmask;
+	struct ieee80211_node		*sc_awdl_zombie[16];
+	struct qwz_awdl_pool		sc_awdl_pool;
+	uint32_t			sc_stall_mgmt_seen, sc_stall_data_seen;
+	uint32_t			sc_stat[QWZ_STAT_MAX];
+	struct qwz_flight_ent		sc_flight[2][32];
 	uint32_t			sc_flight_n[2];
-	uint64_t			sc_runup_ns;		/* C28 */
-	unsigned int			sc_log_htt, sc_log_tx, sc_log_evt;	/* log rate limiters */
-	void				(*sc_fault_cb)(void *arg, uint32_t reason);	/* C18: engine request */
+	uint64_t			sc_runup_ns;
+	unsigned int			sc_log_htt, sc_log_tx, sc_log_evt;
+	void				(*sc_fault_cb)(void *arg, uint32_t reason);
 	void				*sc_fault_arg;
+	int				fw_initialized;
+	int				fw_ready;
+	char				reg_country[3], reg_country_requested[3];
+	char				reg_chan_cc[3];
+	int				reg_country_pending, reg_country_request_error;
+	int				reg_country_rules_valid;
+	uint32_t			reg_country_status, reg_country_updates;
+	QwzSignal::Reading		sc_signal[IEEE80211_CHAN_MAX];
+	uint32_t			sc_signal_events, sc_signal_noise_samples, sc_signal_busy_samples;
+	uint32_t			sc_signal_rejected, sc_signal_last_freq, sc_signal_last_raw_noise;
+	uint32_t			sc_signal_wmi_events, sc_signal_last_flags, sc_signal_last_error;
+	uint32_t			sc_rx_rate_kbps;
+	int				sc_rx_rate_mcs;
+	int				sc_rx_rate_nss;
+	int				sc_rx_rate_sgi;
+	int8_t				sc_rx_rssi;
+	int				sc_bss_rssi_fx;
+	int				sc_bss_rssi_valid;
+	uint8_t				sc_bss_rssi_bssid[IEEE80211_ADDR_LEN];
+	uint32_t			sc_bss_rssi_nsamples;
+	uint64_t			sc_bss_rssi_ns;
+	uint32_t			sc_peer_del_fail;
+	int				vdev_delete_done;
+	int				sc_awdl_listening;
+	void				(*sc_awdl_rx)(void *arg, const uint8_t *frame, size_t len, int rssi, uint32_t freq, uint32_t chan, uint32_t rate);
+	void				*sc_awdl_rx_arg;
+	void				(*sc_awdl_data_rx)(void *arg, const uint8_t *frame, size_t len, int rssi);
+	void				*sc_awdl_data_rx_arg;
+	uint8_t				sc_awdl_addr[IEEE80211_ADDR_LEN];
+	int				sc_awdl_addr_valid;
+	uint32_t			sc_awdl_peer_gen;
+	int				sc_awdl_npeers;
+	int				sc_awdl_nzombie;
+	int				sc_awdltest_active;
+	uint8_t				sc_awdltest_txmask;
+	uint32_t			sc_awdl_mgmt_action, sc_awdl_mgmt_bssid, sc_awdl_data_bssid;
+	struct {
+		uint32_t hw_mode_id, phy_id_map, cfg_type;
+	} hwm_modes[8];
+	uint8_t hwm_nmodes;
+	uint32_t hwm_nmodes_total;
+	struct {
+		uint32_t hw_mode_id, pdev_id, phy_id, lmac_id, bands, tx2g, rx2g, tx5g, rx5g;
+	} hwm_phys[8];
+	uint8_t hwm_nphys;
+	uint32_t hwm_nphys_total;
+	int hwm_asked, hwm_asked_set, hwm_resp_seen, hwm_resp_have_ev;
+	uint32_t hwm_resp_len, hwm_resp_ntlv, hwm_resp_w0, hwm_resp_w1, hwm_resp_w2, hwm_resp_w3, hwm_resp_ev_tlen;
+	uint8_t hwm_resp_nent;
+	struct {
+		uint32_t vdev_id, pdev_id;
+	} hwm_resp_ent[4];
+	uint32_t hwm_resp_raw[6];
+	int hwm_map_have_ev;
+	uint32_t hwm_map_status, hwm_map_index, hwm_map_declared, hwm_map_pdev, hwm_map_tlen, hwm_map_w[3], hwm_map_trailing;
+	uint8_t hwm_map_n;
+	struct {
+		uint32_t vdev_id, mac_id;
+	} hwm_map[8];
+	struct qwz_vif			sc_monvif;
+	int				mon_active, mon_coex, mon_coex_probe, mon_fw_dirty, mon_chan;
+	struct {
+		uint32_t frames, mgmt, reo, rx_psf, tx_sent, tx_ok, tx_fail, ufr_inflight;
+		uint32_t coex_cell_mgmt, coex_st_mgmt, coex_cell_data, coex_st_data, coex_drop;
+	} mon_stats;
+
+	struct ieee80211com		sc_ic;
+	uint32_t			sc_flags;
 	int				sc_node;
 
 	int (*sc_newstate)(struct ieee80211com *, enum ieee80211_state, int);
@@ -2110,6 +2015,8 @@ struct qwz_softc {
 	struct task		newstate_task;
 	enum ieee80211_state	ns_nstate;
 	int			ns_arg;
+
+	int			deauth_sent;
 
 	/* Task for setting encryption keys and its arguments. */
 	struct task		setkey_task;
@@ -2132,7 +2039,11 @@ struct qwz_softc {
 	struct task		ba_task;
 	struct qwz_ba_task_data	ba_rx;
 
-	enum ath12k_11d_state	state_11d;
+	/* Task for firmware country code updates. */
+	uint8_t new_alpha2[3];
+	struct task set_cc_task;
+
+	enum ath11k_11d_state	state_11d;
 	int			completed_11d_scan;
 	uint32_t		vdev_id_11d_scan;
 	struct {
@@ -2140,7 +2051,7 @@ struct qwz_softc {
 		int completed;
 		int on_channel;
 		qwz_timeout_t timeout;
-		enum ath12k_scan_state state;
+		enum ath11k_scan_state state;
 		int vdev_id;
 		int is_roc;
 		int roc_freq;
@@ -2148,165 +2059,62 @@ struct qwz_softc {
 	} scan;
 	u_int			scan_channel;
 	struct qwz_survey_info	survey[IEEE80211_CHAN_MAX];
-	QwzSignal::Reading	sc_signal[IEEE80211_CHAN_MAX];
-	uint32_t		sc_signal_events, sc_signal_noise_samples, sc_signal_busy_samples;
-	uint32_t		sc_signal_rejected, sc_signal_last_freq, sc_signal_last_raw_noise;
-	uint32_t		sc_signal_wmi_events, sc_signal_last_flags, sc_signal_last_error;
+	struct task		bgscan_task;
+	struct task		bgscan_done_task;
+	struct ieee80211_node_switch_bss_arg *bgscan_unref_arg;
+	size_t bgscan_unref_arg_size;
 
 	int			attached;
-	int			fw_initialized;
-	char			reg_country[3], reg_country_requested[3];
-	char			reg_chan_cc[3];	/* CC (f2u): the country whose rules the host channel table holds */
-	int			reg_country_pending, reg_country_request_error;
-	int			reg_country_rules_valid;
-	uint32_t		reg_country_status, reg_country_updates;
-	int			fw_started;	/* macOS: a firmware ran since the last qwz_hal_srng_init */
-	int			ce_initialized;
-	int			powered;
 	struct {
 		u_char *data;
 		size_t size;
-	} fw_img[3];
+	} fw_img[4];
 #define QWZ_FW_AMSS	0
 #define QWZ_FW_BOARD	1
 #define QWZ_FW_M3	2
+#define QWZ_FW_REGDB	3
 
 	int			sc_tx_timer;
 	uint32_t		qfullmsk;
 #define	QWZ_MGMT_QUEUE_ID	31
 
 	bus_addr_t			mem;
-	struct ath12k_hw_params		hw_params;
-	struct ath12k_hal		hal;
+	struct ath11k_hw_params		hw_params;
+	struct ath11k_hal		hal;
 	struct qwz_ce			ce;
 	struct qwz_dp			dp;
 	struct qwz_pdev_dp		pdev_dp;
 	struct qwz_wmi_base		wmi;
 	struct qwz_htc			htc;
-	const struct hal_rx_ops		*hal_rx_ops;
-	uint32_t			wmi_conf_rx_decap_mode;
 
-	enum ath12k_firmware_mode	fw_mode;
-	enum ath12k_crypt_mode		crypto_mode;
-	enum ath12k_hw_txrx_mode	frame_mode;
+	enum ath11k_firmware_mode	fw_mode;
+	enum ath11k_crypt_mode		crypto_mode;
+	enum ath11k_hw_txrx_mode	frame_mode;
 
-	struct qwz_ext_irq_grp		ext_irq_grp[ATH12K_EXT_IRQ_GRP_NUM_MAX];
+	struct qwz_ext_irq_grp		ext_irq_grp[ATH11K_EXT_IRQ_GRP_NUM_MAX];
 
 	uint16_t			qmi_txn_id;
 	int				qmi_cal_done;
-	int				single_chip_mlo_support;
-	uint8_t				qmi_phy_cap_num_phy;
 	struct qwz_qmi_ce_cfg		qmi_ce_cfg;
 	struct qwz_qmi_target_info	qmi_target;
-	struct qwz_qmi_dev_mem_info	qmi_dev_mem[ATH12K_QMI_WLFW_MAX_DEV_MEM_NUM_V01];
-	struct ath12k_targ_cap		target_caps;
+	struct ath11k_targ_cap		target_caps;
 	int				num_radios;
-	uint8_t				device_id;
 	uint32_t			cc_freq_hz;
 	uint32_t			cfg_tx_chainmask;
 	uint32_t			cfg_rx_chainmask;
 	int				num_tx_chains;
-	/*
-	 * macOS (160 MHz): what the firmware offers for HE on a 160 MHz channel, from its capabilities at start
-	 * (qwz_mac_setup_he_cap): whether at all, with how many streams each way (ath12k_get_nss_160mhz), and the
-	 * VHT capability bits that go with it. debug.qwz.he160 decides whether it is used (qwz_he160_sync).
-	 */
-	int				he160_fw;
-	/*
-	 * Joins started on a 160 MHz channel that did not get as far as the key handshake (cleared when the peer
-	 * is authorised, and when debug.qwz.he160 is written with another value, he160_seen). After two in a row
-	 * joins stay at 80 MHz, so a 160 MHz channel that does not work cannot keep the station off the network.
-	 */
-	uint8_t				he160_strikes;
-	int				he160_seen;
-	uint8_t				he160_txnss;
-	uint8_t				he160_rxnss;
-	uint32_t			vht160_bits;
 	int				num_rx_chains;
-	/* Last unicast data frame received (qwz_dp_rx_h_rate), for the link display. */
-	uint32_t			sc_rx_rate_kbps;
-	int				sc_rx_rate_mcs;	/* -1: legacy rate */
-	int				sc_rx_rate_nss;
-	int				sc_rx_rate_sgi;	/* 1: short guard interval */
-	int8_t				sc_rx_rssi;	/* dBm; 0 until the first frame */
-	/*
-	 * Smoothed RSSI of the associated BSS (qwz_bss_rssi_sample): an EMA, in
-	 * 1/16 dBm, of the frames the AP sends us; reset on every (dis)association.
-	 * ni_rssi stays the raw last-frame value net80211 has always seen.
-	 */
-	int				sc_bss_rssi_fx;
-	int				sc_bss_rssi_valid;
-	uint8_t				sc_bss_rssi_bssid[IEEE80211_ADDR_LEN];
-	uint32_t			sc_bss_rssi_nsamples;	/* this association */
-	uint64_t			sc_bss_rssi_ns;		/* time of the last sample */
-	int				sc_rx_rssi_fresh;	/* last RX descriptor carried an RSSI */
-	int8_t				sc_tx_ack_rssi;		/* last TX-ACK RSSI, dBm; not fed to ni_rssi */
-	/* AWDL receive probe (qwz_awdl_probe_*): passive counters, nothing is dropped. */
-	uint32_t			sc_probe_mgmt_seen;	/* management frames examined */
-	uint32_t			sc_probe_data_seen;	/* data frames examined */
-	uint32_t			sc_awdl_mgmt_action;	/* action, category 127, OUI 00:17:f2 */
-	uint32_t			sc_awdl_mgmt_bssid;	/* management, A3 = AWDL BSSID */
-	uint32_t			sc_awdl_data_bssid;	/* data, A3 = AWDL BSSID */
-	uint32_t			sc_probe_foreign_bcn;	/* beacons, probe responses not from our AP */
-	uint32_t			sc_probe_foreign_other;	/* other management frames not from our AP */
-	/* debug.qwz.awdltest (qwz_awdl_listen_test): no other scan while it runs. */
-	int				sc_awdltest_active;
-	int				sc_awdltest_vdev_on;	/* the test's extra vdev exists */
-	uint32_t			sc_awdltest_vdev_id;
-	int				sc_awdltest_capture;	/* copy the next AWDL PSF as the TX template */
-	uint16_t			sc_awdltest_tmpl_len;
-	uint8_t				sc_awdltest_tmpl[512];
-	/* debug.qwz.awdltest=6: test 4's vdev stays joined (until 7), so the firmware keeps passing AWDL frames. */
-	int				sc_awdl_listening;
-	/* AirportWCN7850: each AWDL action frame (whole 802.11 frame) to awdl0; NULL: none. */
-	void				(*sc_awdl_rx)(void *arg, const uint8_t *frame, size_t len,
-					    int rssi, uint32_t freq, uint32_t chan, uint32_t rate);
-	void				*sc_awdl_rx_arg;
-	/*
-	 * awdl0's data path: data frames with the AWDL BSSID (whole 802.11
-	 * frame) to awdl0, and the AWDL peers (firmware peers on the listen
-	 * vdev, with a node each for the TX path), qwz_awdl_peer_add.
-	 */
-	void				(*sc_awdl_data_rx)(void *arg, const uint8_t *frame, size_t len, int rssi);
-	void				*sc_awdl_data_rx_arg;
-#define QWZ_AWDL_PEERS	8
-	struct {
-		uint8_t			addr[IEEE80211_ADDR_LEN];
-		struct ieee80211_node	*ni;
-	}				sc_awdl_peers[QWZ_AWDL_PEERS];
-	int				sc_awdl_npeers;
-	struct ieee80211_node		*sc_awdl_mcast_ni;	/* the node multicast frames are sent with */
-	uint16_t			sc_awdl_data_seq;
-	/*
-	 * M2a WP2: awdl0's address as AirportItlwm::awdlCreate made it (ItlQwz::setAwdlAddress; the listen vdev takes it with debug.qwz.awdlpeers
-	 * bit 4), and the generation of the AWDL peer set: counted up whenever a listen starts (debug.qwz.awdltest=6 joined) or a quiesced listen is
-	 * lifted; AirportItlwm::awdlRxGated reads it (ItlQwz::awdlPeerGeneration). Both live as long as the softc: DEAD and a firmware restart reset neither.
-	 */
-	uint8_t				sc_awdl_addr[IEEE80211_ADDR_LEN];
-	int				sc_awdl_addr_valid;
-	uint32_t			sc_awdl_peer_gen;
-	uint8_t				sc_awdltest_txmask;	/* sc_vif.txmgmt slots holding a test frame */
-	uint64_t			sc_awdltest_txns[8];	/* their submit times */
-	uint32_t			sc_awdltest_txok, sc_awdltest_txfail, sc_awdltest_txlast;
-	uint64_t			sc_awdltest_txlat_sum, sc_awdltest_txlat_min, sc_awdltest_txlat_max;
-	unsigned int			sc_awdl_log_mgmt;	/* log rate limiters */
-	unsigned int			sc_awdl_log_data;
-	uint64_t			sc_probe_summary_ns;	/* last once-a-minute summary */
 	int				num_created_vdevs;
 	int				num_started_vdevs;
 	uint32_t			allocated_vdev_map;
 	uint32_t			free_vdev_map;
 	struct qwz_peer_list		peers;
 	int				num_peers;
-	uint32_t			sc_peer_del_fail;	/* qwz_mac_station_remove failures; the sleep path compares it */
-	int				bss_peer_id;
 	int				peer_mapped;
 	int				peer_delete_done;
-#ifdef __APPLE__
-	int				vdev_delete_done;	/* WMI_VDEV_DELETE_RESP arrived */
-#endif
 	int				vdev_setup_done;
 	int				peer_assoc_done;
+	int				bss_peer_id;
 
 	struct qwz_dbring_cap	*db_caps;
 	uint32_t		 num_db_cap;
@@ -2324,73 +2132,9 @@ struct qwz_softc {
 		uint32_t pdev_id;
 	} target_pdev_ids[MAX_RADIOS];
 	uint8_t target_pdev_count;
-	/*
-	 * K1 W2a: hardware-mode facts, filled while the firmware's extended
-	 * service-ready event and the set-hw-mode response are parsed and
-	 * printed by qwz_dossier as 'dossier: hwmode' lines. Nothing reads them
-	 * for a decision.
-	 */
-	struct {
-		uint32_t hw_mode_id;
-		uint32_t phy_id_map;
-		uint32_t cfg_type;
-	} hwm_modes[8];
-	uint8_t hwm_nmodes;
-	uint32_t hwm_nmodes_total;		/* modes the firmware offers (may exceed the 8 kept) */
-	struct {
-		uint32_t hw_mode_id;
-		uint32_t pdev_id;
-		uint32_t phy_id;
-		uint32_t bands;
-		uint32_t lmac_id;
-		uint32_t tx2g, rx2g, tx5g, rx5g;
-	} hwm_phys[8];
-	uint8_t hwm_nphys;
-	uint32_t hwm_nphys_total;
-	int hwm_asked;				/* mode id the driver asked for ... */
-	int hwm_asked_set;			/* ... valid only when this is non-zero */
-	int hwm_resp_seen;			/* PDEV_SET_HW_MODE response arrived (counts) */
-	uint32_t hwm_resp_len;
-	uint32_t hwm_resp_ntlv;
-	uint32_t hwm_resp_w0;			/* first three event words, order unconfirmed (informational only) */
-	uint32_t hwm_resp_w1;
-	uint32_t hwm_resp_w2;
-	uint32_t hwm_resp_w3;			/* K2b: fourth event word, present when the event body is 16 bytes or more */
-	uint32_t hwm_resp_ev_tlen;		/* length of the event TLV body */
-	int hwm_resp_have_ev;			/* the fixed-param TLV was found */
-	uint8_t hwm_resp_nent;
-	struct {
-		uint32_t vdev_id;
-		uint32_t pdev_id;
-	} hwm_resp_ent[4];
-	uint32_t hwm_resp_raw[6];		/* first 24 payload bytes */
-	/* K2 (H1): debug.qwz.hwmode. hwm_pick is the id qwz_hwmode_pick chose for the next set-hw-mode command; the sender takes it once (hwm_pick_valid). */
-	int hwm_pick;
-	int hwm_pick_valid;
-	/* K2 (H2): the vdev-to-mac mapping of the set-hw-mode response, parsed by qwz_hwmode_map_note (log and dossier only; no decision reads it) */
-	int hwm_map_have_ev;			/* the fixed event TLV was found */
-	uint32_t hwm_map_status;		/* event words in the ath11k/ath12k order (4-word layout from memory, UNVERIFIED): pdev_id, status, cfgd_hw_mode_index, num_vdev_mac_entries; valid only when hwm_map_tlen >= 16 */
-	uint32_t hwm_map_index;
-	uint32_t hwm_map_declared;		/* num_vdev_mac_entries as the firmware states it */
-	uint32_t hwm_map_pdev;			/* body word 0 when the event body is 16 bytes or more */
-	uint32_t hwm_map_tlen;			/* event TLV body length in bytes */
-	uint32_t hwm_map_w[3];			/* raw body words 0..2, used instead of the named fields when hwm_map_tlen < 16 */
-	uint32_t hwm_map_trailing;		/* payload bytes after the event TLV */
-	uint8_t hwm_map_n;
-	struct {
-		uint32_t vdev_id;
-		uint32_t mac_id;
-	} hwm_map[8];
-	/* F2d: WMI_PDEV_HW_MODE_TRANSITION_EVENTID, parsed by qwz_hwmode_transition_note (log and evidence only): the firmware's old and new hw mode index and its vdev-to-mac entries */
-	uint32_t hwm_trans_seen, hwm_trans_old, hwm_trans_new, hwm_trans_declared;
-	uint8_t hwm_trans_n;
-	struct {
-		uint32_t vdev_id;
-		uint32_t mac_id;
-	} hwm_trans[8];
 	uint32_t pdevs_active;
 	int pdevs_macaddr_valid;
-	struct ath12k_hal_reg_capabilities_ext hal_reg_cap[MAX_RADIOS];
+	struct ath11k_hal_reg_capabilities_ext hal_reg_cap[MAX_RADIOS];
 
 	struct {
 		uint32_t service;
@@ -2404,179 +2148,19 @@ struct qwz_softc {
 	struct qwz_dmamem		*fwmem;
 	int				 expect_fwmem_req;
 	int				 fwmem_ready;
-#ifdef __APPLE__
-	/* K5 (OBSD-1): debug.qwz.fwsegs 1 = one block per firmware segment, each aligned to the next power of two of its size; fwmem above stays the legacy single block */
-	struct qwz_dmamem		*fwseg[ATH12K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01];
-	uint32_t			 fwseg_n;
-#endif
-	int				 fw_ready;
+	int				 fw_init_done;
 
 	int				 ctl_resp;
 
 	struct qwz_dmamem		*m3_mem;
 
 	qwz_timeout_t			 mon_reap_timer;
-	qwz_timeout_t			 mon_cell_timer;	/* qwz_mon.c: the capture cell's reap timer (mon_reap_timer is the DP code's and qwz_stop deletes it) */
-#define ATH12K_MON_TIMER_INTERVAL	10
-
-	/* qwz_mon.c: monitor-mode capture (debug.qwz.mon). */
-	struct qwz_vif			 sc_monvif;
-	int				 mon_active;
-	/* Qualcomm radio control: capability observer and opt-in persistent RX lease. */
-	uint32_t			 mon_radio_services, mon_radio_services_epoch;
-	int				 mon_radio_roc_busy; /* Cleared only by a real terminal event or a new epoch. */
-	struct qwz_radio_rx_state	 mon_radio_rx;
-	struct qwz_scanfix_state	 mon_scanfix;	/* W9: the cell on the station's channel is repaired after a station scan (qwz_scanfix.h) */
-	/*
-	 * K5 (L1-C1, debug.qwz.moncoex): the cell that shares the radio with the running station. mon_coex is 1 only while a coex cell runs (every K5 branch
-	 * tests it, never the sysctl, so a live write cannot flip a running cell); mon_coex_setup is 1 while qwz_mon_start of a coex cell is in progress
-	 * (qwz_newstate_task waits on it for at most 2 s) and also makes the create/start/filter code take the coex branches before mon_coex is set;
-	 * base_vdevs/base_peers are the station's counts recorded at admission; halt, swapped and probe belong to the stop path (C13, C10, C14);
-	 * mon_coex_sta_addr is the station's own address; mon_coex_stopped_ns is when the last coex cell stopped.
-	 */
-	int				 mon_coex, mon_coex_setup, mon_coex_base_vdevs, mon_coex_base_peers, mon_coex_halt, mon_coex_swapped, mon_coex_probe;
-	int				 mon_native_auto, mon_native_manual, mon_native_owned;
-	int				 mon_native_preferred_channel;
-	int				 mon_native_preferred_user;	/* W6: 1 = the preferred channel was chosen while running (debug.qwz.mon), not by the kext's property list: only that outranks debug.qwz.nativesamechan */
-	uint64_t			 mon_native_next_ns, mon_native_pause_until_ns;
-	/* F2e: host-paced visits to the cell's channel (debug.qwz.moncoexdwell): one single-channel passive scan at a time on the station vdev */
-	struct task			 mon_dwell_task;
-	/*
-	 * W4 probe (debug.qwz.celldata, qwz_mon.c): the AirDrop device served through the firmware's data path.
-	 * state: 0 none, 1 set-up asked (mon_dp_task), 2 ready, -1 failed until celldata is written again or the
-	 * cell restarts; gen: bumped by every cell teardown, so a set-up that slept across one stops.
-	 */
-	struct task			 mon_dp_task;
-	int				 mon_dp_state;
-	int				 mon_dp_seen;
-	uint32_t			 mon_dp_gen;
-	uint8_t				 mon_dp_addr[IEEE80211_ADDR_LEN];
-	struct ieee80211_node		*mon_dp_ni;
-	uint32_t			 mon_dp_sub, mon_dp_suberr, mon_dp_other, mon_dp_done, mon_dp_acked;
-	uint32_t			 mon_dp_status[8];
-	uint32_t			 mon_dp_rate, mon_dp_agesum, mon_dp_agemax;
-	/*
-	 * W5: state 3 = removal asked (mon_dp_task; mon_dp_why says why). epoch: the firmware start the peer belongs to.
-	 * last_ms: the last data frame handed to the data path (an idle peer is removed). Per slot of the data
-	 * transmit ring: the frame as the cell built it, kept until its completion so that an unacknowledged one
-	 * joins the re-send list exactly as a management-path frame does. sc_dp_last_slot: the slot qwz_dp_tx used.
-	 */
-	const char			*mon_dp_why;
-	uint32_t			 mon_dp_epoch, mon_dp_last_ms, mon_dp_rx, mon_dp_kept, mon_dp_removed;
-	/*
-	 * W6: the data path follows the transfer. alt_addr is the other device unicast data frames were addressed to while
-	 * the peer was someone else, alt_n how many of them since alt_ms; mon_dp_switched counts the peers given up for it.
-	 */
-	uint8_t				 mon_dp_alt_addr[IEEE80211_ADDR_LEN];
-	uint32_t			 mon_dp_alt_n, mon_dp_alt_ms, mon_dp_switched;
-	int				 sc_dp_last_slot;
-	struct {
-		struct mbuf	*orig;
-		uint64_t	 first_ns;
-		uint32_t	 serial;
-		uint8_t		 tries;
-	}				 mon_dp_slot[512];
-	int				 mon_dwell_inflight, mon_dwell_onchannel;
-	int				 mon_dwell_submitting;	/* a WMI sender may sleep while a scan waits */
-	uint32_t			 mon_dwell_scan_id;	/* changes each visit, survives cell stop/restart */
-	uint64_t			 mon_dwell_arrived_ns;
-	uint64_t			 mon_dwell_ended_ns;	/* AL (aligned visits): when the last visit ended, 0 before the first */
-	int				 mon_dwell_plan_ms;	/* AL: the length of the visit being started when it follows a receiver's schedule, 0 = debug.qwz.moncoexdwell */
-	uint64_t			 mon_dwell_next_ns, mon_dwell_sent_ns;
-	int				 mon_coex_swap_ring;	/* F2d: with debug.qwz.moncoexfilter 3 (mon_coex_swapped 2) the one rx_mac_buf_ring that carries the monitor filter, else -1 */
-	uint8_t				 mon_coex_sta_addr[IEEE80211_ADDR_LEN];
-	uint64_t			 mon_coex_stopped_ns;
-	struct task			 mon_coex_task;	/* K5 (L1-C13, C14): runs in the gate on systq (the 1 s watchdog tick runs on the workloop thread, which may not sleep); NOT reference-counted */
-	int				 mon_coex_task_why;	/* bit 1 stop the cell, 2 restore the RX filter, 4 restart the station vdev, 8 start the native cell, 16 repair the cell after a scan (W9); set by the tick, taken by the task */
-	int				 mon_fw_dirty;	/* a cell ran: restart the firmware before the station */
-	int				 mon_chan;
-	uint32_t			 mon_freq;
-	int				 mon_bssid_set;
-	uint8_t				 mon_bssid[IEEE80211_ADDR_LEN];
-	int				 mon_self_peer;	/* AP vdev's own peer entry exists */
-	int				 mon_sender_peer;	/* raw firmware peer for mon_sender_addr */
-	uint8_t				 mon_sender_addr[IEEE80211_ADDR_LEN];
-	uint8_t				 mon_tx_kind[64];	/* per transmit slot: 0 replay, 1 user mgmt, 2 user data, 3 user ctrl */
-	/*
-	 * RS (f2u), debug.qwz.nativeresend: a native data frame the receiver did not acknowledge is kept (qwz_mon_tx_compl) and waits here, ordered by its first
-	 * submission, for another try from the native pump. The per-slot arrays carry a frame's history across its submissions; the three ctx fields are set
-	 * around one qwz_mon_tx_bytes call by qwz_mon_native_resend_send. mon_tx_tries 0: not a native data frame, never kept.
-	 */
-	struct qwz_mon_resend {
-		struct mbuf	*m;
-		uint64_t	 first_ns, notbefore_ns;
-		uint32_t	 serial;
-		uint8_t		 tries;
-	}				 mon_rs[QWZ_MON_RS_MAX];
-	unsigned int			 mon_rs_count;
-	uint32_t			 mon_rs_serial, mon_rs_ctx_serial;
-	uint8_t				 mon_rs_ctx_tries;
-	uint64_t			 mon_rs_ctx_first_ns;
-	uint8_t				 mon_tx_tries[64];
-	uint32_t			 mon_tx_serial[64];
-	uint64_t			 mon_tx_first_ns[64];
-	/* SD (f2v), debug.qwz.nativescanrest: native AirDrop data frames, sent and received, counted in one-second windows; mon_busy_until_ns is until when a transfer counts as running (qwz_mon_native_busy) */
-	uint64_t			 mon_busy_win_ns, mon_busy_until_ns;
-	uint32_t			 mon_busy_cur;
-	int				 mon_rate_applied;	/* RT (f2u): the debug.qwz.monrate value the cell vdev was last given, -1 none since the cell started */
-	int				 mon_txp_valid, mon_txp_err;	/* K4 (M1), debug.qwz.monfmt: the next capture-vdev management send carries a tx_params TLV (set and cleared around one call by qwz_mon_tx_bytes); the error the firmware send returned for it */
-	uint32_t			 mon_txp_d0, mon_txp_d1;	/* K4 (M1): the two tx_params dwords of that send */
-	struct {
-		uint32_t entries, mpdus, frames, bufs, mgmt;
-		uint32_t reo, reo_err, wbm_err;
-		uint32_t rx_psf, tx_sent, tx_fail, tx_ok, tx_discard, tx_inspect, tx_noack, tx_other;
-		int32_t last_ack_rssi;
-		/* Frames handed in from userspace (M2), by 802.11 type. */
-		uint32_t ufr_sent, ufr_full, ufr_fail;
-		uint32_t ufr_mgmt_ok, ufr_mgmt_bad, ufr_data_ok, ufr_data_bad, ufr_ctrl_ok, ufr_ctrl_bad;
-		uint64_t ufr_data_acked_bytes;
-		uint32_t ufr_data_noack;
-		uint32_t ufr_data_resent, ufr_data_gaveup, ufr_data_rsfull;	/* RS (f2u): native data frames submitted again; dropped after the last allowed try or past the window; dropped because QWZ_MON_RS_MAX frames already waited */
-		uint32_t ufr_inflight;	/* K2b (W1b): user DATA and CONTROL frames (kind 2, 3) in flight in the capture TX ring, the number monqmax is compared with; management frames are never counted */
-		uint32_t ufr_nocred, ufr_qmax;	/* K1 (W1): refused early with ENOSPC by monnocred (no credit) and by monqmax; both are also counted in ufr_full */
-		uint32_t ufr_reaped, ufr_livefull;	/* K2c (C2): slots freed by the stale-slot reaper (debug.qwz.monreap); sends refused because the next slot was still occupied */
-		uint32_t ufr_compl_range, ufr_compl_nom, ufr_compl_sta;	/* K2c (C3): completions ignored by qwz_mon_tx_compl: descriptor id out of range, no frame in the capture slot, the slot belongs to the station's ring */
-		uint32_t ufr_gate;	/* K2c (C4): times qwz_mon_txframe_gated ran (command-gate holds taken by user frame writes) */
-		uint32_t wmi_mgmt_rx_events, ring_mgmt_frames;	/* K2c (C4): WMI management-RX events seen while the cell runs (before any filter); management frames that arrived through the RX ring path */
-		uint32_t ufr_fmt, ufr_fmtfail;	/* K4 (M1): user frames sent with a tx_params block (debug.qwz.monfmt); of those, frames whose tx_params send failed and went again without */
-		uint32_t badcookie, nolink, duplink, linkret_fail;
-		uint32_t coex_st_mgmt, coex_cell_mgmt, coex_st_data, coex_cell_data, coex_drop;
-		uint32_t coex_scan_mgmt;
-		int coex_scan_rssi_min, coex_scan_rssi_max;
-		uint32_t dwell_start, dwell_done, dwell_onchan, dwell_fail, dwell_lost;	/* F2e: visits asked, completed, arrivals on the cell's channel, refused or failed, never answered */
-		uint32_t dwell_wrongfreq, dwell_lastfreq, dwell_lastms;
-		uint32_t dwell_aligned, dwell_deferred;	/* AL: visits started for a receiver's run on the channel; starts put off until one */
-		uint32_t coex_awdl_otherfreq;	/* F2d: AWDL-BSS management frames the firmware reported on another frequency than the cell's (refused as before; evidence) */	/* K5 (L1-C6, C7, C15): while a coex cell runs, frames the claim tests sent to the station (st_*), to the cell's capture (cell_*), or dropped (drop); reset with the rest of mon_stats at cell start */
-		uint32_t coex_wbm_taken, coex_wbm_skipped, coex_wbm_badhdr;	/* K6 (K6-1): coex cell, WBM error ring: peer-less data frames copied to the capture (taken), multi-buffer or already-processed frames left alone (skipped), frames whose descriptor or length could not be used (badhdr); reset at cell start */
-		uint64_t last_log;
-	} mon_stats;
-
-	/*
-	 * K1 W2b: the cell's evidence counters, printed once per 5 s as the 'qwz: mon: lat:' line (qwz_mon.c). Reset when a cell starts. Latency samples are
-	 * kept in microseconds for the current 5 s window only (the arrays are emptied at each print); samples that do not fit are counted in *_lost.
-	 */
-	struct {
-		uint64_t tx_ns[64];		/* per management-transmit slot: when it was handed to the firmware, 0 = no sample */
-		uint64_t rx_bytes, tx_bytes;	/* since the cell started */
-		uint64_t rx_bytes_l, tx_bytes_l;	/* values at the previous print */
-		uint32_t rx_frames, tx_frames;
-		uint32_t rx_frames_l, tx_frames_l;
-		uint32_t rxring[5];		/* reaps: [0..3] REO destination ring buffers, [4] the cell's RXDMA error ring (mpdus) */
-		uint32_t rxring_l[5];
-		uint32_t cl[256];		/* management-transmit completion latency, us */
-		uint32_t ncl, cl_lost;
-		uint32_t cr[256];		/* credit-return latency (WMI send to next credit report), us */
-		uint32_t ncr, cr_lost;
-		uint64_t cr_stamp;		/* when the oldest unreported WMI send happened */
-		uint32_t cr_out;		/* WMI credits sent and not yet reported */
-		uint32_t cr_reports;		/* credit reports seen for the WMI endpoint */
-	} mon_lat;
+#define ATH11K_MON_TIMER_INTERVAL	10
 
 	/* Provided by attachment driver: */
 	struct qwz_ops			ops;
 	bus_dma_tag_t			sc_dmat;
-	enum ath12k_hw_rev		sc_hw_rev;
-	int				static_window_map;
+	enum ath11k_hw_rev		sc_hw_rev;
 	struct qwz_device_id		id;
 	char				sc_bus_str[4]; /* "pci" or "ahb" */
 	int				num_msivec;
@@ -2621,67 +2205,27 @@ void	qwz_ce_cleanup_pipes(struct qwz_softc *);
 
 int	qwz_ioctl(struct ifnet *, u_long, caddr_t);
 void	qwz_start(struct ifnet *);
-void	qwz_stop(struct ifnet *);
 void	qwz_watchdog(struct ifnet *);
+int	qwz_media_change(struct ifnet *);
 void	qwz_init_task(void *);
 int	qwz_newstate(struct ieee80211com *, enum ieee80211_state, int);
 void	qwz_newstate_task(void *);
+int	qwz_bgscan(struct ieee80211com *);
+void	qwz_bgscan_done(struct ieee80211com *,
+	    struct ieee80211_node_switch_bss_arg *, size_t);
+void	qwz_updatechan(struct ieee80211com *);
 
 struct qwz_node {
 	struct ieee80211_node ni;
-	uint16_t peer_id;
+	int peer_id;
 	unsigned int flags;
 #define QWZ_NODE_FLAG_HAVE_PAIRWISE_KEY	0x01
 #define QWZ_NODE_FLAG_HAVE_GROUP_KEY	0x02
+	uint32_t phymode;
+	enum wmi_peer_chwidth chwidth;
 };
 
-struct ath12k_peer *qwz_peer_find_by_id(struct qwz_softc *, uint16_t);
-struct ath12k_peer *qwz_peer_find_by_addr(struct qwz_softc *, const uint8_t *);
-
 struct ieee80211_node *qwz_node_alloc(struct ieee80211com *);
-void qwz_node_free(struct ieee80211com *, struct ieee80211_node *);
-int qwz_bgscan(struct ieee80211com *);
-int qwz_mac_vdev_delete_wait(struct qwz_softc *, struct qwz_vif *);
-int qwz_awdl_listen_test(struct qwz_softc *, int);
-int qwz_awdl_tx(struct qwz_softc *, const uint8_t *, size_t);
-int qwz_awdl_peer_add(struct qwz_softc *, const uint8_t *);
-int qwz_awdl_data_tx(struct qwz_softc *, const uint8_t *, size_t);
-int	qwz_awdl_data_tx_ex(struct qwz_softc *, const uint8_t *, size_t, uint32_t);	/* WP4 (M2a): lane M, qwz.c "the own slot pool" */
-int	qwz_awdl_pool_ensure(struct qwz_softc *);
-void	qwz_awdl_pool_destroy(struct qwz_softc *);
-int	qwz_awdl_pool_tx(struct qwz_softc *, const uint8_t *, size_t, uint32_t);
-void	qwz_awdl_slot_complete(struct qwz_softc *, const struct wmi_mgmt_tx_compl_event *);
-void	qwz_awdl_pool_reap(struct qwz_softc *);
-void	qwz_awdl_lane_info(struct qwz_softc *, struct qwz_awdl_lane *);
-void	qwz_awdl_pool_log(struct qwz_softc *);
-int	qwz_awdl_vdev_params(struct qwz_softc *, const char *);
-void	qwz_declare_dead(struct qwz_softc *, uint32_t reason, const char *detail);
-void	qwz_clear_dead(struct qwz_softc *, const char *where);
-void	qwz_wake_all_waiters(struct qwz_softc *);
-void	qwz_fw_epoch_reset(struct qwz_softc *);
-void	qwz_note_wait_timeout(struct qwz_softc *, const char *what, uint32_t ev0);
-void	qwz_flight_note(struct qwz_softc *, int dir, uint32_t id);
-void	qwz_flight_dump(struct qwz_softc *);
-void	qwz_health_log(struct qwz_softc *, unsigned int wdskip);
-void	qwz_evt_note(struct qwz_softc *, uint32_t id, struct mbuf *, const char *what);
-void	qwz_dossier(struct qwz_softc *);
-int	qwz_inject(struct qwz_softc *, int mode, int arg);
-int	qwz_wmi_force_fw_hang(struct qwz_softc *, uint32_t type, uint32_t delay_ms);
-struct ath12k_peer *qwz_peer_find_bss(struct qwz_softc *, struct qwz_vif *, const uint8_t *bssid);
-void	qwz_pci_wake_all(struct qwz_softc *);
-void	qwz_pci_cached_ee_state(struct qwz_softc *, uint32_t *ee, uint32_t *state);
-int	qwz_pci_link_alive(struct qwz_softc *);			/* C09: a config-space read, no log, no BAR access */
-int	qwz_inject_hold(struct qwz_softc *, const char *where);
-int	qwz_inject_ones_active(struct qwz_softc *);
-void	qwz_inject_quiesce(bool can_sleep);			/* M0.1 (HF-4): ItlQwz::detach, outside the gate */
-static inline int
-qwz_is_dead(struct qwz_softc *sc)
-{
-	return (__atomic_load_n(&sc->sc_life, __ATOMIC_ACQUIRE) & QWZ_LIFE_DEAD) != 0;
-}
-/* raw expression: test_bit() is a per-file macro (qwz.c:75, if_qwz_pci.c:66) */
-#define QWZ_CRASHED(sc)	((((sc)->sc_flags) & (1 << ATH12K_FLAG_CRASH_FLUSH)) || qwz_is_dead(sc))
-int qwz_mac_op_add_interface(struct qwz_pdev *);
 int	qwz_set_key(struct ieee80211com *, struct ieee80211_node *,
     struct ieee80211_key *);
 void	qwz_delete_key(struct ieee80211com *, struct ieee80211_node *,
@@ -2722,3 +2266,45 @@ static inline enum ieee80211_edca_ac qwz_tid_to_ac(uint32_t tid)
 		((tid == 4) || (tid == 5)) ? EDCA_AC_VI :
 		EDCA_AC_VO);
 }
+
+int	qwz_init(struct ifnet *);
+void	qwz_dp_free(struct qwz_softc *);
+int	qwz_wmi_pdev_set_param(struct qwz_softc *, uint32_t, uint32_t, uint8_t);
+int	qwz_mac_vdev_delete_wait(struct qwz_softc *, struct qwz_vif *);
+int	qwz_awdl_listen_test(struct qwz_softc *, int);
+int	qwz_awdl_tx(struct qwz_softc *, const uint8_t *, size_t);
+int	qwz_awdl_peer_add(struct qwz_softc *, const uint8_t *);
+int	qwz_awdl_data_tx(struct qwz_softc *, const uint8_t *, size_t);
+int	qwz_awdl_data_tx_ex(struct qwz_softc *, const uint8_t *, size_t, uint32_t);
+int	qwz_awdl_pool_ensure(struct qwz_softc *);
+void	qwz_awdl_pool_destroy(struct qwz_softc *);
+int	qwz_awdl_pool_tx(struct qwz_softc *, const uint8_t *, size_t, uint32_t);
+void	qwz_awdl_slot_complete(struct qwz_softc *, const struct wmi_mgmt_tx_compl_event *);
+void	qwz_awdl_pool_reap(struct qwz_softc *);
+void	qwz_awdl_lane_info(struct qwz_softc *, struct qwz_awdl_lane *);
+void	qwz_awdl_pool_log(struct qwz_softc *);
+int	qwz_awdl_vdev_params(struct qwz_softc *, const char *);
+void	qwz_declare_dead(struct qwz_softc *, uint32_t reason, const char *detail);
+void	qwz_clear_dead(struct qwz_softc *, const char *where);
+void	qwz_wake_all_waiters(struct qwz_softc *);
+void	qwz_fw_epoch_reset(struct qwz_softc *);
+void	qwz_note_wait_timeout(struct qwz_softc *, const char *what, uint32_t ev0);
+void	qwz_flight_note(struct qwz_softc *, int dir, uint32_t id);
+void	qwz_flight_dump(struct qwz_softc *);
+void	qwz_health_log(struct qwz_softc *, unsigned int wdskip);
+void	qwz_evt_note(struct qwz_softc *, uint32_t id, struct mbuf *, const char *what);
+void	qwz_dossier(struct qwz_softc *);
+int	qwz_inject(struct qwz_softc *, int mode, int arg);
+int	qwz_wmi_force_fw_hang(struct qwz_softc *, uint32_t type, uint32_t delay_ms);
+struct ath11k_peer *qwz_peer_find_bss(struct qwz_softc *, struct qwz_vif *, const uint8_t *bssid);
+void	qwz_pci_wake_all(struct qwz_softc *);
+void	qwz_pci_cached_ee_state(struct qwz_softc *, uint32_t *ee, uint32_t *state);
+int	qwz_pci_link_alive(struct qwz_softc *);
+int	qwz_inject_hold(struct qwz_softc *, const char *where);
+int	qwz_inject_ones_active(struct qwz_softc *);
+static inline int
+qwz_is_dead(struct qwz_softc *sc)
+{
+	return (__atomic_load_n(&sc->sc_life, __ATOMIC_ACQUIRE) & QWZ_LIFE_DEAD) != 0;
+}
+#define QWZ_CRASHED(sc)	((((sc)->sc_flags) & (1 << ATH11K_FLAG_CRASH_FLUSH)) || qwz_is_dead(sc))

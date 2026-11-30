@@ -158,7 +158,7 @@ bool
 ItlQwz::qwz_match(IOPCIDevice *device)
 {
 	return device->configRead16(kIOPCIConfigVendorID) == PCI_VENDOR_QUALCOMM &&
-	    device->configRead16(kIOPCIConfigDeviceID) == PCI_PRODUCT_QUALCOMM_WCN7850;
+	    device->configRead16(kIOPCIConfigDeviceID) == PCI_PRODUCT_QUALCOMM_QCNFA765;
 }
 
 IOReturn
@@ -1573,7 +1573,7 @@ ItlQwz::getBSSRssi(int8_t raw)
 const char *
 ItlQwz::getFirmwareName()
 {
-	return "qwz-wcn7850-hw2.0";
+	return "qwx-wcn6855-hw2.0";
 }
 
 UInt32

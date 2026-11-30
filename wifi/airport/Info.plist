@@ -48,7 +48,7 @@
 			<key>IOClass</key>
 			<string>IOPCIEDeviceWrapper</string>
 			<key>IOPCIMatch</key>
-			<string>0x110717cb</string>
+			<string>0x110317cb</string>
 			<key>IOProbeScore</key>
 			<integer>70000</integer>
 			<key>IOProviderClass</key>

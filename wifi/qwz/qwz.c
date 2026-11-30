@@ -1,4 +1,4 @@
-/*	$OpenBSD: qwz.c,v 1.91 2026/10/02 12:41:35 kirill Exp $	*/
+/*	$OpenBSD: qwz.c,v 1.146 2026/10/02 11:24:18 stsp Exp $	*/
 
 /*
  * Copyright 2023 Stefan Sperling <stsp@openbsd.org>
@@ -51,18 +51,13 @@
  */
 
 /*
- * Driver for Qualcomm Technologies 802.11be chipset.
+ * Driver for Qualcomm Technologies 802.11ax chipset.
  */
 
-#include "qwz_compat.h"	/* macOS: replaces the OpenBSD kernel headers */
-#include "qwz_mon.h"	/* monitor-mode capture (debug.qwz.mon) */
-#ifdef __APPLE__
-#include <pexpert/pexpert.h>
-#endif
-#define QWZ_TRACE(fmt, ...)	qwz_log("qwz: trace: " fmt "\n", ##__VA_ARGS__)
-#ifdef AIRPORT_WCL
-#include "WCL/WCL.hpp"	/* AirportWCN7850: scan helpers (scanUsesProbes, scanChannelSelected) */
-#endif
+#include "qwz_compat.h"
+#include "qwz_mon.h"
+#include "qwz_signal.h"
+#include "qwz_awdlx.h"
 
 /* XXX linux porting goo */
 #ifdef __LP64__
@@ -80,9 +75,8 @@
 #define clear_bit(i, a) ((a)) &= ~(1 << (i))
 #define set_bit(i, a)   ((a)) |= (1 << (i))
 #define container_of(ptr, type, member) \
-	((type *)((char *)(ptr) - offsetof(type, member)))	/* macOS: C++-safe */
+	((type *)((char *)(ptr) - offsetof(type, member)))
 
-#if NBPFILTER > 0
 static inline uint8_t
 hweight8(uint8_t x)
 {
@@ -91,83 +85,14 @@ hweight8(uint8_t x)
 	x = (x + (x >> 4)) & 0x0f;
 	return (x);
 }
-#endif
 
 /* #define QWZ_DEBUG */
 
 #include "qwzreg.h"
 #include "qwzvar.h"
-#include "qwz_signal.h"
-#include "qwz_awdlx.h"	/* M2a (WP3): the AWDL evidence layer, log only */
 
-/*
- * Merge of origin/awdl-m0-m1 (upstream's capture-cell AirDrop design: qwz_mon.c, docs/airdrop-revisited.md) into the M2a tree.
- *
- * The management TX ring. Upstream grew struct qwz_txmgmt_queue from 8 to 64 slots, because its capture vif (sc->sc_monvif) sends through
- * the same queue type and uses all 64. The BSS vif (sc->sc_vif) keeps the 8 slots it always had: lane M0.1 (qwz_awdltest_tx, and awdlprobe 1
- * in qwz_awdl_data_tx) books its frames by slot in sc_awdltest_txns[8] and in the 8-bit masks sc_awdltest_txmask and sc_awdl_pmask, the
- * evidence ring (qwz_awdlx.h) keeps the BSS slots 0 to 7 below the pool's (16 + slot), and the pool's desc_ids begin at QWZ_AWDL_DESC_BASE
- * (64). So each place below that bounds or advances the BSS ring's cur and queued adds the 8-slot rule BESIDE the unchanged nitems() test
- * (which now says 64 for both rings). With the old 8-slot header every one of these additions is a no-op.
- */
-#define QWZ_BSS_TXMGMT_SLOTS	8
-static inline int
-qwz_txmgmt_nslots(struct qwz_softc *sc, struct qwz_vif *arvif)
-{
-	int n = (int)nitems(arvif->txmgmt.data);
-
-	return (arvif == &sc->sc_vif && n > QWZ_BSS_TXMGMT_SLOTS) ? QWZ_BSS_TXMGMT_SLOTS : n;
-}
-/*
- * K5 (L1-C8): beside the station (debug.qwz.moncoex) the capture vif's management ids start above the station's ring: the station keeps ids 0 to 7,
- * the cell takes QWZ_BSS_TXMGMT_SLOTS to 63, lane M's pool stays at 64 and up. 0 for the station and for every K4 cell.
- */
-static inline int
-qwz_txmgmt_base(struct qwz_softc *sc, struct qwz_vif *arvif)
-{
-	return (arvif == &sc->sc_monvif && sc->mon_coex) ? QWZ_BSS_TXMGMT_SLOTS : 0;
-}
-static_assert(QWZ_MON_COEX_STA_SLOTS == QWZ_BSS_TXMGMT_SLOTS, "qwz_mon.h's partition must equal the BSS ring's size");
-static_assert(QWZ_AWDL_DESC_BASE >= (int)nitems(((struct qwz_txmgmt_queue *)0)->data),
-    "the lane M pool's desc_ids (QWZ_AWDL_DESC_BASE + slot) must lie above every management ring slot id");
-static_assert(sizeof(((struct qwz_softc *)0)->sc_awdltest_txns) / sizeof(uint64_t) >= QWZ_BSS_TXMGMT_SLOTS &&
-    sizeof(((struct qwz_softc *)0)->sc_awdltest_txmask) * 8 >= QWZ_BSS_TXMGMT_SLOTS &&
-    sizeof(((struct qwz_softc *)0)->sc_awdl_pmask) * 8 >= QWZ_BSS_TXMGMT_SLOTS,
-    "lane M0.1's per-slot bookkeeping must cover the BSS management ring");
-
-/*
- * The 'join:' diagnostics upstream added (newstate, scans, management frames) are limited like every other log site of this file: the first 64
- * per site, then every 16th. A scan loop (macOS scans every few seconds while unassociated) would otherwise fill the log ring (the last 64 KB of
- * it are what QwzMacLog publishes) that carries the recovery engine's evidence. A scan loop never reaches AUTH, so qwz_newstate starts the counts
- * again for every join attempt (qwz_join_log_restart): the attempt itself is logged in full however many scans came before it.
- */
-static unsigned int qwz_join_log_n[6];
-#define QWZ_JOINLOG(i)	qwz_log_ratelimit(&qwz_join_log_n[(i)], 64, 16)
-static inline void
-qwz_join_log_restart(void)
-{
-	unsigned int i;
-
-	for (i = 0; i < nitems(qwz_join_log_n); i++)
-		__atomic_store_n(&qwz_join_log_n[i], 0u, __ATOMIC_RELAXED);
-}
-
-/*
- * qwz_mon.c (declared in qwz_mon.h too): ends a capture cell WITHOUT talking to the firmware. Host state only: mon_active, mon_fw_dirty, the capture
- * vif (is_up, is_started), its self and sender peers, mon_tx_kind, the reap timer, the transmit queue; idempotent, never sleeps, safe with no cell,
- * before qwz_mon_attach and with the DP rings already freed. It must be DEFINED there with C linkage (this declaration and qwz_mon.h's agree).
- * Called by qwz_core_deinit when any of those fields is set (the firmware that carried the cell goes) and by qwz_init (a cell whose firmware is gone).
- */
-#ifdef __cplusplus
-extern "C" {
-#endif
-void	qwz_mon_epoch_reset(struct qwz_softc *);
-#ifdef __cplusplus
-}
-#endif
-
-#ifdef QWZ_DEBUG
-uint32_t	qwz_debug = 0
+uint32_t	qwz_debug = 0;
+#ifdef QWZ_DEBUG_UNUSED = 0
 		    | QWZ_D_MISC
 /*		    | QWZ_D_MHI */
 /*		    | QWZ_D_QMI */
@@ -180,7 +105,6 @@ uint32_t	qwz_debug = 0
 #endif
 
 int qwz_ce_init_pipes(struct qwz_softc *);
-int qwz_hal_srng_create_config_wcn7850(struct qwz_softc *);
 int qwz_hal_srng_src_num_free(struct qwz_softc *, struct hal_srng *, int);
 int qwz_ce_per_engine_service(struct qwz_softc *, uint16_t);
 int qwz_hal_srng_setup(struct qwz_softc *, enum hal_ring_type, int, int,
@@ -196,47 +120,34 @@ int qwz_wmi_peer_rx_reorder_queue_setup(struct qwz_softc *, int, int,
     uint8_t *, uint64_t, uint8_t, uint8_t, uint32_t);
 const void **qwz_wmi_tlv_parse_alloc(struct qwz_softc *, const void *, size_t);
 int qwz_core_init(struct qwz_softc *);
-void qwz_power_down(struct qwz_softc *);
-void qwz_core_init_cleanup(struct qwz_softc *, int);
 int qwz_qmi_event_server_arrive(struct qwz_softc *);
 int qwz_mac_register(struct qwz_softc *);
-static void qwz_apply_boot_country(struct qwz_softc *);
 int qwz_mac_start(struct qwz_softc *);
-void qwz_mac_setup_ht_vht_cap(struct qwz_softc *, struct qwz_pdev *);
-void qwz_mac_setup_he_cap(struct qwz_softc *, struct qwz_pdev *);
-uint8_t qwz_get_nss_160mhz(struct ath12k_pdev_cap *, int);	/* macOS (160 MHz) */
-#define QWZ_BW_NSS_MAP_ENABLE	(1U << 31)	/* ATH12K_BW_NSS_MAP_ENABLE; the 160 MHz stream count minus one sits in bits 0-2 */
-uint32_t qwz_vht80_center_freq(uint32_t);
-int qwz_node_ht40(struct qwz_softc *, struct ieee80211_node *);
-int qwz_vdev_width(struct qwz_vif *);
-void qwz_mac_vdev_chan_args(struct qwz_softc *, struct ieee80211_node *,
-    struct wmi_vdev_start_req_arg *);
-int qwz_mac_vdev_restart(struct qwz_softc *, struct qwz_vif *, int);
-int qwz_mac_set_txbf_conf(struct qwz_softc *, struct qwz_vif *, int);
-void qwz_peer_assoc_h_vht(struct qwz_softc *, struct ieee80211_node *,
-    struct peer_assoc_params *);
 void qwz_mac_scan_finish(struct qwz_softc *);
 int qwz_mac_mgmt_tx_wmi(struct qwz_softc *, struct qwz_vif *, uint8_t,
     struct ieee80211_node *, struct mbuf *);
 int qwz_dp_tx(struct qwz_softc *, struct qwz_vif *, uint8_t,
     struct ieee80211_node *, struct mbuf *);
 int qwz_dp_tx_send_reo_cmd(struct qwz_softc *, struct dp_rx_tid *,
-    enum hal_reo_cmd_type , struct ath12k_hal_reo_cmd *,
+    enum hal_reo_cmd_type , struct ath11k_hal_reo_cmd *,
     void (*func)(struct qwz_dp *, void *, enum hal_reo_cmd_status));
 void qwz_dp_rx_deliver_msdu(struct qwz_softc *, struct qwz_rx_msdu *);
-int qwz_dp_rx_h_null_q_desc(struct qwz_softc *, struct qwz_rx_msdu *,
-    struct qwz_rx_msdu_list *);
 void qwz_dp_service_mon_ring(void *);
-void qwz_peer_frags_flush(struct qwz_softc *, struct ath12k_peer *);
-int qwz_peer_rx_tid_cleanup(struct qwz_softc *, struct ath12k_peer *);
+void qwz_peer_frags_flush(struct qwz_softc *, struct ath11k_peer *);
+struct ath11k_peer *qwz_peer_find_by_id(struct qwz_softc *, uint16_t);
 int qwz_wmi_vdev_install_key(struct qwz_softc *,
     struct wmi_vdev_install_key_arg *, uint8_t);
 int qwz_dp_peer_rx_pn_replay_config(struct qwz_softc *, struct qwz_vif *,
     struct ieee80211_node *, struct ieee80211_key *, int);
 void qwz_setkey_clear(struct qwz_softc *);
-void qwz_vif_purge(struct qwz_softc *);
+void qwz_dp_stop_shadow_timers(struct qwz_softc *);
+void qwz_ce_stop_shadow_timers(struct qwz_softc *);
+int qwz_wmi_vdev_set_param_cmd(struct qwz_softc *, uint32_t, uint8_t,
+    uint32_t, uint32_t);
+int qwz_dp_rx_h_null_q_desc(struct qwz_softc *, struct qwz_rx_msdu *,
+    struct qwz_rx_msdu_list *);
 
-int qwz_scan(struct qwz_softc *);
+int qwz_scan(struct qwz_softc *, int);
 void qwz_scan_abort(struct qwz_softc *);
 int qwz_auth(struct qwz_softc *);
 int qwz_deauth(struct qwz_softc *);
@@ -255,300 +166,53 @@ qwz_node_alloc(struct ieee80211com *ic)
 	return (struct ieee80211_node *)nq;
 }
 
-#ifdef __APPLE__
-/*
- * Background scan while associated (ic_bgscan_start). macOS asks for one
- * whenever the Wi-Fi menu is open; OpenBSD's qwz has no entry point for it.
- * The firmware scans off-channel on its own while the vdev stays up, so the
- * normal scan command does the job; ieee80211_end_scan() finishes it.
- */
-int
-qwz_bgscan(struct ieee80211com *ic)
-{
-	struct qwz_softc *sc = (struct qwz_softc *)ic->ic_softc;
-	enum ieee80211_phymode mode = (enum ieee80211_phymode)ic->ic_curmode;
-	static int traced;
-	int ret;
-
-	if (qwz_mon_scan_hold(ic))
-		return EBUSY;
-	if (sc->scan.state != ATH12K_SCAN_IDLE)
-		return EBUSY;
-	ret = qwz_scan(sc);
-	/*
-	 * qwz_scan() switches to AUTO so a scan from an unassociated
-	 * state covers every channel; here the link is up and the mode
-	 * negotiated at association (11ac/11n) must survive the scan,
-	 * as iwm's bgscan leaves it alone. The firmware scans all bands
-	 * regardless, and ieee80211_end_scan() keeps the current AP.
-	 */
-	if (ret == 0 && mode != IEEE80211_MODE_AUTO &&
-	    ic->ic_curmode != mode) {
-		ieee80211_setmode(ic, mode);
-		if (traced < 4) {
-			traced++;
-			printf("%s: background scan keeps phy mode %d\n",
-			    sc->sc_dev.dv_xname, ic->ic_curmode);
-		}
-	}
-	return ret;
-}
-
 void
-qwz_node_free(struct ieee80211com *ic, struct ieee80211_node *ni)
-{
-	ieee80211_node_cleanup(ic, ni);
-	free(ni, M_DEVBUF, sizeof(struct qwz_node));
-}
-#endif
-
-void
-qwz_node_clear_peer_id(struct qwz_softc *sc, struct ath12k_peer *peer)
+qwz_node_clear_peer_id(struct qwz_softc *sc, struct ath11k_peer *peer)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ieee80211_node *ni = ic->ic_bss;
 	struct qwz_node *nq = (struct qwz_node *)ni;
+	int s;
 
-	if (nq != NULL && nq->peer_id == peer->peer_id)
+	s = splnet();
+
+	if (nq->peer_id == peer->peer_id)
 		nq->peer_id = HAL_INVALID_PEERID;
+
 	RB_FOREACH(ni, ieee80211_tree, &ic->ic_tree) {
 		nq = (struct qwz_node *)ni;
 		if (nq->peer_id == peer->peer_id)
 			nq->peer_id = HAL_INVALID_PEERID;
 	}
-	if (sc->bss_peer_id == peer->peer_id)
-		sc->bss_peer_id = HAL_INVALID_PEERID;
+
+	splx(s);
 }
 
 void
 qwz_free_peers(struct qwz_softc *sc)
 {
-	struct ath12k_peer *peer;
+	struct ath11k_peer *peer;
 
-	while ((peer = TAILQ_FIRST(&sc->peers)) != NULL) {
+	while (!TAILQ_EMPTY(&sc->peers)) {
+		peer = TAILQ_FIRST(&sc->peers);
 		TAILQ_REMOVE(&sc->peers, peer, entry);
 		qwz_node_clear_peer_id(sc, peer);
 		free(peer, M_DEVBUF, sizeof(*peer));
 		sc->num_peers--;
+		if (TAILQ_EMPTY(&sc->peers) || sc->num_peers == 0)
+			KASSERT(TAILQ_EMPTY(&sc->peers) && sc->num_peers == 0);
 	}
-	if (QWZ_RBAD(sc->num_peers != 0))
-		sc->num_peers = 0;
 }
 
-#ifdef __APPLE__
-/*
- * Checkpoint for stages 15 and up (see qwz_compat.h). Returns 1 to go on.
- * Returns 0 after parking the bring-up: the chip-side interrupts are
- * disabled, the firmware is left running, and the caller must return
- * QWZ_EPARKED without any cleanup. The whole attach then unwinds the same
- * way, so the machine can sit idle in exactly this state.
- */
-void	qwz_pcic_ce_irqs_disable(struct qwz_softc *);	/* if_qwz_pci.c */
-
-int
-qwz_stage_park(struct qwz_softc *sc, int n, const char *what)
-{
-	if (qwz_stage_ok(n, what))
-		return 1;
-	/*
-	 * ops.irq_disable only clears the ext-irq flag with a single MSI
-	 * vector; the CE interrupts are enabled by ops.start (stage 17) and
-	 * are switched off at the chip here, so nothing arrives while parked.
-	 */
-	sc->ops.irq_disable(sc);
-	if (test_bit(ATH12K_FLAG_DEVICE_INIT_DONE, sc->sc_flags))
-		qwz_pcic_ce_irqs_disable(sc);
-	qwz_stage_set_parked();
-	printf("qwz: parked at stage %d: firmware running, chip interrupts off; "
-	    "reboot before the next attempt\n", n);
-	return 0;
-}
-#endif
-
-#ifdef AIRPORT_WCL
-static int qwz_init_impl(struct ifnet *);
-
-/*
- * The native Wi-Fi interface (AirportWCN7850) reports the adapter to macOS as
- * resetting, then available or gone, from these events.
- */
 int
 qwz_init(struct ifnet *ifp)
 {
-	struct qwz_softc *sc = (struct qwz_softc *)ifp->if_softc;
-	struct ieee80211com *ic = &sc->sc_ic;
-	int rv;
-
-	if (ic->ic_event_handler)
-		ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_RESET_BEGIN, NULL);
-	rv = qwz_init_impl(ifp);
-	if (ic->ic_event_handler)
-		ic->ic_event_handler(ic, rv ? IEEE80211_EVT_DRIVER_STOPPED :
-		    IEEE80211_EVT_DRIVER_READY, NULL);
-	if (rv) {
-		qwz_logc("qwz: init: failed result %d flags 0x%x fw %d epoch %u state %d; interface recovery requested\n",
-		    rv, ifp->if_flags, sc->fw_initialized, sc->sc_fw_epoch, ic->ic_state);
-		QWZ_CRUMB("init:failed");
-		if (ic->ic_event_handler)
-			ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_INIT_FAILED, (void *)(uintptr_t)rv);
-	}
-	return rv;
-}
-
-static int
-qwz_init_impl(struct ifnet *ifp)
-#else
-int
-qwz_init(struct ifnet *ifp)
-#endif
-{
-	int error, core_ready = 0;
+	int error;
 	struct qwz_softc *sc = (struct qwz_softc *)(ifp->if_softc);
 	struct ieee80211com *ic = &sc->sc_ic;
 	int s = splnet();
 
-	/*
-	 * M0 (C06): after a crash the firmware is DEAD but the host still
-	 * believes it runs. Tear the host side down first, so a plain
-	 * interface-up performs a real restart and not the re-scan-only branch
-	 * below, and so the vdev-recreate block (a firmware conversation) is
-	 * never entered against a dead firmware.
-	 */
-	if (sc->fw_initialized && qwz_is_dead(sc)) {
-		qwz_log("qwz: life: init with a DEAD firmware: host-only core deinit, then the full init\n");
-		qwz_core_deinit(sc);
-	}
-
-	/* Wi-Fi coming back ends a monitor-mode capture (qwz_mon.c). */
-	if (sc->mon_active) {
-		/*
-		 * Merge with the M0 engine: a firmware that is DEAD or crashed, or already torn down, cannot be told anything. qwz_wmi_cmd_send answers
-		 * ESHUTDOWN at once while QWZ_CRASHED, qwz_mon_stop counts only EAGAIN, ETIMEDOUT and ESHUTDOWN (QWZ_MON_FW_SILENT) as a wedged firmware, and each WMI step of a normal
-		 * stop would wait for credits that never come. So the cell's host state is reset instead (qwz_core_deinit does the same when it runs,
-		 * which is why, after the DEAD block above, mon_active is already 0 and this is skipped).
-		 */
-		if (QWZ_CRASHED(sc) || !sc->fw_initialized)
-			qwz_mon_epoch_reset(sc);
-		else
-			qwz_mon_stop(sc);
-	}
-#ifdef __APPLE__
-	/*
-	 * After a capture cell the firmware no longer delivers the station's
-	 * replies (qwz_mon.c): restart it, and take the full bring-up below.
-	 */
-	if (sc->mon_fw_dirty) {
-		sc->mon_fw_dirty = 0;
-		if (sc->fw_initialized) {
-			printf("%s: restarting the firmware after the capture cell\n",
-			    sc->sc_dev.dv_xname);
-			qwz_core_deinit(sc);
-		}
-	}
-#endif
-
-#ifdef __APPLE__
-	/*
-	 * macOS may change the interface address (private Wi-Fi address per
-	 * network) after the vdev was created, and qwz cannot delete a vdev.
-	 * Restart the firmware so the full init below recreates it with the
-	 * current address; otherwise the AP talks to an address the firmware
-	 * never listens on (association works, DHCP never answers).
-	 */
-	/* The upper layers set the BSD address; make it the 802.11 one too. */
-	if (sc->attached)
-		IEEE80211_ADDR_COPY(ic->ic_myaddr, ((struct arpcom *)ifp)->ac_enaddr);
-	if (sc->fw_initialized && (ifp->if_flags & IFF_UP) &&
-	    sc->num_created_vdevs > 0 &&
-	    !IEEE80211_ADDR_EQ(sc->sc_vif.vdev_addr, ic->ic_myaddr)) {
-		printf("%s: address changed to %s: recreating the vdev\n",
-		    sc->sc_dev.dv_xname, ether_sprintf(ic->ic_myaddr));
-		if (qwz_mac_vdev_delete_wait(sc, &sc->sc_vif) == 0 &&
-		    qwz_mac_op_add_interface(&sc->pdevs[0]) == 0) {
-			/* same firmware, new address: carry on below */
-		} else {
-			printf("%s: vdev recreate failed: restarting the firmware\n",
-			    sc->sc_dev.dv_xname);
-			qwz_core_deinit(sc);
-		}
-	}
-#endif
-	/* Firmware stays running across ifconfig down/up; only re-scan. */
-	if (sc->fw_initialized) {
-		if (qwz_peer_find_bss(sc, &sc->sc_vif, NULL) != NULL || sc->sc_vif.is_started) {	/* M0 (C06): the infra vdev only */
-			error = qwz_deauth(sc);
-#ifdef __APPLE__
-			if (error == EAGAIN || error == ETIMEDOUT) {
-				/*
-				 * Merge with the M0 engine: with the recovery engine armed (debug.qwz.recover=1 and m0=1, the defaults) this call fails exactly as it
-				 * did before upstream's change: the error is returned, nothing is restarted from here, and NO DEAD is declared from here. Whether a
-				 * silent firmware is a DEAD episode is decided elsewhere and is SHADOW by default (m0-spec S4 and S11, tests T3.4 and T3.5):
-				 * qwz_note_wait_timeout (called only from the credit wait of qwz_wmi_cmd_send, never from the response waits for the vdev stop and
-				 * the peer delete in qwz_deauth) logs "would declare DEAD(WMI_SILENT)" at debug.qwz.silent=1 and acts only at silent=2. With
-				 * recover=0 or m0=0 the engine is off, DEAD is never declared, and the local restart below, upstream's, is the only one there is.
-				 */
-				if (qwz_dead_armed()) {
-					splx(s);
-					return error;
-				}
-				/* The firmware stopped answering: restart it. */
-				printf("%s: deauth failed (%d): restarting the firmware\n",
-				    sc->sc_dev.dv_xname, error);
-				qwz_core_deinit(sc);
-				goto full_init;
-			}
-#endif
-			if (error) {
-				splx(s);
-				return error;
-			}
-		}
-		ic->ic_state = IEEE80211_S_INIT;
-		sc->ns_nstate = IEEE80211_S_INIT;
-		sc->scan.state = ATH12K_SCAN_IDLE;
-		if (ifp->if_flags & IFF_UP) {
-#ifdef __APPLE__
-			/*
-			 * The firmware was left running by qwz_attach, so the
-			 * first interface-up lands here instead of in the full
-			 * init below, which is where the vdev is created. Without
-			 * a vdev the firmware ends every scan at once (EIO).
-			 */
-			if (sc->num_created_vdevs == 0) {
-				error = qwz_mac_start(sc);
-				if (error == EAGAIN || error == ETIMEDOUT) {
-					/*
-					 * Seen after the firmware sat idle for a while
-					 * since attach (tx credits timeout): restart it
-					 * and take the full init below.
-					 */
-					printf("%s: mac start failed (%d): restarting "
-					    "the firmware\n", sc->sc_dev.dv_xname, error);
-					qwz_core_deinit(sc);
-					goto full_init;
-				}
-				if (error) {
-					printf("%s: could not start mac: %d\n",
-					    sc->sc_dev.dv_xname, error);
-					splx(s);
-					return error;
-				}
-			}
-#endif
-			refcnt_init(&sc->task_refs);
-			ifq_clr_oactive(&ifp->if_snd);
-			ifp->if_flags |= IFF_RUNNING;
-			sc->ops.irq_enable(sc);
-			ieee80211_begin_scan(ifp);
-		}
-		splx(s);
-		return 0;
-	}
-
-#ifdef __APPLE__
-full_init:
-#endif
-	sc->fw_mode = ATH12K_FIRMWARE_MODE_NORMAL;
+	sc->fw_mode = ATH11K_FIRMWARE_MODE_NORMAL;
 	/*
 	 * There are several known hardware/software crypto issues
 	 * on wcn6855 devices, firmware 0x1106196e. It is unclear
@@ -556,72 +220,35 @@ full_init:
 	 *
 	 * 1) Broadcast/Multicast frames will only be received on
 	 *    encrypted networks if hardware crypto is used and a
-	 *    CCMP group key is used. Otherwise such frames never
+	 *    CCMP/TKIP group key is used. Otherwise such frames never
 	 *    even trigger an interrupt. This breaks ARP and IPv6.
-	 *    This issue is known to affect the Linux ath12k vendor
+	 *    This issue is known to affect the Linux ath11k vendor
 	 *    driver when software crypto mode is selected.
 	 *    Workaround: Use hardware crypto on WPA2 networks.
-	 *    However, even with hardware crypto broadcast frames
-	 *    are never received if TKIP is used as the WPA2 group
-	 *    cipher and we have no workaround for this.
 	 *
 	 * 2) Adding WEP keys for hardware crypto crashes the firmware.
 	 *    Presumably, lack of WEP support is deliberate because the
-	 *    Linux ath12k vendor driver rejects attempts to install
+	 *    Linux ath11k vendor driver rejects attempts to install
 	 *    WEP keys to hardware.
 	 *    Workaround: Use software crypto if WEP is enabled.
 	 *    This suffers from the broadcast issues mentioned above.
-	 *
-	 * 3) A WPA1 group key handshake message from the AP is never
-	 *    received if hardware crypto is used.
-	 *    Workaround: Use software crypto if WPA1 is enabled.
-	 *    This suffers from the broadcast issues mentioned above,
-	 *    even on WPA2 networks when WPA1 and WPA2 are both enabled.
-	 *    On OpenBSD, WPA1 is disabled by default.
-	 *
-	 * The only known fully working configurations are unencrypted
-	 * networks, and WPA2/CCMP-only networks provided WPA1 remains
-	 * disabled.
 	 */
-	if ((ic->ic_flags & IEEE80211_F_WEPON) ||
-	    (ic->ic_rsnprotos & IEEE80211_PROTO_WPA))
-		sc->crypto_mode = ATH12K_CRYPT_MODE_SW;
+	if (ic->ic_flags & IEEE80211_F_WEPON)
+		sc->crypto_mode = ATH11K_CRYPT_MODE_SW;
 	else
-		sc->crypto_mode = ATH12K_CRYPT_MODE_HW;
-	sc->frame_mode = ATH12K_HW_TXRX_NATIVE_WIFI;
+		sc->crypto_mode = ATH11K_CRYPT_MODE_HW;
+	sc->frame_mode = ATH11K_HW_TXRX_NATIVE_WIFI;
 	ic->ic_state = IEEE80211_S_INIT;
 	sc->ns_nstate = IEEE80211_S_INIT;
-	sc->scan.state = ATH12K_SCAN_IDLE;
+	sc->scan.state = ATH11K_SCAN_IDLE;
 	sc->vdev_id_11d_scan = QWZ_11D_INVALID_VDEV_ID;
 
 	memset(&sc->qrtr_server, 0, sizeof(sc->qrtr_server));
 	sc->qrtr_server.node = QRTR_NODE_BCAST;
-	set_bit(ATH12K_FLAG_QMI_FAIL, sc->sc_flags);
 
-#ifdef __APPLE__
-	/*
-	 * A firmware restart (wake, Wi-Fi on, a retry): upstream runs
-	 * qwz_hal_srng_init (DVACT_RESUME) before this, and ath12k
-	 * re-creates the HAL on every restart. Without it the ring-pointer
-	 * words shared with the chip keep the previous firmware's values;
-	 * they live in host RAM, so sleep does not clear them and only a
-	 * reboot did. Seen as no data frame after a wake, and as WMI
-	 * commands that never return credits ('tx credits timeout').
-	 */
-	if (sc->fw_started) {
-		error = qwz_hal_srng_init(sc);
-		if (error) {
-			printf("%s: could not reset the hal rings: %d\n",
-			    sc->sc_dev.dv_xname, error);
-			splx(s);
-			return error;
-		}
-		qwz_log("qwz: pm: hal ring pointers reset for the restart\n");
-	}
-	sc->fw_started = 1;
-	qwz_clear_dead(sc, "full init, HAL rings rebuilt");	/* M0 (C06): the ONE place DEAD is cleared (also at the very first init) */
-	QWZ_CRUMB("init:full");
-#endif
+	/* This flag will be cleared if firmware starts up successfully. */
+	set_bit(ATH11K_FLAG_QMI_FAIL, sc->sc_flags);
+
 	error = qwz_core_init(sc);
 	if (error) {
 		splx(s);
@@ -634,24 +261,18 @@ full_init:
 		    SEC_TO_NSEC(5));
 		if (error) {
 			printf("%s: qrtr init timeout\n", sc->sc_dev.dv_xname);
-			goto fail;
+			splx(s);
+			return error;
 		}
 	}
 
 	error = qwz_qmi_event_server_arrive(sc);
-#ifdef __APPLE__
-	if (error == QWZ_EPARKED) {
+	if (error) {
 		splx(s);
-		return error;	/* parked: no cleanup (qwz_stage_park) */
+		return error;
 	}
-#endif
-	if (error)
-		goto fail;
-	core_ready = 1;
-	QWZ_CRUMB("init:qmi-done");
-	/* Apply the existing explicit country hint before the first station scan.
-	 * Only firmware's reply changes channel permissions. Failure is nonfatal. */
-	qwz_apply_boot_country(sc);
+	sc->fw_initialized = 1;
+	sc->sc_fw_epoch++;
 
 	if (sc->attached) {
 		/* Update MAC in case the upper layers changed it. */
@@ -659,14 +280,6 @@ full_init:
 		    ((struct arpcom *)ifp)->ac_enaddr);
 	} else {
 		sc->attached = 1;
-
-		/*
-		 * macOS: with itlwm_he=1, fill in the HE capabilities and set
-		 * HEON first, so that channel_init adds MODE_11AX and C_HE.
-		 * A no-op without the boot-arg.
-		 */
-		if (sc->num_radios > 0)
-			qwz_mac_setup_he_cap(sc, &sc->pdevs[0]);
 
 		/* Configure channel information obtained from firmware. */
 		ieee80211_channel_init(ifp);
@@ -678,38 +291,26 @@ full_init:
 			    sc->sc_dev.dv_xname, ether_sprintf(ic->ic_myaddr),
 			    error);
 
-		ieee80211_media_init(ifp);	/* macOS: itl80211 fills in the callbacks */
+		ieee80211_media_init(ifp);
 	}
-#ifdef __APPLE__
-	if (!qwz_stage_park(sc, 19, "qwz_init done (channels, MAC address, media); next is the return to attach")) {
-		splx(s);
-		return QWZ_EPARKED;
-	}
-#endif
 
 	if (ifp->if_flags & IFF_UP) {
-		QWZ_CRUMB("init:mac-start");
 		error = qwz_mac_start(sc);
-		if (error)
-			goto fail;
+		if (error) {
+			splx(s);
+			return error;
+		}
 
 		refcnt_init(&sc->task_refs);
 		ifq_clr_oactive(&ifp->if_snd);
-		ifp->if_flags |= IFF_RUNNING;
 
+		ifp->if_flags |= IFF_RUNNING;
 		sc->ops.irq_enable(sc);
 		ieee80211_begin_scan(ifp);
 	}
 
-	QWZ_CRUMB("init:done");
-	sc->fw_initialized = 1;
 	splx(s);
 	return 0;
-
-fail:
-	qwz_core_init_cleanup(sc, core_ready);
-	splx(s);
-	return error;
 }
 
 void
@@ -717,7 +318,7 @@ qwz_add_task(struct qwz_softc *sc, struct taskq *taskq, struct task *task)
 {
 	int s = splnet();
 
-	if (QWZ_CRASHED(sc)) {
+	if (test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags)) {
 		splx(s);
 		return;
 	}
@@ -736,92 +337,158 @@ qwz_del_task(struct qwz_softc *sc, struct taskq *taskq, struct task *task)
 }
 
 void
+qwz_mfp_leave_done(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+	struct qwz_softc *sc = (struct qwz_softc *)(ic->ic_softc);
+	struct ifnet *ifp = &ic->ic_if;
+
+	if ((ifp->if_flags & IFF_RUNNING) &&
+	    ic->ic_state == IEEE80211_S_RUN &&
+	    (ni->ni_flags & IEEE80211_NODE_MFP)) {
+		sc->deauth_sent = 1;
+		wakeup(&sc->deauth_sent);
+	}
+}
+
+void
+qwz_mfp_leave(struct qwz_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_node *ni = (struct ieee80211_node *)((void *)ic->ic_bss);
+
+	ic->ic_xflags |= IEEE80211_F_TX_MGMT_ONLY;
+	sc->deauth_sent = 0;
+
+	ni->ni_unref_cb = qwz_mfp_leave_done;
+	ni->ni_unref_arg = NULL;
+	ni->ni_unref_arg_size = 0;
+
+	/*
+	 * Send an authenticated deauth frame in order to let our AP know we
+	 * are leaving. This allows our AP to tear down MFP state cleanly.
+	 * Otherwise we would remain locked out of this AP until a timeout
+	 * of stale MFP state occurs at the AP, which might take a while.
+	 */
+	if (IEEE80211_SEND_MGMT(ic, ni, IEEE80211_FC0_SUBTYPE_DEAUTH,
+	    IEEE80211_REASON_AUTH_LEAVE) != 0) {
+		ni->ni_unref_cb = NULL;
+		return;
+	}
+
+	if (tsleep_nsec(&sc->deauth_sent, 0, "qwzlv", MSEC_TO_NSEC(500)) != 0)
+		ni->ni_unref_cb = NULL;
+}
+
+void
+qwz_del_task_all(struct qwz_softc *sc)
+{
+	qwz_del_task(sc, sc->sc_nswq, &sc->newstate_task);
+	qwz_del_task(sc, systq, &sc->setkey_task);
+	qwz_setkey_clear(sc);
+	qwz_del_task(sc, systq, &sc->ba_task);
+	qwz_del_task(sc, systq, &sc->bgscan_task);
+	qwz_del_task(sc, systq, &sc->bgscan_done_task);
+	qwz_del_task(sc, systq, &sc->set_cc_task);
+}
+
+void
+qwz_vif_purge(struct qwz_softc *sc)
+{
+	struct qwz_vif *arvif = &sc->sc_vif;
+	struct qwz_txmgmt_queue *txmgmt;
+	int i;
+
+	txmgmt = &arvif->txmgmt;
+	for (i = 0; i < nitems(txmgmt->data); i++) {
+		struct qwz_tx_data *tx_data = &txmgmt->data[i];
+
+		if (tx_data->m) {
+			m_freem(tx_data->m);
+			tx_data->m = NULL;
+		}
+	}
+}
+
+void
 qwz_stop(struct ifnet *ifp)
 {
 	struct qwz_softc *sc = (struct qwz_softc *)(ifp->if_softc);
 	struct ieee80211com *ic = &sc->sc_ic;
 	int s = splnet();
+	int was_running;
 
 	rw_assert_wrlock(&sc->ioctl_rwl);
-	if (sc->mon_active && sc->mon_coex) {
-		/* K5 (L1-C13): the station's channel context goes away: the coex cell stops FIRST (before the task wait below, so the newstate task never needs the cell stopped) */
-		printf("qwz: mon: coex: stopped (station leaving)\n");
-		qwz_mon_stop(sc);
-	}
-	QWZ_CRUMB("stop:begin");
+
+	was_running = (ifp->if_flags & IFF_RUNNING) != 0;
+	if (was_running && ic->ic_opmode == IEEE80211_M_STA &&
+	    ic->ic_state == IEEE80211_S_RUN &&
+	    (ic->ic_bss->ni_flags & IEEE80211_NODE_MFP) &&
+	    ic->ic_bss->ni_port_valid)
+		qwz_mfp_leave(sc);
 
 	timeout_del(&sc->mon_reap_timer);
+	qwz_dp_stop_shadow_timers(sc);
+	qwz_ce_stop_shadow_timers(sc);
 
 	/* Disallow new tasks. */
-	/* M0 (C28): who raises the transient flag, from which thread, with how many tasks outstanding */
-	qwz_log("qwz: flag: qwz_stop sets CRASH_FLUSH (ic_state %s, task_refs %d, thread %llx)\n", ieee80211_state_name[ic->ic_state],
-	    (int)sc->task_refs.r_refs, (unsigned long long)thread_tid(current_thread()));
-	set_bit(ATH12K_FLAG_CRASH_FLUSH, sc->sc_flags);
+	set_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags);
 
 	/* Cancel scheduled tasks and let any stale tasks finish up. */
 	task_del(systq, &sc->init_task);
-	qwz_del_task(sc, sc->sc_nswq, &sc->newstate_task);
-	qwz_del_task(sc, systq, &sc->setkey_task);
-	qwz_del_task(sc, systq, &sc->ba_task);
-	refcnt_finalize(&sc->task_refs, "qwzstop");
-
-	qwz_setkey_clear(sc);
+	qwz_del_task_all(sc);
+	if (was_running)
+		refcnt_finalize(&sc->task_refs, "qwzstop");
 
 	ifp->if_timer = sc->sc_tx_timer = 0;
 
 	ifp->if_flags &= ~IFF_RUNNING;
 	ifq_clr_oactive(&ifp->if_snd);
 
-	clear_bit(ATH12K_FLAG_CRASH_FLUSH, sc->sc_flags);
+	free(sc->bgscan_unref_arg, M_DEVBUF, sc->bgscan_unref_arg_size);
+	sc->bgscan_unref_arg = NULL;
+	sc->bgscan_unref_arg_size = 0;
 
 	/*
-	 * M0 (C06): a DEAD firmware answers no scan abort, no vdev stop and no
-	 * peer delete: each would only add a timeout. The host-only teardown
-	 * happens in qwz_core_deinit. DEAD is untouched by the clear above.
+	 * Manually run the newstate task's code for switching to INIT state.
+	 * This reconfigures firmware state to stop scanning, or disassociate
+	 * from our current AP, and/or stop the VIF, etc.
 	 */
-	if (qwz_is_dead(sc)) {
-		qwz_log("qwz: stop: firmware DEAD (%s): scan abort, run stop and deauth skipped, host-only teardown follows\n",
-		    qwz_dead_names[sc->sc_dead_reason < QWZ_DEAD_MAX ? sc->sc_dead_reason : 0]);
-		sc->sc_vif.is_up = 0;
-		goto stopped;
+	if (was_running && ic->ic_state != IEEE80211_S_INIT) {
+		sc->ns_nstate = IEEE80211_S_INIT;
+		sc->ns_arg = -1; /* do not send management frames */
+		refcnt_init(&sc->task_refs);
+		refcnt_take(&sc->task_refs);
+		clear_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags);
+		qwz_newstate_task(sc);
+		set_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags);
+		if (ic->ic_state != IEEE80211_S_INIT) {
+			/* task code failed */
+			task_del(systq, &sc->init_task);
+			sc->sc_newstate(ic, IEEE80211_S_INIT, -1);
+		}
+		refcnt_finalize(&sc->task_refs, "qwzstop");
+		qwz_free_peers(sc);
+		sc->bss_peer_id = HAL_INVALID_PEERID;
 	}
 
-	if (sc->scan.state != ATH12K_SCAN_IDLE)
-		qwz_scan_abort(sc);
+	sc->sc_flags &= ~QWZ_FLAG_ROAMING;
 
-	/* Tear down firmware-side association so we can re-associate. */
-	if (sc->num_created_vdevs != 0) {
-		if (ic->ic_state == IEEE80211_S_RUN)
-			qwz_run_stop(sc);
-		if (ic->ic_state >= IEEE80211_S_AUTH ||
-		    sc->sc_vif.is_started || qwz_peer_find_bss(sc, &sc->sc_vif, NULL) != NULL)	/* M0 (C06): the infra vdev only */
-			qwz_deauth(sc);
-	}
-
-stopped:
-	sc->sc_newstate(ic, IEEE80211_S_INIT, -1);
-	sc->ns_nstate = IEEE80211_S_INIT;
-	sc->scan.state = ATH12K_SCAN_IDLE;
+	sc->scan.state = ATH11K_SCAN_IDLE;
 	sc->vdev_id_11d_scan = QWZ_11D_INVALID_VDEV_ID;
+	sc->pdevs_active = 0;
 
 	/*
-	 * Firmware stays running across ifconfig down/up; the chip is
-	 * only released on driver detach.  Do not clear pdevs_active
-	 * or call qwz_core_deinit() here.
+	 * If we were running then allow commands to be sent to
+	 * firmware during core_deinit().
 	 */
+	if (was_running)
+		clear_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags);
 
-#ifdef AIRPORT_WCL
-	/* A stopped firmware scan cannot deliver its completion event. */
-	ic->ic_flags &= ~(IEEE80211_F_BGSCAN | IEEE80211_F_ASCAN);
-	ic->ic_wcl_scan_requested = false;
-	ic->ic_wcl_scan_active = false;
-	ic->ic_wcl_scan_ssid_length = 0;
-	ic->ic_wcl_scan_ssid_count = 0;
-	ic->ic_wcl_scan_idle = false;
-	if (ic->ic_event_handler)
-		ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_STOPPED, NULL);
-#endif
-	QWZ_CRUMB("stop:done");
+	/* free some DMA allocations and power off hardware */
+	qwz_core_deinit(sc);
+
+	qwz_vif_purge(sc);
+
 	splx(s);
 }
 
@@ -857,17 +524,15 @@ qwz_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 		ifp->if_flags |= IFF_UP;
 		/* FALLTHROUGH */
 	case SIOCSIFFLAGS:
-		/*
-		 * awdl-m0-m1 hold mode (debug.qwz.monhold): the interface only looks UP|RUNNING while a capture cell holds the radio, and ItlQwz's
-		 * enableGated and disableGated own that flag. A stop or init here would end the cell and start the station.
-		 */
-		if (qwz_mon_holding(&sc->sc_ic))
-			break;
 		if (ifp->if_flags & IFF_UP) {
 			if (!(ifp->if_flags & IFF_RUNNING)) {
 				/* Force reload of firmware image from disk. */
 				qwz_free_firmware(sc);
 				err = qwz_init(ifp);
+				if (err) {
+					KASSERT(!(ifp->if_flags & IFF_RUNNING));
+					qwz_stop(ifp);
+				}
 			}
 		} else {
 			if (ifp->if_flags & IFF_RUNNING)
@@ -879,8 +544,6 @@ qwz_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 		err = ieee80211_ioctl(ifp, cmd, data);
 	}
 
-	if (err == ENETRESET && qwz_mon_holding(&sc->sc_ic))
-		err = 0;	/* hold mode: see SIOCSIFFLAGS above */
 	if (err == ENETRESET) {
 		err = 0;
 		if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) ==
@@ -896,55 +559,10 @@ qwz_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 	return err;
 }
 
-/*
- * macOS (WPA3/PMF): a management frame the stack marked Protected (deauthentication, disassociation or a
- * robust action frame to a peer with management frame protection). The pairwise key lives in the firmware,
- * which encrypts the frame; as with ath12k (the key flag GENERATE_IV_MGMT and the tail room added in
- * ath12k_mac_mgmt_tx_wmi) the host supplies the CCMP header with the packet number and leaves room for the
- * MIC. Group-addressed frames and anything this cannot protect go out in the clear, as before.
- */
-static int
-qwz_mgmt_tx_protect(struct ieee80211_node *ni, struct mbuf *m)
-{
-	struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
-	struct ieee80211_key *k = &ni->ni_pairwise_key;
-	const int hdrlen = sizeof(struct ieee80211_frame);
-	const int len = M_PKTLEN(m);
-	uint8_t buf[256 + IEEE80211_CCMP_HDRLEN + IEEE80211_CCMP_MICLEN];
-	uint64_t pn;
-	static unsigned int pmfTx, pmfTxClear;
-
-	if (IEEE80211_IS_MULTICAST(wh->i_addr1) || k->k_cipher != IEEE80211_CIPHER_CCMP ||
-	    len < hdrlen || len > 256) {
-		if (qwz_log_ratelimit(&pmfTxClear, 16, 32))
-			qwz_log("qwz: pmf: tx management frame subtype 0x%02x, %d bytes, goes out unprotected (group address %d, pairwise cipher %d)\n",
-			    wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK, len, IEEE80211_IS_MULTICAST(wh->i_addr1) ? 1 : 0, (int)k->k_cipher);
-		wh->i_fc[1] &= ~IEEE80211_FC1_PROTECTED;
-		return 0;
-	}
-	m_copydata(m, 0, len, buf);
-	memmove(buf + hdrlen + IEEE80211_CCMP_HDRLEN, buf + hdrlen, len - hdrlen);
-	pn = ++k->k_tsc;
-	buf[hdrlen + 0] = pn;
-	buf[hdrlen + 1] = pn >> 8;
-	buf[hdrlen + 2] = 0;
-	buf[hdrlen + 3] = (k->k_id << 6) | IEEE80211_WEP_EXTIV;
-	buf[hdrlen + 4] = pn >> 16;
-	buf[hdrlen + 5] = pn >> 24;
-	buf[hdrlen + 6] = pn >> 32;
-	buf[hdrlen + 7] = pn >> 40;
-	memset(buf + len + IEEE80211_CCMP_HDRLEN, 0, IEEE80211_CCMP_MICLEN);
-	if (m_copyback(m, 0, len + IEEE80211_CCMP_HDRLEN + IEEE80211_CCMP_MICLEN, buf, M_DONTWAIT) != 0)
-		return ENOBUFS;
-	if (qwz_log_ratelimit(&pmfTx, 24, 64))
-		qwz_log("qwz: pmf: tx protected management frame subtype 0x%02x, %d -> %d bytes, packet number %llu\n",
-		    buf[0] & IEEE80211_FC0_SUBTYPE_MASK, len, M_PKTLEN(m), (unsigned long long)pn);
-	return 0;
-}
-
 int
 qwz_tx(struct qwz_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 {
+	struct ieee80211com *ic = &sc->sc_ic;
 	struct ieee80211_frame *wh;
 	struct qwz_vif *arvif = &sc->sc_vif;
 	uint8_t pdev_id = 0; /* TODO: derive pdev ID somehow? */
@@ -952,20 +570,10 @@ qwz_tx(struct qwz_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 
 	wh = mtod(m, struct ieee80211_frame *);
 	frame_type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
-#ifdef AIRPORT_WCL
-	/* Per access category data counters for macOS's link quality. */
-	if (frame_type == IEEE80211_FC0_TYPE_DATA &&
-	    !(wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_NODATA)) {
-		unsigned ac = ieee80211_has_qos(wh) ?
-		    ieee80211_wcl_ac(ieee80211_get_qos(wh) & IEEE80211_QOS_TID) : EDCA_AC_BE;
-		++sc->sc_ic.ic_wcl_tx_packets[ac];
-	}
-#endif
 
 #if NBPFILTER > 0
 	if (sc->sc_drvbpf != NULL) {
 		struct qwz_tx_radiotap_header *tap = &sc->sc_txtap;
-		struct ieee80211com *ic = &sc->sc_ic;
 		uint16_t chan_flags;
 
 		tap->wt_flags = 0;
@@ -998,17 +606,8 @@ qwz_tx(struct qwz_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	}
 #endif
 
-	if (frame_type == IEEE80211_FC0_TYPE_MGT) {
-		if (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) {
-			int error = qwz_mgmt_tx_protect(ni, m);
-
-			if (error) {
-				m_freem(m);
-				return error;
-			}
-		}
+	if (frame_type == IEEE80211_FC0_TYPE_MGT)
 		return qwz_mac_mgmt_tx_wmi(sc, arvif, pdev_id, ni, m);
-	}
 
 	return qwz_dp_tx(sc, arvif, pdev_id, ni, m);
 }
@@ -1083,16 +682,11 @@ qwz_watchdog(struct ifnet *ifp)
 
 	ifp->if_timer = 0;
 
-	if (sc->mon_coex || sc->mon_coex_probe)	/* K5 (L1-C13, C14): the coex cell's guard and the deaf-station probe; nothing runs here without a coex cell */
-		qwz_mon_coex_probe(sc);
-
 	if (sc->sc_tx_timer > 0) {
 		if (--sc->sc_tx_timer == 0) {
 			printf("%s: device timeout\n", sc->sc_dev.dv_xname);
-			if (!QWZ_CRASHED(sc)) {
-				qwz_log("qwz: runexit: init_task queued by qwz_watchdog (device timeout)\n");
+			if (!test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags))
 				task_add(systq, &sc->init_task);
-			}
 			ifp->if_oerrors++;
 			return;
 		}
@@ -1101,7 +695,6 @@ qwz_watchdog(struct ifnet *ifp)
 
 	ieee80211_watchdog(ifp);
 }
-
 
 int
 qwz_queue_setkey_cmd(struct ieee80211com *ic, struct ieee80211_node *ni,
@@ -1130,15 +723,11 @@ qwz_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
 {
 	struct qwz_softc *sc = (struct qwz_softc *)(ic->ic_softc);
 
-	/* macOS (WPA3/PMF): the group management key (BIP) stays in software, as in ath12k_mac_op_set_key. */
-	if (test_bit(ATH12K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags) ||
+	if (test_bit(ATH11K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags) ||
 	    k->k_cipher == IEEE80211_CIPHER_WEP40 ||
 	    k->k_cipher == IEEE80211_CIPHER_WEP104 ||
-	    k->k_cipher == IEEE80211_CIPHER_BIP) {
-		if (k->k_cipher == IEEE80211_CIPHER_BIP)
-			qwz_log("qwz: pmf: group management key (BIP) id %u is kept in software\n", (unsigned)k->k_id);
+	    k->k_cipher == IEEE80211_CIPHER_BIP)
 		return ieee80211_set_key(ic, ni, k);
-	}
 
 	return qwz_queue_setkey_cmd(ic, ni, k, QWZ_ADD_KEY);
 }
@@ -1149,7 +738,7 @@ qwz_delete_key(struct ieee80211com *ic, struct ieee80211_node *ni,
 {
 	struct qwz_softc *sc = (struct qwz_softc *)(ic->ic_softc);
 
-	if (test_bit(ATH12K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags) ||
+	if (test_bit(ATH11K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags) ||
 	    k->k_cipher == IEEE80211_CIPHER_WEP40 ||
 	    k->k_cipher == IEEE80211_CIPHER_WEP104 ||
 	    k->k_cipher == IEEE80211_CIPHER_BIP) {
@@ -1161,7 +750,7 @@ qwz_delete_key(struct ieee80211com *ic, struct ieee80211_node *ni,
 		/* Keys removed implicitly when firmware station is removed. */
 		return;
 	}
-
+	
 	/*
 	 * net80211 calls us with a NULL node when deleting group keys,
 	 * but firmware expects a MAC address in the command.
@@ -1192,7 +781,7 @@ qwz_wmi_install_key_cmd(struct qwz_softc *sc, struct qwz_vif *arvif,
 
 	reinit_completion(&ar->install_key_done);
 #endif
-	if (test_bit(ATH12K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags))
+	if (test_bit(ATH11K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags))
 		return 0;
 
 	if (delete_key) {
@@ -1227,7 +816,7 @@ qwz_wmi_install_key_cmd(struct qwz_softc *sc, struct qwz_vif *arvif,
 			return EOPNOTSUPP;
 		}
 #if 0
-		if (test_bit(ATH12K_FLAG_RAW_MODE, &ar->ab->dev_flags))
+		if (test_bit(ATH11K_FLAG_RAW_MODE, &ar->ab->dev_flags))
 			key->flags |= IEEE80211_KEY_FLAG_GENERATE_IV |
 				      IEEE80211_KEY_FLAG_RESERVE_TAILROOM;
 #endif
@@ -1265,6 +854,14 @@ qwz_dp_tx_get_encrypt_type(enum ieee80211_cipher cipher)
 		return HAL_ENCRYPT_TYPE_TKIP_MIC;
 	case IEEE80211_CIPHER_CCMP:
 		return HAL_ENCRYPT_TYPE_CCMP_128;
+#if 0
+	case WLAN_CIPHER_SUITE_CCMP_256:
+		return HAL_ENCRYPT_TYPE_CCMP_256;
+	case WLAN_CIPHER_SUITE_GCMP:
+		return HAL_ENCRYPT_TYPE_GCMP_128;
+	case WLAN_CIPHER_SUITE_GCMP_256:
+		return HAL_ENCRYPT_TYPE_AES_GCMP_256;
+#endif
 	default:
 		panic("unknown cipher 0x%x", cipher);
 	}
@@ -1276,8 +873,9 @@ qwz_add_sta_key(struct qwz_softc *sc, struct ieee80211_node *ni,
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct qwz_node *nq = (struct qwz_node *)ni;
-	struct ath12k_peer *peer;
+	struct ath11k_peer *peer;
 	struct qwz_vif *arvif = &sc->sc_vif;
+	uint8_t pdev_id = 0; /* TODO: derive pdev ID somehow? */
 	int ret = 0;
 	uint32_t flags = 0;
 	const int want_keymask = (QWZ_NODE_FLAG_HAVE_PAIRWISE_KEY |
@@ -1294,7 +892,7 @@ qwz_add_sta_key(struct qwz_softc *sc, struct ieee80211_node *ni,
 	qwz_peer_frags_flush(sc, peer);
 
 	if (k->k_flags & IEEE80211_KEY_GROUP) {
-		flags |= WMI_KEY_GROUP;
+		flags |= WMI_KEY_GROUP | WMI_KEY_TX_USAGE;
 		peer->sec_type_grp = qwz_dp_tx_get_encrypt_type(k->k_cipher);
 	} else {
 		flags |= WMI_KEY_PAIRWISE;
@@ -1308,12 +906,6 @@ qwz_add_sta_key(struct qwz_softc *sc, struct ieee80211_node *ni,
 		return ret;
 	}
 
-	if (QWZ_CRASHED(sc) ||
-	    (ic->ic_if.if_flags & IFF_RUNNING) == 0 ||
-	    ic->ic_state != IEEE80211_S_RUN ||
-	    sc->ns_nstate != IEEE80211_S_RUN)
-		return ESHUTDOWN;
-
 	ret = qwz_dp_peer_rx_pn_replay_config(sc, arvif, ni, k, 0);
 	if (ret) {
 		printf("%s: failed to offload PN replay detection %d\n",
@@ -1321,30 +913,20 @@ qwz_add_sta_key(struct qwz_softc *sc, struct ieee80211_node *ni,
 		return ret;
 	}
 
-	if (k->k_flags & IEEE80211_KEY_GROUP)
+	if (k->k_flags & IEEE80211_KEY_GROUP) {
+		ret = qwz_wmi_vdev_set_param_cmd(sc, arvif->vdev_id, pdev_id,
+		    WMI_VDEV_PARAM_DEF_KEYID, k->k_id);
+		if (ret) {
+			printf("%s: failed to set vdev %d def key ID %d: %d\n",
+			    sc->sc_dev.dv_xname, arvif->vdev_id, k->k_id, ret);
+		}
 		nq->flags |= QWZ_NODE_FLAG_HAVE_GROUP_KEY;
-	else
+	} else
 		nq->flags |= QWZ_NODE_FLAG_HAVE_PAIRWISE_KEY;
 
 	if ((nq->flags & want_keymask) == want_keymask) {
-		uint8_t pdev_id = 0; /* TODO: derive pdev ID somehow? */
-
-		/* 4-way handshake done; authorize the BSS peer now. */
-		sc->he160_strikes = 0;	/* macOS (160 MHz): this join, whatever its width, completed */
-		ret = qwz_wmi_set_peer_param(sc, ni->ni_macaddr, arvif->vdev_id,
-		    pdev_id, WMI_PEER_AUTHORIZE, 1);
-		if (ret) {
-			printf("%s: unable to authorize BSS peer: %d\n",
-			    sc->sc_dev.dv_xname, ret);
-			return ret;
-		}
-
-		if (QWZ_CRASHED(sc) ||
-		    (ic->ic_if.if_flags & IFF_RUNNING) == 0 ||
-		    ic->ic_state != IEEE80211_S_RUN ||
-		    sc->ns_nstate != IEEE80211_S_RUN)
-			return ESHUTDOWN;
-
+		DPRINTF("marking port %s valid\n",
+		    ether_sprintf(ni->ni_macaddr));
 		ni->ni_port_valid = 1;
 		ieee80211_set_link_state(ic, LINK_STATE_UP);
 	}
@@ -1356,7 +938,6 @@ int
 qwz_del_sta_key(struct qwz_softc *sc, struct ieee80211_node *ni,
     struct ieee80211_key *k)
 {
-	struct ieee80211com *ic = &sc->sc_ic;
 	struct qwz_node *nq = (struct qwz_node *)ni;
 	struct qwz_vif *arvif = &sc->sc_vif;
 	int ret = 0;
@@ -1367,12 +948,6 @@ qwz_del_sta_key(struct qwz_softc *sc, struct ieee80211_node *ni,
 		    sc->sc_dev.dv_xname, ret);
 		return ret;
 	}
-
-	if (QWZ_CRASHED(sc) ||
-	    (ic->ic_if.if_flags & IFF_RUNNING) == 0 ||
-	    ic->ic_state != IEEE80211_S_RUN ||
-	    sc->ns_nstate != IEEE80211_S_RUN)
-		return ESHUTDOWN;
 
 	ret = qwz_dp_peer_rx_pn_replay_config(sc, arvif, ni, k, 1);
 	if (ret) {
@@ -1394,34 +969,100 @@ qwz_setkey_task(void *arg)
 {
 	struct qwz_softc *sc = (struct qwz_softc *)(arg);
 	struct ieee80211com *ic = &sc->sc_ic;
-	struct qwz_setkey_task_arg a;
-	struct ieee80211_key k;
+	struct qwz_setkey_task_arg *a;
 	int err = 0, s = splnet();
 
 	while (sc->setkey_nkeys > 0) {
-		if (err || QWZ_CRASHED(sc))
+		if (err || test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags))
 			break;
-		a = sc->setkey_arg[sc->setkey_tail];
-		memset(&sc->setkey_arg[sc->setkey_tail], 0,
-		    sizeof(sc->setkey_arg[sc->setkey_tail]));
+		a = &sc->setkey_arg[sc->setkey_tail];
+		KASSERT(a->cmd == QWZ_ADD_KEY || a->cmd == QWZ_DEL_KEY);
+		if (ic->ic_state == IEEE80211_S_RUN) {
+			if (a->cmd == QWZ_ADD_KEY)
+				err = qwz_add_sta_key(sc, a->ni, a->k);
+			else
+				err = qwz_del_sta_key(sc, a->ni, a->k);
+		}
+		ieee80211_release_node(ic, a->ni);
+		a->ni = NULL;
+		a->k = NULL;
 		sc->setkey_tail = (sc->setkey_tail + 1) %
 		    nitems(sc->setkey_arg);
 		sc->setkey_nkeys--;
-		KASSERT(a.cmd == QWZ_ADD_KEY || a.cmd == QWZ_DEL_KEY);
-		if (ic->ic_state == IEEE80211_S_RUN &&
-		    sc->ns_nstate == IEEE80211_S_RUN) {
-			k = *a.k;
-			if (a.cmd == QWZ_ADD_KEY)
-				err = qwz_add_sta_key(sc, a.ni, &k);
-			else
-				err = qwz_del_sta_key(sc, a.ni, &k);
-			explicit_bzero(&k, sizeof(k));
-		}
-		ieee80211_release_node(ic, a.ni);
 	}
 
 	refcnt_rele_wake(&sc->task_refs);
 	splx(s);
+}
+
+void
+qwz_clear_hwkeys(struct qwz_softc *sc, struct ath11k_peer *peer)
+{
+	struct qwz_vif *arvif = &sc->sc_vif;
+	uint8_t pdev_id = 0; /* TODO: derive pdev ID somehow? */
+	struct wmi_vdev_install_key_arg arg =  {
+		.vdev_id = arvif->vdev_id,
+		.key_len = 0,
+		.key_data = NULL,
+		.key_cipher = WMI_CIPHER_NONE,
+		.key_flags = 0,
+	};
+	int k_id = 0, ret;
+
+	arg.macaddr = peer->addr;
+
+	for (k_id = 0; k_id <= WMI_MAX_KEY_INDEX; k_id++) {
+		arg.key_idx = k_id;
+
+		sc->install_key_done = 0;
+		ret = qwz_wmi_vdev_install_key(sc, &arg, pdev_id);
+		if (ret) {
+			printf("%s: delete key %d failed: error %d\n",
+			    sc->sc_dev.dv_xname, k_id, ret);
+			continue;
+		}
+
+		while (!sc->install_key_done) {
+			ret = tsleep_nsec(&sc->install_key_done, 0,
+			    "qwzinstkey", SEC_TO_NSEC(1));
+			if (ret) {
+				printf("%s: delete key %d timeout\n",
+				    sc->sc_dev.dv_xname, k_id);
+			}
+		}
+	}
+}
+
+void
+qwz_clear_pn_replay_config(struct qwz_softc *sc, struct ath11k_peer *peer)
+{
+	struct ath11k_hal_reo_cmd cmd = {0};
+	struct dp_rx_tid *rx_tid;
+	uint8_t tid;
+	int ret = 0;
+
+	cmd.flag |= HAL_REO_CMD_FLG_NEED_STATUS;
+	cmd.upd0 |= HAL_REO_CMD_UPD0_PN |
+		    HAL_REO_CMD_UPD0_PN_SIZE |
+		    HAL_REO_CMD_UPD0_PN_VALID |
+		    HAL_REO_CMD_UPD0_PN_CHECK |
+		    HAL_REO_CMD_UPD0_SVLD;
+
+	for (tid = 0; tid < IEEE80211_NUM_TID; tid++) {
+		rx_tid = &peer->rx_tid[tid];
+		if (!rx_tid->active)
+			continue;
+		cmd.addr_lo = rx_tid->paddr & 0xffffffff;
+		cmd.addr_hi = (rx_tid->paddr >> 32);
+		ret = qwz_dp_tx_send_reo_cmd(sc, rx_tid,
+		    HAL_REO_CMD_UPDATE_RX_QUEUE, &cmd, NULL);
+		if (ret) {
+			printf("%s: failed to configure rx tid %d queue "
+			    "for pn replay detection %d\n",
+			    sc->sc_dev.dv_xname, tid, ret);
+			break;
+		}
+	}
 }
 
 void
@@ -1442,265 +1083,14 @@ qwz_setkey_clear(struct qwz_softc *sc)
 	sc->setkey_cur = sc->setkey_tail = sc->setkey_nkeys = 0;
 }
 
-/*
- * RX observation: the smoothed BSS RSSI macOS is told, and the passive AWDL
- * receive probe. Both only read frames on their way to net80211; neither
- * drops, modifies or consumes anything.
- */
-#define QWZ_MACFMT	"%02x:%02x:%02x:%02x:%02x:%02x"
-#define QWZ_MACARG(a)	(a)[0], (a)[1], (a)[2], (a)[3], (a)[4], (a)[5]
-
-/*
- * Smoothed RSSI of the associated BSS. ni_rssi stays the raw last-frame value
- * net80211 has always used (roaming and background-scan decisions read it);
- * this is a separate exponential moving average for what macOS reports
- * (getRSSI, the LQM snapshot, the associated BSS's scan entry; see
- * ItlQwz::getBSSRssi):
- *
- *	avg += (sample - avg) / 8
- *
- * kept in 1/16 dBm, so a difference of a few dB still moves the average
- * instead of truncating to zero. Only frames the associated AP transmitted
- * count (beacons and other management frames: qwz_mgmt_rx_event; data frames:
- * qwz_dp_rx_deliver_msdu), at most one sample every 50 ms so that a burst of
- * A-MPDU subframes does not outweigh the quiet periods. The first sample of
- * an association seeds the average, and qwz_newstate_task resets it whenever
- * the state enters or leaves RUN. TX-ACK RSSI is not a sample.
- */
-#define QWZ_BSS_RSSI_MIN_GAP_NS	(50ULL * 1000000ULL)
-
-static void
-qwz_bss_rssi_reset(struct qwz_softc *sc)
-{
-	sc->sc_bss_rssi_valid = 0;
-	sc->sc_bss_rssi_nsamples = 0;
-}
-
-static void
-qwz_bss_rssi_sample(struct qwz_softc *sc, const uint8_t *ta, int rssi_dbm)
-{
-	struct ieee80211com *ic = &sc->sc_ic;
-	static unsigned int seed_log;
-	uint64_t now;
-	int x;
-
-	if (ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL ||
-	    !IEEE80211_ADDR_EQ(ta, ic->ic_bss->ni_bssid))
-		return;
-	/* A dBm value is negative: 0 means "no RSSI", anything above is garbage. */
-	if (rssi_dbm >= 0 || rssi_dbm < -127)
-		return;
-	x = rssi_dbm * 16;
-	now = getnsecuptime();
-	if (!sc->sc_bss_rssi_valid ||
-	    !IEEE80211_ADDR_EQ(sc->sc_bss_rssi_bssid, ic->ic_bss->ni_bssid)) {
-		IEEE80211_ADDR_COPY(sc->sc_bss_rssi_bssid, ic->ic_bss->ni_bssid);
-		sc->sc_bss_rssi_fx = x;
-		sc->sc_bss_rssi_nsamples = 0;
-		sc->sc_bss_rssi_valid = 1;
-		if (qwz_log_ratelimit(&seed_log, 16, 64))
-			qwz_log("qwz: rssi ema seeded bssid " QWZ_MACFMT
-			    " rssi %d dBm (seed #%u)\n",
-			    QWZ_MACARG(ic->ic_bss->ni_bssid), rssi_dbm, seed_log);
-	} else if (now - sc->sc_bss_rssi_ns >= QWZ_BSS_RSSI_MIN_GAP_NS)
-		sc->sc_bss_rssi_fx += (x - sc->sc_bss_rssi_fx) / 8;
-	else
-		return;
-	sc->sc_bss_rssi_ns = now;
-	sc->sc_bss_rssi_nsamples++;
-}
-
-/* The AWDL BSSID: Apple's fixed, locally defined BSSID for every AWDL peer. */
-static const uint8_t qwz_awdl_bssid[IEEE80211_ADDR_LEN] =
-    { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
-
-/* awdl0's side of the data path, defined with the AWDL tests below. */
-static int qwz_awdl_is_our_addr(struct qwz_softc *, const uint8_t *);
-static int qwz_awdl_is_peer(struct qwz_softc *, const uint8_t *);
-static void qwz_awdl_rx_err_note(struct qwz_softc *, struct qwz_rx_msdu *);
-static void qwz_awdl_tx_done_note(struct qwz_softc *, struct qwz_tx_data *,
-    struct hal_tx_status *);
-
-/*
- * Once a minute: the probe's totals and the RSSI views, in one ring line. Zero
- * AWDL counters next to non-zero "seen" counters mean the probe ran and the
- * firmware delivered nothing AWDL to the host.
- */
-static void
-qwz_rx_probe_summary(struct qwz_softc *sc)
-{
-	struct ieee80211com *ic = &sc->sc_ic;
-	uint64_t now = getnsecuptime();
-	int raw = 0;
-
-	if (sc->sc_probe_summary_ns == 0) {
-		sc->sc_probe_summary_ns = now;
-		return;
-	}
-	if (now - sc->sc_probe_summary_ns < 60ULL * 1000000000ULL)
-		return;
-	sc->sc_probe_summary_ns = now;
-	if (ic->ic_bss != NULL)
-		raw = (int8_t)ic->ic_bss->ni_rssi;
-	qwz_log("qwz: rx-probe summary: mgmt_seen %u data_seen %u awdl_action %u "
-	    "awdl_mgmt_a3 %u awdl_data_a3 %u | rssi ema %d (n %u, valid %d) "
-	    "raw_ni %d last_rx %d last_tx_ack %d\n",
-	    sc->sc_probe_mgmt_seen, sc->sc_probe_data_seen,
-	    sc->sc_awdl_mgmt_action, sc->sc_awdl_mgmt_bssid,
-	    sc->sc_awdl_data_bssid,
-	    sc->sc_bss_rssi_valid ? (sc->sc_bss_rssi_fx >= 0 ?
-	    (sc->sc_bss_rssi_fx + 8) / 16 : -((-sc->sc_bss_rssi_fx + 8) / 16)) : 0,
-	    sc->sc_bss_rssi_nsamples, sc->sc_bss_rssi_valid, raw,
-	    sc->sc_rx_rssi, sc->sc_tx_ack_rssi);
-}
-
-/*
- * A management frame about to go to net80211: count Apple vendor-specific
- * action frames (category 127, OUI 00:17:f2: AWDL) and management frames whose
- * A3 is the AWDL BSSID, and feed the smoothed RSSI when the AP sent it.
- */
-static void
-qwz_rx_observe_mgmt(struct qwz_softc *sc, struct mbuf *m, int rssi,
-    uint32_t freq, uint32_t chan, uint32_t rate)
-{
-	const struct ieee80211_frame *wh = mtod(m, const struct ieee80211_frame *);
-	const uint8_t *f = (const uint8_t *)wh;
-	size_t len = (size_t)M_LEN(m);
-	int action, a3, subtype;
-
-	if (len < sizeof(*wh) ||
-	    (wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_MGT)
-		return;
-	sc->sc_probe_mgmt_seen++;
-	qwz_bss_rssi_sample(sc, wh->i_addr2, rssi);
-
-	subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
-	action = (subtype == IEEE80211_FC0_SUBTYPE_ACTION ||
-	    subtype == IEEE80211_FC0_SUBTYPE_ACTION_NOACK) &&
-	    len >= sizeof(*wh) + 4 && f[24] == IEEE80211_CATEG_VENDOR &&
-	    f[25] == 0x00 && f[26] == 0x17 && f[27] == 0xf2;
-	a3 = IEEE80211_ADDR_EQ(wh->i_addr3, qwz_awdl_bssid);
-	if (!action && !a3)		/* M0 (C23): what the data-stall detector reads: AWDL frames do not show that the infra firmware is alive */
-		sc->sc_stall_mgmt_seen++;
-	if (sc->sc_ic.ic_bss == NULL ||
-	    !IEEE80211_ADDR_EQ(wh->i_addr2, sc->sc_ic.ic_bss->ni_bssid)) {
-		/* Not from our AP: what a promiscuous listen changes, AWDL or not. */
-		if (subtype == IEEE80211_FC0_SUBTYPE_BEACON ||
-		    subtype == IEEE80211_FC0_SUBTYPE_PROBE_RESP)
-			sc->sc_probe_foreign_bcn++;
-		else
-			sc->sc_probe_foreign_other++;
-	}
-	if (action)
-		sc->sc_awdl_mgmt_action++;
-	if (a3)
-		sc->sc_awdl_mgmt_bssid++;
-	if (action && sc->sc_awdl_listening)	/* M2a (WP3, I3): the receive split, the peer table and the slot tag; counters and ring lines only, while the listen vdev is joined */
-		qwz_awdlx_rx_mgmt(f, len, rssi, qwz_awdl_is_our_addr(sc, wh->i_addr1));
-	/* OUI type 8 = AWDL: to awdl0's AWDL engine, as Broadcom's handleActionFrame_rx. */
-	if (action && sc->sc_awdl_rx != NULL && len >= sizeof(*wh) + 8 &&
-	    f[28] == 0x08)
-		sc->sc_awdl_rx(sc->sc_awdl_rx_arg, f, len, rssi, freq, chan, rate);
-	if (action && sc->sc_awdltest_capture && len >= 40 &&
-	    len <= sizeof(sc->sc_awdltest_tmpl) && f[28] == 0x08 && f[30] == 0x00) {
-		/* debug.qwz.awdltest=5: a peer's synchronization frame (PSF) as the TX template. */
-		memcpy(sc->sc_awdltest_tmpl, f, len);
-		sc->sc_awdltest_tmpl_len = (uint16_t)len;
-		sc->sc_awdltest_capture = 0;
-	}
-	if ((action || a3) &&
-	    qwz_log_ratelimit(&sc->sc_awdl_log_mgmt, 24, 64)) {
-		/* After the OUI: OUI type (8 = AWDL), version, subtype (0 PSF, 3 MIF). */
-		int have = len >= sizeof(*wh) + 7;
-
-		qwz_log("qwz: awdl-probe mgmt #%u ta " QWZ_MACFMT " a1 " QWZ_MACFMT
-		    " a3 " QWZ_MACFMT " rssi %d freq %u ch %u fc %02x%02x %s "
-		    "oui_type %02x version %02x subtype %02x | totals action %u "
-		    "mgmt_a3 %u data_a3 %u\n",
-		    sc->sc_awdl_log_mgmt, QWZ_MACARG(wh->i_addr2),
-		    QWZ_MACARG(wh->i_addr1), QWZ_MACARG(wh->i_addr3), rssi,
-		    freq, chan, wh->i_fc[0], wh->i_fc[1],
-		    action ? "awdl-action" : "awdl-bssid",
-		    have ? f[28] : 0xff, have ? f[29] : 0xff, have ? f[30] : 0xff,
-		    sc->sc_awdl_mgmt_action, sc->sc_awdl_mgmt_bssid,
-		    sc->sc_awdl_data_bssid);
-	}
-	qwz_rx_probe_summary(sc);
-}
-
-/*
- * A data MSDU about to go to net80211 (native-wifi decap: the 802.11 header is
- * the hardware's). Counts frames whose A3 is the AWDL BSSID, and feeds the
- * smoothed RSSI for frames the AP sent us (From DS, A2 = BSSID) whose RX
- * descriptor carried a fresh RSSI rather than the carried-over last value.
- */
-static void
-qwz_rx_observe_data(struct qwz_softc *sc, struct qwz_rx_msdu *msdu)
-{
-	const struct ieee80211_frame *wh;
-	int fresh = sc->sc_rx_rssi_fresh;
-
-	sc->sc_rx_rssi_fresh = 0;
-	if (msdu->m == NULL || (size_t)M_LEN(msdu->m) < sizeof(*wh))
-		return;
-	wh = mtod(msdu->m, const struct ieee80211_frame *);
-	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_DATA)
-		return;
-	sc->sc_probe_data_seen++;
-	if (!IEEE80211_ADDR_EQ(wh->i_addr3, qwz_awdl_bssid))	/* M0 (C23): an AWDL data MSDU does not show that the infra data path works */
-		sc->sc_stall_data_seen++;
-	if (fresh && !qwz_rssisrc && (wh->i_fc[1] & IEEE80211_FC1_DIR_MASK) ==	/* K3 (S4): rssisrc 1 = beacons and other management frames only */
-	    IEEE80211_FC1_DIR_FROMDS)
-		qwz_bss_rssi_sample(sc, wh->i_addr2, msdu->rxi.rxi_rssi);
-	if (IEEE80211_ADDR_EQ(wh->i_addr3, qwz_awdl_bssid)) {
-		sc->sc_awdl_data_bssid++;
-		if (qwz_log_ratelimit(&sc->sc_awdl_log_data, 24, 64))
-			qwz_log("qwz: awdl-probe data #%u ta " QWZ_MACFMT " a1 "
-			    QWZ_MACFMT " a3 " QWZ_MACFMT " rssi %d ch %d fc "
-			    "%02x%02x | totals action %u mgmt_a3 %u data_a3 %u\n",
-			    sc->sc_awdl_log_data, QWZ_MACARG(wh->i_addr2),
-			    QWZ_MACARG(wh->i_addr1), QWZ_MACARG(wh->i_addr3),
-			    msdu->rxi.rxi_rssi, msdu->rxi.rxi_chan,
-			    wh->i_fc[0], wh->i_fc[1], sc->sc_awdl_mgmt_action,
-			    sc->sc_awdl_mgmt_bssid, sc->sc_awdl_data_bssid);
-	}
-}
-
-/*
- * M0 (C28): who ended the association. net80211 passes the cause in the arg
- * of the state change: 0xc0 deauthentication received, 0xa0 disassociation
- * received, -1 local (leave, timer, probe failure). Logged once, where the
- * state change reaches the driver, with the RUN duration (sc_runup_ns is set
- * when the state task reaches RUN and cleared here). Log-only.
- */
-static void
-qwz_runexit_note(struct qwz_softc *sc, int nstate, int arg)
-{
-	struct ieee80211com *ic = &sc->sc_ic;
-
-	qwz_log("qwz: runexit: RUN -> %s requested (arg 0x%x: %s) after %llu ms in RUN; deauth reason %u; bss " QWZ_MACFMT
-	    " rssi %d; dead %d; fwev %u; awdl listening %d quiesce %d probe %d; txmgmt q %d; tcl0 q %d\n",
-	    ieee80211_state_name[nstate], arg & 0xff,
-	    arg == IEEE80211_FC0_SUBTYPE_DEAUTH ? "deauth received" : arg == IEEE80211_FC0_SUBTYPE_DISASSOC ? "disassoc received" :
-	    arg == -1 ? "local" : "other",
-	    sc->sc_runup_ns ? (unsigned long long)((getnsecuptime() - sc->sc_runup_ns) / 1000000ULL) : 0ULL, ic->ic_deauth_reason,
-	    QWZ_MACARG(ic->ic_bss ? ic->ic_bss->ni_bssid : (const uint8_t *)"\0\0\0\0\0\0"), ic->ic_bss ? (int8_t)ic->ic_bss->ni_rssi : 0,
-	    qwz_is_dead(sc), sc->sc_fw_rx_events, sc->sc_awdl_listening, sc->sc_awdl_quiesce, qwz_awdlprobe,
-	    sc->sc_vif.txmgmt.queued, sc->dp.tx_ring[0].queued);
-	sc->sc_runup_ns = 0;
-}
-
 int
 qwz_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 {
 	struct ifnet *ifp = &ic->ic_if;
 	struct qwz_softc *sc = (struct qwz_softc *)(ifp->if_softc);
 
-	if (ic->ic_state == IEEE80211_S_RUN && nstate != IEEE80211_S_RUN)
-		qwz_runexit_note(sc, nstate, arg);
-
 	/* We may get triggered by received frames during qwz_stop(). */
-	if (QWZ_CRASHED(sc) ||
+	if (test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags) ||
 	    !(ifp->if_flags & IFF_RUNNING))
 		return 0;
 
@@ -1717,19 +1107,15 @@ qwz_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 		qwz_del_task(sc, systq, &sc->ba_task);
 		qwz_del_task(sc, systq, &sc->setkey_task);
 		qwz_setkey_clear(sc);
-#if 0
+
+		qwz_del_task(sc, systq, &sc->bgscan_task);
 		qwz_del_task(sc, systq, &sc->bgscan_done_task);
-#endif
+		qwz_del_task(sc, systq, &sc->set_cc_task);
 	}
 
 	sc->ns_nstate = nstate;
 	sc->ns_arg = arg;
 
-	if (nstate == IEEE80211_S_AUTH)	/* a join attempt starts (a scan loop never gets here): its 'join:' lines get a fresh budget */
-		qwz_join_log_restart();
-	if (QWZ_JOINLOG(0))
-		qwz_log("qwz: join: newstate %d -> %d (arg %d), scan state %d, vdev0 started %d up %d\n",
-		    ic->ic_state, nstate, arg, sc->scan.state, sc->sc_vif.is_started, sc->sc_vif.is_up);
 	qwz_add_task(sc, sc->sc_nswq, &sc->newstate_task);
 
 	return 0;
@@ -1745,68 +1131,20 @@ qwz_newstate_task(void *arg)
 	enum ieee80211_state ostate = ic->ic_state;
 	int err = 0, s = splnet();
 
-	if (QWZ_CRASHED(sc)) {
+	if (test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags)) {
 		/* qwz_stop() is waiting for us. */
 		refcnt_rele_wake(&sc->task_refs);
 		splx(s);
 		return;
 	}
 
-	/*
-	 * K5 (L1-C2): a coex cell is being started beside the station (qwz_mon_start holds mon_coex_setup): vdev_setup_done is one softc flag shared with
-	 * the station's own vdev start/stop, so this task waits, for at most 2 s in 10 ms steps, until the cell's vdev is up. Only ever set with
-	 * debug.qwz.moncoex 1; at 0 the field stays 0 and the loop is not entered.
-	 */
-	if (sc->mon_coex_setup) {
-		int coexn = 0;
-
-		while (sc->mon_coex_setup && ++coexn < 200 && !QWZ_CRASHED(sc))
-			tsleep_nsec(&sc->mon_coex_setup, 0, "qwzcoex", MSEC_TO_NSEC(10));
-		nstate = sc->ns_nstate;	/* both may have moved while this task slept */
-		ostate = ic->ic_state;
-		if (QWZ_CRASHED(sc)) {
-			refcnt_rele_wake(&sc->task_refs);
-			splx(s);
-			return;
-		}
-	}
-
-	/*
-	 * K5 (L1-C13): the station leaves RUN while a coex cell runs: stop the cell before any of the vdev work below (qwz_mon_coex_halt: bounded, falls
-	 * back to a host-only end). Not counted in task_refs. Only reachable with a coex cell, so K4 never enters it.
-	 */
-	if (ostate == IEEE80211_S_RUN && nstate != IEEE80211_S_RUN && qwz_mon_coex_running(sc)) {
-		qwz_mon_coex_halt(sc);
-		nstate = sc->ns_nstate;	/* both may have moved while the halt slept */
-		ostate = ic->ic_state;
-		if (QWZ_CRASHED(sc)) {
-			refcnt_rele_wake(&sc->task_refs);
-			splx(s);
-			return;
-		}
-	}
-
-	/* A new association starts a new smoothed-RSSI average. */
-	if (nstate != ostate &&
-	    (nstate == IEEE80211_S_RUN || ostate == IEEE80211_S_RUN))
-		qwz_bss_rssi_reset(sc);
-
 	if (ostate == IEEE80211_S_SCAN) {
 		if (nstate == ostate) {
-			if (sc->scan.state != ATH12K_SCAN_IDLE) {
+			if (sc->scan.state != ATH11K_SCAN_IDLE) {
 				refcnt_rele_wake(&sc->task_refs);
 				splx(s);
 				return;
 			}
-#ifdef AIRPORT_WCL
-			/* JR (f2v): idle in SCAN with nothing asked by macOS: a second request to be in SCAN (the AP's deauthentication and macOS's own
-			 * disassociate arrive together) starts no sweep either. beginWCLScan and startWCLJoin clear ic_wcl_scan_idle before they ask. */
-			if (qwz_joinidle != 0 && ic->ic_wcl_scan_idle && !ic->ic_wcl_scan_requested && !ic->ic_wcl_join_requested) {
-				refcnt_rele_wake(&sc->task_refs);
-				splx(s);
-				return;
-			}
-#endif
 			/* Firmware is no longer scanning. Do another scan. */
 			goto next_scan;
 		}
@@ -1815,6 +1153,23 @@ qwz_newstate_task(void *arg)
 	if (nstate <= ostate) {
 		switch (ostate) {
 		case IEEE80211_S_RUN:
+			if (sc->sc_flags & QWZ_FLAG_ROAMING) {
+				/*
+				 * Previous association state has already
+				 * been torn down. Don't try do to it again.
+				 */
+				sc->sc_flags &= ~QWZ_FLAG_ROAMING;
+				break;
+			}
+
+			if (ic->ic_opmode == IEEE80211_M_STA &&
+			    (ifp->if_flags & IFF_RUNNING) &&
+			    (ic->ic_bss->ni_flags & IEEE80211_NODE_MFP) &&
+			    ic->ic_bss->ni_port_valid &&
+			    (nstate != IEEE80211_S_AUTH ||
+			     sc->ns_arg != IEEE80211_FC0_SUBTYPE_DEAUTH))
+				qwz_mfp_leave(sc);
+
 			err = qwz_run_stop(sc);
 			if (err)
 				goto out;
@@ -1828,7 +1183,7 @@ qwz_newstate_task(void *arg)
 			}
 			/* FALLTHROUGH */
 		case IEEE80211_S_SCAN:
-			if (sc->scan.state == ATH12K_SCAN_RUNNING)
+			if (sc->scan.state == ATH11K_SCAN_RUNNING)
 				qwz_scan_abort(sc);
 			if (nstate == IEEE80211_S_SCAN)
 				ieee80211_free_allnodes(ic, 0);
@@ -1838,7 +1193,7 @@ qwz_newstate_task(void *arg)
 		}
 
 		/* Die now if qwz_stop() was called while we were sleeping. */
-		if (QWZ_CRASHED(sc)) {
+		if (test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags)) {
 			refcnt_rele_wake(&sc->task_refs);
 			splx(s);
 			return;
@@ -1850,38 +1205,16 @@ qwz_newstate_task(void *arg)
 		break;
 
 	case IEEE80211_S_SCAN:
-		/*
-		 * JR (f2v), debug.qwz.joinidle. macOS asks for every scan and names what it joins (ieee80211_end_scan relies on the same and idles after a
-		 * sweep). Leaving a BSS with neither asked used to start a sweep of every channel here: 39 channels, 4.8 s, and the node table had just
-		 * been emptied. The join macOS sent 0.2 s after an iPhone hotspot's deauthentication waited behind that sweep (f2u hardware, 591.2 to
-		 * 596.0 s). Now the stack goes straight to the state that sweep ends in: SCAN, idle, waiting for beginWCLScan or startWCLJoin, which
-		 * both restart it from there.
-		 */
-#ifdef AIRPORT_WCL
-		if (qwz_joinidle != 0 && ostate > IEEE80211_S_SCAN && !ic->ic_wcl_scan_requested && !ic->ic_wcl_join_requested) {
-			ieee80211_reset_scan(ifp);
-			ic->ic_wcl_scan_idle = true;
-			qwz_log("qwz: join: left the BSS with no scan or join asked: no sweep, waiting for the next request\n");
-			goto scan_entered;
-		}
-#endif
 next_scan:
-		err = qwz_scan(sc);
+		err = qwz_scan(sc, 0);
 		if (err)
 			break;
-scan_entered:
 		if (ifp->if_flags & IFF_DEBUG)
 			printf("%s: %s -> %s\n", ifp->if_xname,
 			    ieee80211_state_name[ic->ic_state],
 			    ieee80211_state_name[IEEE80211_S_SCAN]);
-#if 0
-		if ((sc->sc_flags & QWZ_FLAG_BGSCAN) == 0) {
-#endif
-			ieee80211_set_link_state(ic, LINK_STATE_DOWN);
-			ieee80211_node_cleanup(ic, ic->ic_bss);
-#if 0
-		}
-#endif
+		ieee80211_set_link_state(ic, LINK_STATE_DOWN);
+		ieee80211_node_cleanup(ic, ic->ic_bss);
 		ic->ic_state = IEEE80211_S_SCAN;
 		refcnt_rele_wake(&sc->task_refs);
 		splx(s);
@@ -1900,18 +1233,14 @@ scan_entered:
 		break;
 	}
 out:
-	if (!QWZ_CRASHED(sc) &&
+	if (!test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags) &&
 	    (ifp->if_flags & IFF_RUNNING)) {
-		if (err) {
-			qwz_log("qwz: runexit: state task %s -> %s failed (%d): init_task queued\n", ieee80211_state_name[ostate],
-			    ieee80211_state_name[nstate], err);
+		if (err)
 			task_add(systq, &sc->init_task);
-		} else {
-			if (nstate == IEEE80211_S_RUN)
-				sc->sc_runup_ns = getnsecuptime();
+		else
 			sc->sc_newstate(ic, nstate, sc->ns_arg);
-		}
-	}
+	} else if (err == 0)
+		sc->sc_newstate(ic, nstate, sc->ns_arg);
 	refcnt_rele_wake(&sc->task_refs);
 	splx(s);
 }
@@ -1923,8 +1252,8 @@ struct cfdriver qwz_cd = {
 #endif
 
 void
-qwz_wmi_init_wcn7850(struct qwz_softc *sc,
-    struct wmi_resource_config_arg *config)
+qwz_init_wmi_config_qca6390(struct qwz_softc *sc,
+    struct target_resource_config *config)
 {
 	config->num_vdevs = 4;
 	config->num_peers = 16;
@@ -1958,7 +1287,7 @@ qwz_wmi_init_wcn7850(struct qwz_softc *sc,
 	config->beacon_tx_offload_max_vdev = 2;
 	config->rx_batchmode = TARGET_RX_BATCHMODE;
 
-	config->peer_map_unmap_version = 0x1;
+	config->peer_map_unmap_v2_support = 0;
 	config->use_pdev_id = 1;
 	config->max_frag_entries = 0xa;
 	config->num_tdls_vdevs = 0x1;
@@ -1967,32 +1296,32 @@ qwz_wmi_init_wcn7850(struct qwz_softc *sc,
 	config->num_multicast_filter_entries = 0x20;
 	config->num_wow_filters = 0x16;
 	config->num_keep_alive_pattern = 0;
-
-	if (isset(sc->wmi.svc_map, WMI_TLV_SERVICE_PEER_METADATA_V1A_V1B_SUPPORT))
-		config->peer_metadata_ver = ATH12K_PEER_METADATA_V1A;
-	else
-		config->peer_metadata_ver = sc->dp.peer_metadata_ver;
+	config->flag1 |= WMI_RSRC_CFG_FLAG1_BSS_CHANNEL_INFO_64;
 }
 
 void
-qwz_hal_reo_hw_setup(struct qwz_softc *sc, uint32_t ring_hash_map)
+qwz_hw_ipq8074_reo_setup(struct qwz_softc *sc)
 {
 	uint32_t reo_base = HAL_SEQ_WCSS_UMAC_REO_REG;
 	uint32_t val;
+	/* Each hash entry uses three bits to map to a particular ring. */
+	uint32_t ring_hash_map = HAL_HASH_ROUTING_RING_SW1 << 0 |
+	    HAL_HASH_ROUTING_RING_SW2 << 3 |
+	    HAL_HASH_ROUTING_RING_SW3 << 6 |
+	    HAL_HASH_ROUTING_RING_SW4 << 9 |
+	    HAL_HASH_ROUTING_RING_SW1 << 12 |
+	    HAL_HASH_ROUTING_RING_SW2 << 15 |
+	    HAL_HASH_ROUTING_RING_SW3 << 18 |
+	    HAL_HASH_ROUTING_RING_SW4 << 21;
 
 	val = sc->ops.read32(sc, reo_base + HAL_REO1_GEN_ENABLE);
-	val |= FIELD_PREP(HAL_REO1_GEN_ENABLE_AGING_LIST_ENABLE, 1) |
+
+	val &= ~HAL_REO1_GEN_ENABLE_FRAG_DST_RING;
+	val |= FIELD_PREP(HAL_REO1_GEN_ENABLE_FRAG_DST_RING,
+	    HAL_SRNG_RING_ID_REO2SW1) |
+	    FIELD_PREP(HAL_REO1_GEN_ENABLE_AGING_LIST_ENABLE, 1) |
 	    FIELD_PREP(HAL_REO1_GEN_ENABLE_AGING_FLUSH_ENABLE, 1);
 	sc->ops.write32(sc, reo_base + HAL_REO1_GEN_ENABLE, val);
-
-	val = sc->ops.read32(sc, reo_base + HAL_REO1_MISC_CTRL_ADDR(sc));
-	val &= ~HAL_REO1_MISC_CTL_FRAG_DST_RING;
-	val &= ~HAL_REO1_MISC_CTL_BAR_DST_RING;
-	val |= FIELD_PREP(HAL_REO1_MISC_CTL_FRAG_DST_RING,
-	    HAL_SRNG_RING_ID_REO2SW0);
-	val |= FIELD_PREP(HAL_REO1_MISC_CTL_BAR_DST_RING,
-	    HAL_SRNG_RING_ID_REO2SW0);
-	sc->ops.write32(sc, reo_base + HAL_REO1_MISC_CTRL_ADDR(sc), val);
 
 	sc->ops.write32(sc, reo_base + HAL_REO1_AGING_THRESH_IX_0(sc),
 	    HAL_DEFAULT_REO_TIMEOUT_USEC);
@@ -2001,7 +1330,112 @@ qwz_hal_reo_hw_setup(struct qwz_softc *sc, uint32_t ring_hash_map)
 	sc->ops.write32(sc, reo_base + HAL_REO1_AGING_THRESH_IX_2(sc),
 	    HAL_DEFAULT_REO_TIMEOUT_USEC);
 	sc->ops.write32(sc, reo_base + HAL_REO1_AGING_THRESH_IX_3(sc),
-	    ATH12K_HAL_DEFAULT_BE_BK_VI_REO_TIMEOUT_USEC);
+	    HAL_DEFAULT_REO_TIMEOUT_USEC);
+
+	sc->ops.write32(sc, reo_base + HAL_REO1_DEST_RING_CTRL_IX_0,
+	    FIELD_PREP(HAL_REO_DEST_RING_CTRL_HASH_RING_MAP, ring_hash_map));
+	sc->ops.write32(sc, reo_base + HAL_REO1_DEST_RING_CTRL_IX_1,
+	    FIELD_PREP(HAL_REO_DEST_RING_CTRL_HASH_RING_MAP, ring_hash_map));
+	sc->ops.write32(sc, reo_base + HAL_REO1_DEST_RING_CTRL_IX_2,
+	    FIELD_PREP(HAL_REO_DEST_RING_CTRL_HASH_RING_MAP, ring_hash_map));
+	sc->ops.write32(sc, reo_base + HAL_REO1_DEST_RING_CTRL_IX_3,
+	    FIELD_PREP(HAL_REO_DEST_RING_CTRL_HASH_RING_MAP, ring_hash_map));
+}
+
+void
+qwz_init_wmi_config_ipq8074(struct qwz_softc *sc,
+    struct target_resource_config *config)
+{
+	config->num_vdevs = sc->num_radios * TARGET_NUM_VDEVS(sc);
+
+	if (sc->num_radios == 2) {
+		config->num_peers = TARGET_NUM_PEERS(sc, DBS);
+		config->num_tids = TARGET_NUM_TIDS(sc, DBS);
+	} else if (sc->num_radios == 3) {
+		config->num_peers = TARGET_NUM_PEERS(sc, DBS_SBS);
+		config->num_tids = TARGET_NUM_TIDS(sc, DBS_SBS);
+	} else {
+		/* Control should not reach here */
+		config->num_peers = TARGET_NUM_PEERS(sc, SINGLE);
+		config->num_tids = TARGET_NUM_TIDS(sc, SINGLE);
+	}
+	config->num_offload_peers = TARGET_NUM_OFFLD_PEERS;
+	config->num_offload_reorder_buffs = TARGET_NUM_OFFLD_REORDER_BUFFS;
+	config->num_peer_keys = TARGET_NUM_PEER_KEYS;
+	config->ast_skid_limit = TARGET_AST_SKID_LIMIT;
+	config->tx_chain_mask = (1 << sc->target_caps.num_rf_chains) - 1;
+	config->rx_chain_mask = (1 << sc->target_caps.num_rf_chains) - 1;
+	config->rx_timeout_pri[0] = TARGET_RX_TIMEOUT_LO_PRI;
+	config->rx_timeout_pri[1] = TARGET_RX_TIMEOUT_LO_PRI;
+	config->rx_timeout_pri[2] = TARGET_RX_TIMEOUT_LO_PRI;
+	config->rx_timeout_pri[3] = TARGET_RX_TIMEOUT_HI_PRI;
+
+	if (test_bit(ATH11K_FLAG_RAW_MODE, sc->sc_flags))
+		config->rx_decap_mode = TARGET_DECAP_MODE_RAW;
+	else
+		config->rx_decap_mode = TARGET_DECAP_MODE_NATIVE_WIFI;
+
+	config->scan_max_pending_req = TARGET_SCAN_MAX_PENDING_REQS;
+	config->bmiss_offload_max_vdev = TARGET_BMISS_OFFLOAD_MAX_VDEV;
+	config->roam_offload_max_vdev = TARGET_ROAM_OFFLOAD_MAX_VDEV;
+	config->roam_offload_max_ap_profiles = TARGET_ROAM_OFFLOAD_MAX_AP_PROFILES;
+	config->num_mcast_groups = TARGET_NUM_MCAST_GROUPS;
+	config->num_mcast_table_elems = TARGET_NUM_MCAST_TABLE_ELEMS;
+	config->mcast2ucast_mode = TARGET_MCAST2UCAST_MODE;
+	config->tx_dbg_log_size = TARGET_TX_DBG_LOG_SIZE;
+	config->num_wds_entries = TARGET_NUM_WDS_ENTRIES;
+	config->dma_burst_size = TARGET_DMA_BURST_SIZE;
+	config->rx_skip_defrag_timeout_dup_detection_check =
+		TARGET_RX_SKIP_DEFRAG_TIMEOUT_DUP_DETECTION_CHECK;
+	config->vow_config = TARGET_VOW_CONFIG;
+	config->gtk_offload_max_vdev = TARGET_GTK_OFFLOAD_MAX_VDEV;
+	config->num_msdu_desc = TARGET_NUM_MSDU_DESC;
+	config->beacon_tx_offload_max_vdev = sc->num_radios * TARGET_MAX_BCN_OFFLD;
+	config->rx_batchmode = TARGET_RX_BATCHMODE;
+	config->peer_map_unmap_v2_support = 1;
+	config->twt_ap_pdev_count = sc->num_radios;
+	config->twt_ap_sta_count = 1000;
+	config->flag1 |= WMI_RSRC_CFG_FLAG1_BSS_CHANNEL_INFO_64;
+	config->flag1 |= WMI_RSRC_CFG_FLAG1_ACK_RSSI;
+	config->ema_max_vap_cnt = sc->num_radios;
+	config->ema_max_profile_period = TARGET_EMA_MAX_PROFILE_PERIOD;
+	config->beacon_tx_offload_max_vdev += config->ema_max_vap_cnt;
+}
+
+void
+qwz_hw_wcn6855_reo_setup(struct qwz_softc *sc)
+{
+	uint32_t reo_base = HAL_SEQ_WCSS_UMAC_REO_REG;
+	uint32_t val;
+	/* Each hash entry uses four bits to map to a particular ring. */
+	uint32_t ring_hash_map = HAL_HASH_ROUTING_RING_SW1 << 0 |
+	    HAL_HASH_ROUTING_RING_SW2 << 4 |
+	    HAL_HASH_ROUTING_RING_SW3 << 8 |
+	    HAL_HASH_ROUTING_RING_SW4 << 12 |
+	    HAL_HASH_ROUTING_RING_SW1 << 16 |
+	    HAL_HASH_ROUTING_RING_SW2 << 20 |
+	    HAL_HASH_ROUTING_RING_SW3 << 24 |
+	    HAL_HASH_ROUTING_RING_SW4 << 28;
+
+	val = sc->ops.read32(sc, reo_base + HAL_REO1_GEN_ENABLE);
+	val |= FIELD_PREP(HAL_REO1_GEN_ENABLE_AGING_LIST_ENABLE, 1) |
+	    FIELD_PREP(HAL_REO1_GEN_ENABLE_AGING_FLUSH_ENABLE, 1);
+	sc->ops.write32(sc, reo_base + HAL_REO1_GEN_ENABLE, val);
+
+	val = sc->ops.read32(sc, reo_base + HAL_REO1_MISC_CTL(sc));
+	val &= ~HAL_REO1_MISC_CTL_FRAGMENT_DST_RING;
+	val |= FIELD_PREP(HAL_REO1_MISC_CTL_FRAGMENT_DST_RING,
+	    HAL_SRNG_RING_ID_REO2SW1);
+	sc->ops.write32(sc, reo_base + HAL_REO1_MISC_CTL(sc), val);
+
+	sc->ops.write32(sc, reo_base + HAL_REO1_AGING_THRESH_IX_0(sc),
+	    HAL_DEFAULT_REO_TIMEOUT_USEC);
+	sc->ops.write32(sc, reo_base + HAL_REO1_AGING_THRESH_IX_1(sc),
+	    HAL_DEFAULT_REO_TIMEOUT_USEC);
+	sc->ops.write32(sc, reo_base + HAL_REO1_AGING_THRESH_IX_2(sc),
+	    HAL_DEFAULT_REO_TIMEOUT_USEC);
+	sc->ops.write32(sc, reo_base + HAL_REO1_AGING_THRESH_IX_3(sc),
+	    HAL_DEFAULT_REO_TIMEOUT_USEC);
 
 	sc->ops.write32(sc, reo_base + HAL_REO1_DEST_RING_CTRL_IX_2,
 	    ring_hash_map);
@@ -2009,247 +1443,712 @@ qwz_hal_reo_hw_setup(struct qwz_softc *sc, uint32_t ring_hash_map)
 	    ring_hash_map);
 }
 
-int
-qwz_hw_mac_id_to_pdev_id_wcn7850(struct ath12k_hw_params *hw, int mac_id)
+void
+qwz_hw_ipq5018_reo_setup(struct qwz_softc *sc)
 {
-	return 0;
+	uint32_t reo_base = HAL_SEQ_WCSS_UMAC_REO_REG;
+	uint32_t val;
+
+	/* Each hash entry uses three bits to map to a particular ring. */
+	uint32_t ring_hash_map = HAL_HASH_ROUTING_RING_SW1 << 0 |
+	    HAL_HASH_ROUTING_RING_SW2 << 4 |
+	    HAL_HASH_ROUTING_RING_SW3 << 8 |
+	    HAL_HASH_ROUTING_RING_SW4 << 12 |
+	    HAL_HASH_ROUTING_RING_SW1 << 16 |
+	    HAL_HASH_ROUTING_RING_SW2 << 20 |
+	    HAL_HASH_ROUTING_RING_SW3 << 24 |
+	    HAL_HASH_ROUTING_RING_SW4 << 28;
+
+	val = sc->ops.read32(sc, reo_base + HAL_REO1_GEN_ENABLE);
+
+	val &= ~HAL_REO1_GEN_ENABLE_FRAG_DST_RING;
+	val |= FIELD_PREP(HAL_REO1_GEN_ENABLE_FRAG_DST_RING,
+	    HAL_SRNG_RING_ID_REO2SW1) |
+	    FIELD_PREP(HAL_REO1_GEN_ENABLE_AGING_LIST_ENABLE, 1) |
+	    FIELD_PREP(HAL_REO1_GEN_ENABLE_AGING_FLUSH_ENABLE, 1);
+	sc->ops.write32(sc, reo_base + HAL_REO1_GEN_ENABLE, val);
+
+	sc->ops.write32(sc, reo_base + HAL_REO1_AGING_THRESH_IX_0(sc),
+	    HAL_DEFAULT_REO_TIMEOUT_USEC);
+	sc->ops.write32(sc, reo_base + HAL_REO1_AGING_THRESH_IX_1(sc),
+	    HAL_DEFAULT_REO_TIMEOUT_USEC);
+	sc->ops.write32(sc, reo_base + HAL_REO1_AGING_THRESH_IX_2(sc),
+	    HAL_DEFAULT_REO_TIMEOUT_USEC);
+	sc->ops.write32(sc, reo_base + HAL_REO1_AGING_THRESH_IX_3(sc),
+	    HAL_DEFAULT_REO_TIMEOUT_USEC);
+
+	sc->ops.write32(sc, reo_base + HAL_REO1_DEST_RING_CTRL_IX_0,
+	    ring_hash_map);
+	sc->ops.write32(sc, reo_base + HAL_REO1_DEST_RING_CTRL_IX_1,
+	    ring_hash_map);
+	sc->ops.write32(sc, reo_base + HAL_REO1_DEST_RING_CTRL_IX_2,
+	    ring_hash_map);
+	sc->ops.write32(sc, reo_base + HAL_REO1_DEST_RING_CTRL_IX_3,
+	    ring_hash_map);
 }
 
 int
-qwz_hw_mac_id_to_srng_id_wcn7850(struct ath12k_hw_params *hw, int mac_id)
+qwz_hw_mac_id_to_pdev_id_ipq8074(struct ath11k_hw_params *hw, int mac_id)
 {
 	return mac_id;
 }
 
 int
-qwz_hw_wcn7850_rx_desc_get_first_msdu(struct hal_rx_desc *desc)
+qwz_hw_mac_id_to_srng_id_ipq8074(struct ath11k_hw_params *hw, int mac_id)
 {
-	return !!FIELD_GET(RX_MSDU_END_INFO5_FIRST_MSDU,
-	      le32toh(desc->u.wcn7850.msdu_end.info5));
+	return 0;
 }
 
 int
-qwz_hw_wcn7850_rx_desc_get_last_msdu(struct hal_rx_desc *desc)
+qwz_hw_mac_id_to_pdev_id_qca6390(struct ath11k_hw_params *hw, int mac_id)
 {
-	return !!FIELD_GET(RX_MSDU_END_INFO5_LAST_MSDU,
-	      le32toh(desc->u.wcn7850.msdu_end.info5));
+	return 0;
+}
+
+int
+qwz_hw_mac_id_to_srng_id_qca6390(struct ath11k_hw_params *hw, int mac_id)
+{
+	return mac_id;
+}
+
+int
+qwz_hw_ipq8074_rx_desc_get_first_msdu(struct hal_rx_desc *desc)
+{
+	return !!FIELD_GET(RX_MSDU_END_INFO2_FIRST_MSDU,
+	    le32toh(desc->u.ipq8074.msdu_end.info2));
+}
+
+int
+qwz_hw_ipq8074_rx_desc_get_last_msdu(struct hal_rx_desc *desc)
+{
+	return !!FIELD_GET(RX_MSDU_END_INFO2_LAST_MSDU,
+			   le32toh(desc->u.ipq8074.msdu_end.info2));
 }
 
 uint8_t
-qwz_hw_wcn7850_rx_desc_get_l3_pad_bytes(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_get_l3_pad_bytes(struct hal_rx_desc *desc)
 {
-	return FIELD_GET(RX_MSDU_END_INFO5_L3_HDR_PADDING,
-	    le32toh(desc->u.wcn7850.msdu_end.info5));
+	return FIELD_GET(RX_MSDU_END_INFO2_L3_HDR_PADDING,
+	    le32toh(desc->u.ipq8074.msdu_end.info2));
+}
+
+uint8_t *
+qwz_hw_ipq8074_rx_desc_get_hdr_status(struct hal_rx_desc *desc)
+{
+	return desc->u.ipq8074.hdr_status;
 }
 
 int
-qwz_hw_wcn7850_rx_desc_encrypt_valid(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_encrypt_valid(struct hal_rx_desc *desc)
 {
-	return !!FIELD_GET(RX_MPDU_START_INFO4_ENCRYPT_INFO_VALID,
-	    le32toh(desc->u.wcn7850.mpdu_start.info4));
+	return le32toh(desc->u.ipq8074.mpdu_start.info1) &
+	       RX_MPDU_START_INFO1_ENCRYPT_INFO_VALID;
 }
 
 uint32_t
-qwz_hw_wcn7850_rx_desc_get_encrypt_type(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_get_encrypt_type(struct hal_rx_desc *desc)
 {
 	return FIELD_GET(RX_MPDU_START_INFO2_ENC_TYPE,
-	    le32toh(desc->u.wcn7850.mpdu_start.info2));
+	    le32toh(desc->u.ipq8074.mpdu_start.info2));
 }
 
 uint8_t
-qwz_hw_wcn7850_rx_desc_get_decap_type(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_get_decap_type(struct hal_rx_desc *desc)
 {
-	return FIELD_GET(RX_MSDU_END_INFO11_DECAP_FORMAT,
-	    le32toh(desc->u.wcn7850.msdu_end.info11));
+	return FIELD_GET(RX_MSDU_START_INFO2_DECAP_FORMAT,
+	    le32toh(desc->u.ipq8074.msdu_start.info2));
 }
 
 uint8_t
-qwz_hw_wcn7850_rx_desc_get_mesh_ctl(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_get_mesh_ctl(struct hal_rx_desc *desc)
 {
-	return FIELD_GET(RX_MSDU_END_INFO11_MESH_CTRL_PRESENT,
-	    le32toh(desc->u.wcn7850.msdu_end.info11));
+	return FIELD_GET(RX_MSDU_START_INFO2_MESH_CTRL_PRESENT,
+	    le32toh(desc->u.ipq8074.msdu_start.info2));
 }
 
 int
-qwz_hw_wcn7850_rx_desc_get_mpdu_seq_ctl_vld(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_get_ldpc_support(struct hal_rx_desc *desc)
 {
-	return !!FIELD_GET(RX_MPDU_START_INFO4_MPDU_SEQ_CTRL_VALID,
-	      le32toh(desc->u.wcn7850.mpdu_start.info4));
+	return FIELD_GET(RX_MSDU_START_INFO2_LDPC,
+	    le32toh(desc->u.ipq8074.msdu_start.info2));
 }
 
-bool
-qwz_hw_wcn7850_rx_desc_get_mpdu_fc_valid(struct hal_rx_desc *desc)
+int
+qwz_hw_ipq8074_rx_desc_get_mpdu_seq_ctl_vld(struct hal_rx_desc *desc)
 {
-	return !!FIELD_GET(RX_MPDU_START_INFO4_MPDU_FCTRL_VALID,
-	      le32toh(desc->u.wcn7850.mpdu_start.info4));
+	return !!FIELD_GET(RX_MPDU_START_INFO1_MPDU_SEQ_CTRL_VALID,
+	      le32toh(desc->u.ipq8074.mpdu_start.info1));
+}
+
+int
+qwz_hw_ipq8074_rx_desc_get_mpdu_fc_valid(struct hal_rx_desc *desc)
+{
+	return !!FIELD_GET(RX_MPDU_START_INFO1_MPDU_FCTRL_VALID,
+	      le32toh(desc->u.ipq8074.mpdu_start.info1));
 }
 
 uint16_t
-qwz_hw_wcn7850_rx_desc_get_mpdu_start_seq_no(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_get_mpdu_start_seq_no(struct hal_rx_desc *desc)
 {
-	return FIELD_GET(RX_MPDU_START_INFO4_MPDU_SEQ_NUM,
-	    le32toh(desc->u.wcn7850.mpdu_start.info4));
+	return FIELD_GET(RX_MPDU_START_INFO1_MPDU_SEQ_NUM,
+	    le32toh(desc->u.ipq8074.mpdu_start.info1));
 }
 
 uint16_t
-qwz_hw_wcn7850_rx_desc_get_msdu_len(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_get_msdu_len(struct hal_rx_desc *desc)
 {
-	return FIELD_GET(RX_MSDU_END_INFO10_MSDU_LENGTH,
-	    le32toh(desc->u.wcn7850.msdu_end.info10));
+	return FIELD_GET(RX_MSDU_START_INFO1_MSDU_LENGTH,
+	    le32toh(desc->u.ipq8074.msdu_start.info1));
 }
 
 uint8_t
-qwz_hw_wcn7850_rx_desc_get_msdu_sgi(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_get_msdu_sgi(struct hal_rx_desc *desc)
 {
-	return FIELD_GET(RX_MSDU_END_INFO12_SGI,
-	    le32toh(desc->u.wcn7850.msdu_end.info12));
+	return FIELD_GET(RX_MSDU_START_INFO3_SGI,
+	    le32toh(desc->u.ipq8074.msdu_start.info3));
 }
 
 uint8_t
-qwz_hw_wcn7850_rx_desc_get_msdu_rate_mcs(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_get_msdu_rate_mcs(struct hal_rx_desc *desc)
 {
-	return FIELD_GET(RX_MSDU_END_INFO12_RATE_MCS,
-	    le32toh(desc->u.wcn7850.msdu_end.info12));
+	return FIELD_GET(RX_MSDU_START_INFO3_RATE_MCS,
+	    le32toh(desc->u.ipq8074.msdu_start.info3));
 }
 
 uint8_t
-qwz_hw_wcn7850_rx_desc_get_msdu_rx_bw(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_get_msdu_rx_bw(struct hal_rx_desc *desc)
 {
-	return FIELD_GET(RX_MSDU_END_INFO12_RECV_BW,
-	    le32toh(desc->u.wcn7850.msdu_end.info12));
+	return FIELD_GET(RX_MSDU_START_INFO3_RECV_BW,
+	    le32toh(desc->u.ipq8074.msdu_start.info3));
 }
 
 uint32_t
-qwz_hw_wcn7850_rx_desc_get_msdu_freq(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_get_msdu_freq(struct hal_rx_desc *desc)
 {
-	return le32toh(desc->u.wcn7850.msdu_end.phy_meta_data);
+	return le32toh(desc->u.ipq8074.msdu_start.phy_meta_data);
 }
 
 uint8_t
-qwz_hw_wcn7850_rx_desc_get_msdu_pkt_type(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_get_msdu_pkt_type(struct hal_rx_desc *desc)
 {
-	return FIELD_GET(RX_MSDU_END_INFO12_PKT_TYPE,
-	    le32toh(desc->u.wcn7850.msdu_end.info12));
+	return FIELD_GET(RX_MSDU_START_INFO3_PKT_TYPE,
+	    le32toh(desc->u.ipq8074.msdu_start.info3));
 }
 
 uint8_t
-qwz_hw_wcn7850_rx_desc_get_msdu_nss(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_get_msdu_nss(struct hal_rx_desc *desc)
 {
-	return FIELD_GET(RX_MSDU_END_INFO12_MIMO_SS_BITMAP,
-	    le32toh(desc->u.wcn7850.msdu_end.info12));
+	return FIELD_GET(RX_MSDU_START_INFO3_MIMO_SS_BITMAP,
+	    le32toh(desc->u.ipq8074.msdu_start.info3));
 }
 
 uint8_t
-qwz_hw_wcn7850_rx_desc_get_msdu_rssi(struct hal_rx_desc *desc)
-{
-	return FIELD_GET(RX_MSDU_END_INFO12_USER_RSSI,
-	    le32toh(desc->u.wcn7850.msdu_end.info12));
-}
-
-uint8_t
-qwz_hw_wcn7850_rx_desc_get_mpdu_tid(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_get_mpdu_tid(struct hal_rx_desc *desc)
 {
 	return FIELD_GET(RX_MPDU_START_INFO2_TID,
-	    le32toh(desc->u.wcn7850.mpdu_start.info2));
+	    le32toh(desc->u.ipq8074.mpdu_start.info2));
 }
 
 uint16_t
-qwz_hw_wcn7850_rx_desc_get_mpdu_peer_id(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_get_mpdu_peer_id(struct hal_rx_desc *desc)
 {
-	return le16toh(desc->u.wcn7850.mpdu_start.sw_peer_id);
+	return le16toh(desc->u.ipq8074.mpdu_start.sw_peer_id);
 }
 
 void
-qwz_hw_wcn7850_rx_desc_copy_end_tlv(struct hal_rx_desc *fdesc,
-				    struct hal_rx_desc *ldesc)
+qwz_hw_ipq8074_rx_desc_copy_attn_end(struct hal_rx_desc *fdesc,
+				       struct hal_rx_desc *ldesc)
 {
-	memcpy((uint8_t *)&fdesc->u.wcn7850.msdu_end, (uint8_t *)&ldesc->u.wcn7850.msdu_end,
-	       sizeof(struct rx_msdu_end_qcn9274));
+	memcpy((uint8_t *)&fdesc->u.ipq8074.msdu_end, (uint8_t *)&ldesc->u.ipq8074.msdu_end,
+	       sizeof(struct rx_msdu_end_ipq8074));
+	memcpy((uint8_t *)&fdesc->u.ipq8074.attention, (uint8_t *)&ldesc->u.ipq8074.attention,
+	       sizeof(struct rx_attention));
+	memcpy((uint8_t *)&fdesc->u.ipq8074.mpdu_end, (uint8_t *)&ldesc->u.ipq8074.mpdu_end,
+	       sizeof(struct rx_mpdu_end));
 }
 
 uint32_t
-qwz_hw_wcn7850_rx_desc_get_mpdu_start_tag(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_get_mpdu_start_tag(struct hal_rx_desc *desc)
 {
 	return FIELD_GET(HAL_TLV_HDR_TAG,
-	    le64toh(desc->u.wcn7850.mpdu_start_tag));
+	    le32toh(desc->u.ipq8074.mpdu_start_tag));
 }
 
 uint32_t
-qwz_hw_wcn7850_rx_desc_get_mpdu_ppdu_id(struct hal_rx_desc *desc)
+qwz_hw_ipq8074_rx_desc_get_mpdu_ppdu_id(struct hal_rx_desc *desc)
 {
-	return le16toh(desc->u.wcn7850.mpdu_start.phy_ppdu_id);
+	return le16toh(desc->u.ipq8074.mpdu_start.phy_ppdu_id);
 }
 
 void
-qwz_hw_wcn7850_rx_desc_set_msdu_len(struct hal_rx_desc *desc, uint16_t len)
+qwz_hw_ipq8074_rx_desc_set_msdu_len(struct hal_rx_desc *desc, uint16_t len)
 {
-	uint32_t info = le32toh(desc->u.wcn7850.msdu_end.info10);
+	uint32_t info = le32toh(desc->u.ipq8074.msdu_start.info1);
 
-	info &= ~RX_MSDU_END_INFO10_MSDU_LENGTH;
-	info |= FIELD_PREP(RX_MSDU_END_INFO10_MSDU_LENGTH, len);
+	info &= ~RX_MSDU_START_INFO1_MSDU_LENGTH;
+	info |= FIELD_PREP(RX_MSDU_START_INFO1_MSDU_LENGTH, len);
 
-	desc->u.wcn7850.msdu_end.info10 = htole32(info);
+	desc->u.ipq8074.msdu_start.info1 = htole32(info);
 }
 
 int
-qwz_hw_wcn7850_rx_desc_is_da_mcbc(struct hal_rx_desc *desc)
+qwz_dp_rx_h_msdu_end_first_msdu(struct qwz_softc *sc, struct hal_rx_desc *desc)
 {
-	return FIELD_GET(RX_MSDU_END_INFO13_MCAST_BCAST,
-	    le32toh(desc->u.wcn7850.msdu_end.info13));
-}
-
-bool
-qwz_hw_wcn7850_dp_rx_h_msdu_done(struct hal_rx_desc *desc)
-{
-	return !!(le32toh(desc->u.wcn7850.msdu_end.info14) &
-	    RX_MSDU_END_INFO14_MSDU_DONE);
+	return sc->hw_params.hw_ops->rx_desc_get_first_msdu(desc);
 }
 
 int
-qwz_hw_wcn7850_dp_rx_h_is_decrypted(struct hal_rx_desc *desc)
+qwz_dp_rx_h_msdu_end_last_msdu(struct qwz_softc *sc, struct hal_rx_desc *desc)
 {
-	return FIELD_GET(RX_MSDU_END_INFO14_DECRYPT_STATUS_CODE,
-	    le32toh(desc->u.wcn7850.msdu_end.info14)) ==
-	    RX_DESC_DECRYPT_STATUS_CODE_OK;
+	return sc->hw_params.hw_ops->rx_desc_get_last_msdu(desc);
 }
 
-uint32_t
-qwz_hw_wcn7850_dp_rx_h_mpdu_err(struct hal_rx_desc *desc)
+int
+qwz_hw_ipq8074_rx_desc_mac_addr2_valid(struct hal_rx_desc *desc)
 {
-	uint32_t info = le32toh(desc->u.wcn7850.msdu_end.info13);
-	uint32_t errmap = 0;
-
-	if (info & RX_MSDU_END_INFO13_FCS_ERR)
-		errmap |= HAL_RX_MPDU_ERR_FCS;
-
-	if (info & RX_MSDU_END_INFO13_DECRYPT_ERR)
-		errmap |= HAL_RX_MPDU_ERR_DECRYPT;
-
-	if (info & RX_MSDU_END_INFO13_TKIP_MIC_ERR)
-		errmap |= HAL_RX_MPDU_ERR_TKIP_MIC;
-
-	if (info & RX_MSDU_END_INFO13_A_MSDU_ERROR)
-		errmap |= HAL_RX_MPDU_ERR_AMSDU_ERR;
-
-	if (info & RX_MSDU_END_INFO13_OVERFLOW_ERR)
-		errmap |= HAL_RX_MPDU_ERR_OVERFLOW;
-
-	if (info & RX_MSDU_END_INFO13_MSDU_LEN_ERR)
-		errmap |= HAL_RX_MPDU_ERR_MSDU_LEN;
-
-	if (info & RX_MSDU_END_INFO13_MPDU_LEN_ERR)
-		errmap |= HAL_RX_MPDU_ERR_MPDU_LEN;
-
-	return errmap;
+	return le32toh(desc->u.ipq8074.mpdu_start.info1) &
+	       RX_MPDU_START_INFO1_MAC_ADDR2_VALID;
 }
 
-uint32_t qwz_hw_wcn7850_get_rx_desc_size(void)
+uint8_t *
+qwz_hw_ipq8074_rx_desc_mpdu_start_addr2(struct hal_rx_desc *desc)
 {
-	return sizeof(struct hal_rx_desc_wcn7850);
+	return desc->u.ipq8074.mpdu_start.addr2;
+}
+
+struct rx_attention *
+qwz_hw_ipq8074_rx_desc_get_attention(struct hal_rx_desc *desc)
+{
+	return &desc->u.ipq8074.attention;
+}
+
+uint8_t *
+qwz_hw_ipq8074_rx_desc_get_msdu_payload(struct hal_rx_desc *desc)
+{
+	return &desc->u.ipq8074.msdu_payload[0];
+}
+
+int
+qwz_hw_qcn9074_rx_desc_get_first_msdu(struct hal_rx_desc *desc)
+{
+	return !!FIELD_GET(RX_MSDU_END_INFO4_FIRST_MSDU,
+	      le16toh(desc->u.qcn9074.msdu_end.info4));
+}
+
+int
+qwz_hw_qcn9074_rx_desc_get_last_msdu(struct hal_rx_desc *desc)
+{
+	return !!FIELD_GET(RX_MSDU_END_INFO4_LAST_MSDU,
+	      le16toh(desc->u.qcn9074.msdu_end.info4));
 }
 
 uint8_t
-qwz_hw_qcn9274_mac_from_pdev_id(int pdev_idx)
+qwz_hw_qcn9074_rx_desc_get_l3_pad_bytes(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_END_INFO4_L3_HDR_PADDING,
+	    le16toh(desc->u.qcn9074.msdu_end.info4));
+}
+
+uint8_t *
+qwz_hw_qcn9074_rx_desc_get_hdr_status(struct hal_rx_desc *desc)
+{
+	return desc->u.qcn9074.hdr_status;
+}
+
+int
+qwz_hw_qcn9074_rx_desc_encrypt_valid(struct hal_rx_desc *desc)
+{
+	return le32toh(desc->u.qcn9074.mpdu_start.info11) &
+	       RX_MPDU_START_INFO11_ENCRYPT_INFO_VALID;
+}
+
+uint32_t
+qwz_hw_qcn9074_rx_desc_get_encrypt_type(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MPDU_START_INFO9_ENC_TYPE,
+	    le32toh(desc->u.qcn9074.mpdu_start.info9));
+}
+
+uint8_t
+qwz_hw_qcn9074_rx_desc_get_decap_type(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_START_INFO2_DECAP_FORMAT,
+	    le32toh(desc->u.qcn9074.msdu_start.info2));
+}
+
+uint8_t
+qwz_hw_qcn9074_rx_desc_get_mesh_ctl(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_START_INFO2_MESH_CTRL_PRESENT,
+	    le32toh(desc->u.qcn9074.msdu_start.info2));
+}
+
+int
+qwz_hw_qcn9074_rx_desc_get_ldpc_support(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_START_INFO2_LDPC,
+	    le32toh(desc->u.qcn9074.msdu_start.info2));
+}
+
+int
+qwz_hw_qcn9074_rx_desc_get_mpdu_seq_ctl_vld(struct hal_rx_desc *desc)
+{
+	return !!FIELD_GET(RX_MPDU_START_INFO11_MPDU_SEQ_CTRL_VALID,
+	      le32toh(desc->u.qcn9074.mpdu_start.info11));
+}
+
+int
+qwz_hw_qcn9074_rx_desc_get_mpdu_fc_valid(struct hal_rx_desc *desc)
+{
+	return !!FIELD_GET(RX_MPDU_START_INFO11_MPDU_FCTRL_VALID,
+	      le32toh(desc->u.qcn9074.mpdu_start.info11));
+}
+
+uint16_t
+qwz_hw_qcn9074_rx_desc_get_mpdu_start_seq_no(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MPDU_START_INFO11_MPDU_SEQ_NUM,
+	    le32toh(desc->u.qcn9074.mpdu_start.info11));
+}
+
+uint16_t
+qwz_hw_qcn9074_rx_desc_get_msdu_len(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_START_INFO1_MSDU_LENGTH,
+	    le32toh(desc->u.qcn9074.msdu_start.info1));
+}
+
+uint8_t
+qwz_hw_qcn9074_rx_desc_get_msdu_sgi(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_START_INFO3_SGI,
+	    le32toh(desc->u.qcn9074.msdu_start.info3));
+}
+
+uint8_t
+qwz_hw_qcn9074_rx_desc_get_msdu_rate_mcs(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_START_INFO3_RATE_MCS,
+	    le32toh(desc->u.qcn9074.msdu_start.info3));
+}
+
+uint8_t
+qwz_hw_qcn9074_rx_desc_get_msdu_rx_bw(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_START_INFO3_RECV_BW,
+	    le32toh(desc->u.qcn9074.msdu_start.info3));
+}
+
+uint32_t
+qwz_hw_qcn9074_rx_desc_get_msdu_freq(struct hal_rx_desc *desc)
+{
+	return le32toh(desc->u.qcn9074.msdu_start.phy_meta_data);
+}
+
+uint8_t
+qwz_hw_qcn9074_rx_desc_get_msdu_pkt_type(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_START_INFO3_PKT_TYPE,
+	    le32toh(desc->u.qcn9074.msdu_start.info3));
+}
+
+uint8_t
+qwz_hw_qcn9074_rx_desc_get_msdu_nss(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_START_INFO3_MIMO_SS_BITMAP,
+	    le32toh(desc->u.qcn9074.msdu_start.info3));
+}
+
+uint8_t
+qwz_hw_qcn9074_rx_desc_get_mpdu_tid(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MPDU_START_INFO9_TID,
+	    le32toh(desc->u.qcn9074.mpdu_start.info9));
+}
+
+uint16_t
+qwz_hw_qcn9074_rx_desc_get_mpdu_peer_id(struct hal_rx_desc *desc)
+{
+	return le16toh(desc->u.qcn9074.mpdu_start.sw_peer_id);
+}
+
+void
+qwz_hw_qcn9074_rx_desc_copy_attn_end(struct hal_rx_desc *fdesc,
+				       struct hal_rx_desc *ldesc)
+{
+	memcpy((uint8_t *)&fdesc->u.qcn9074.msdu_end, (uint8_t *)&ldesc->u.qcn9074.msdu_end,
+	       sizeof(struct rx_msdu_end_qcn9074));
+	memcpy((uint8_t *)&fdesc->u.qcn9074.attention, (uint8_t *)&ldesc->u.qcn9074.attention,
+	       sizeof(struct rx_attention));
+	memcpy((uint8_t *)&fdesc->u.qcn9074.mpdu_end, (uint8_t *)&ldesc->u.qcn9074.mpdu_end,
+	       sizeof(struct rx_mpdu_end));
+}
+
+uint32_t
+qwz_hw_qcn9074_rx_desc_get_mpdu_start_tag(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(HAL_TLV_HDR_TAG,
+	    le32toh(desc->u.qcn9074.mpdu_start_tag));
+}
+
+uint32_t
+qwz_hw_qcn9074_rx_desc_get_mpdu_ppdu_id(struct hal_rx_desc *desc)
+{
+	return le16toh(desc->u.qcn9074.mpdu_start.phy_ppdu_id);
+}
+
+void
+qwz_hw_qcn9074_rx_desc_set_msdu_len(struct hal_rx_desc *desc, uint16_t len)
+{
+	uint32_t info = le32toh(desc->u.qcn9074.msdu_start.info1);
+
+	info &= ~RX_MSDU_START_INFO1_MSDU_LENGTH;
+	info |= FIELD_PREP(RX_MSDU_START_INFO1_MSDU_LENGTH, len);
+
+	desc->u.qcn9074.msdu_start.info1 = htole32(info);
+}
+
+struct rx_attention *
+qwz_hw_qcn9074_rx_desc_get_attention(struct hal_rx_desc *desc)
+{
+	return &desc->u.qcn9074.attention;
+}
+
+uint8_t *
+qwz_hw_qcn9074_rx_desc_get_msdu_payload(struct hal_rx_desc *desc)
+{
+	return &desc->u.qcn9074.msdu_payload[0];
+}
+
+int
+qwz_hw_ipq9074_rx_desc_mac_addr2_valid(struct hal_rx_desc *desc)
+{
+	return le32toh(desc->u.qcn9074.mpdu_start.info11) &
+	       RX_MPDU_START_INFO11_MAC_ADDR2_VALID;
+}
+
+uint8_t *
+qwz_hw_ipq9074_rx_desc_mpdu_start_addr2(struct hal_rx_desc *desc)
+{
+	return desc->u.qcn9074.mpdu_start.addr2;
+}
+
+int
+qwz_hw_wcn6855_rx_desc_get_first_msdu(struct hal_rx_desc *desc)
+{
+	return !!FIELD_GET(RX_MSDU_END_INFO2_FIRST_MSDU_WCN6855,
+	      le32toh(desc->u.wcn6855.msdu_end.info2));
+}
+
+int
+qwz_hw_wcn6855_rx_desc_get_last_msdu(struct hal_rx_desc *desc)
+{
+	return !!FIELD_GET(RX_MSDU_END_INFO2_LAST_MSDU_WCN6855,
+	      le32toh(desc->u.wcn6855.msdu_end.info2));
+}
+
+uint8_t
+qwz_hw_wcn6855_rx_desc_get_l3_pad_bytes(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_END_INFO2_L3_HDR_PADDING,
+	    le32toh(desc->u.wcn6855.msdu_end.info2));
+}
+
+uint8_t *
+qwz_hw_wcn6855_rx_desc_get_hdr_status(struct hal_rx_desc *desc)
+{
+	return desc->u.wcn6855.hdr_status;
+}
+
+int
+qwz_hw_wcn6855_rx_desc_encrypt_valid(struct hal_rx_desc *desc)
+{
+	return le32toh(desc->u.wcn6855.mpdu_start.info1) &
+	       RX_MPDU_START_INFO1_ENCRYPT_INFO_VALID;
+}
+
+uint32_t
+qwz_hw_wcn6855_rx_desc_get_encrypt_type(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MPDU_START_INFO2_ENC_TYPE,
+	    le32toh(desc->u.wcn6855.mpdu_start.info2));
+}
+
+uint8_t
+qwz_hw_wcn6855_rx_desc_get_decap_type(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_START_INFO2_DECAP_FORMAT,
+	    le32toh(desc->u.wcn6855.msdu_start.info2));
+}
+
+uint8_t
+qwz_hw_wcn6855_rx_desc_get_mesh_ctl(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_START_INFO2_MESH_CTRL_PRESENT,
+	    le32toh(desc->u.wcn6855.msdu_start.info2));
+}
+
+int
+qwz_hw_wcn6855_rx_desc_get_mpdu_seq_ctl_vld(struct hal_rx_desc *desc)
+{
+	return !!FIELD_GET(RX_MPDU_START_INFO1_MPDU_SEQ_CTRL_VALID,
+	      le32toh(desc->u.wcn6855.mpdu_start.info1));
+}
+
+int
+qwz_hw_wcn6855_rx_desc_get_mpdu_fc_valid(struct hal_rx_desc *desc)
+{
+	return !!FIELD_GET(RX_MPDU_START_INFO1_MPDU_FCTRL_VALID,
+	      le32toh(desc->u.wcn6855.mpdu_start.info1));
+}
+
+uint16_t
+qwz_hw_wcn6855_rx_desc_get_mpdu_start_seq_no(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MPDU_START_INFO1_MPDU_SEQ_NUM,
+	    le32toh(desc->u.wcn6855.mpdu_start.info1));
+}
+
+uint16_t
+qwz_hw_wcn6855_rx_desc_get_msdu_len(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_START_INFO1_MSDU_LENGTH,
+	    le32toh(desc->u.wcn6855.msdu_start.info1));
+}
+
+uint8_t
+qwz_hw_wcn6855_rx_desc_get_msdu_sgi(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_START_INFO3_SGI,
+	    le32toh(desc->u.wcn6855.msdu_start.info3));
+}
+
+uint8_t
+qwz_hw_wcn6855_rx_desc_get_msdu_rate_mcs(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_START_INFO3_RATE_MCS,
+	    le32toh(desc->u.wcn6855.msdu_start.info3));
+}
+
+uint8_t
+qwz_hw_wcn6855_rx_desc_get_msdu_rx_bw(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_START_INFO3_RECV_BW,
+	    le32toh(desc->u.wcn6855.msdu_start.info3));
+}
+
+uint32_t
+qwz_hw_wcn6855_rx_desc_get_msdu_freq(struct hal_rx_desc *desc)
+{
+	return le32toh(desc->u.wcn6855.msdu_start.phy_meta_data);
+}
+
+uint8_t
+qwz_hw_wcn6855_rx_desc_get_msdu_pkt_type(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_START_INFO3_PKT_TYPE,
+	    le32toh(desc->u.wcn6855.msdu_start.info3));
+}
+
+uint8_t
+qwz_hw_wcn6855_rx_desc_get_msdu_nss(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MSDU_START_INFO3_MIMO_SS_BITMAP,
+	    le32toh(desc->u.wcn6855.msdu_start.info3));
+}
+
+uint8_t
+qwz_hw_wcn6855_rx_desc_get_mpdu_tid(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(RX_MPDU_START_INFO2_TID_WCN6855,
+	    le32toh(desc->u.wcn6855.mpdu_start.info2));
+}
+
+uint16_t
+qwz_hw_wcn6855_rx_desc_get_mpdu_peer_id(struct hal_rx_desc *desc)
+{
+	return le16toh(desc->u.wcn6855.mpdu_start.sw_peer_id);
+}
+
+void
+qwz_hw_wcn6855_rx_desc_copy_attn_end(struct hal_rx_desc *fdesc,
+    struct hal_rx_desc *ldesc)
+{
+	memcpy((uint8_t *)&fdesc->u.wcn6855.msdu_end, (uint8_t *)&ldesc->u.wcn6855.msdu_end,
+	       sizeof(struct rx_msdu_end_wcn6855));
+	memcpy((uint8_t *)&fdesc->u.wcn6855.attention, (uint8_t *)&ldesc->u.wcn6855.attention,
+	       sizeof(struct rx_attention));
+	memcpy((uint8_t *)&fdesc->u.wcn6855.mpdu_end, (uint8_t *)&ldesc->u.wcn6855.mpdu_end,
+	       sizeof(struct rx_mpdu_end));
+}
+
+uint32_t
+qwz_hw_wcn6855_rx_desc_get_mpdu_start_tag(struct hal_rx_desc *desc)
+{
+	return FIELD_GET(HAL_TLV_HDR_TAG,
+	    le32toh(desc->u.wcn6855.mpdu_start_tag));
+}
+
+uint32_t
+qwz_hw_wcn6855_rx_desc_get_mpdu_ppdu_id(struct hal_rx_desc *desc)
+{
+	return le16toh(desc->u.wcn6855.mpdu_start.phy_ppdu_id);
+}
+
+void
+qwz_hw_wcn6855_rx_desc_set_msdu_len(struct hal_rx_desc *desc, uint16_t len)
+{
+	uint32_t info = le32toh(desc->u.wcn6855.msdu_start.info1);
+
+	info &= ~RX_MSDU_START_INFO1_MSDU_LENGTH;
+	info |= FIELD_PREP(RX_MSDU_START_INFO1_MSDU_LENGTH, len);
+
+	desc->u.wcn6855.msdu_start.info1 = htole32(info);
+}
+
+struct rx_attention *
+qwz_hw_wcn6855_rx_desc_get_attention(struct hal_rx_desc *desc)
+{
+	return &desc->u.wcn6855.attention;
+}
+
+uint8_t *
+qwz_hw_wcn6855_rx_desc_get_msdu_payload(struct hal_rx_desc *desc)
+{
+	return &desc->u.wcn6855.msdu_payload[0];
+}
+
+int
+qwz_hw_wcn6855_rx_desc_mac_addr2_valid(struct hal_rx_desc *desc)
+{
+	return le32toh(desc->u.wcn6855.mpdu_start.info1) &
+	       RX_MPDU_START_INFO1_MAC_ADDR2_VALID;
+}
+
+uint8_t *
+qwz_hw_wcn6855_rx_desc_mpdu_start_addr2(struct hal_rx_desc *desc)
+{
+	return desc->u.wcn6855.mpdu_start.addr2;
+}
+
+/* Map from pdev index to hw mac index */
+uint8_t
+qwz_hw_ipq8074_mac_from_pdev_id(int pdev_idx)
+{
+	switch (pdev_idx) {
+	case 0:
+		return 0;
+	case 1:
+		return 2;
+	case 2:
+		return 1;
+	default:
+		return ATH11K_INVALID_HW_MAC_ID;
+	}
+}
+
+uint8_t
+qwz_hw_ipq6018_mac_from_pdev_id(int pdev_idx)
 {
 	return pdev_idx;
 }
@@ -2263,79 +2162,825 @@ qwz_hw_get_mac_from_pdev_id(struct qwz_softc *sc, int pdev_idx)
 	return 0;
 }
 
-static bool qwz_dp_srng_is_comp_ring_wcn7850(int ring_num)
-{
-	if (ring_num == 0 || ring_num == 2 || ring_num == 4)
-		return true;
-
-	return false;
-}
-
-const struct ath12k_hw_ops wcn7850_ops = {
-	.get_hw_mac_from_pdev_id = qwz_hw_qcn9274_mac_from_pdev_id,
-	.mac_id_to_pdev_id = qwz_hw_mac_id_to_pdev_id_wcn7850,
-	.mac_id_to_srng_id = qwz_hw_mac_id_to_srng_id_wcn7850,
-	.dp_srng_is_tx_comp_ring = qwz_dp_srng_is_comp_ring_wcn7850,
+const struct ath11k_hw_ops ipq8074_ops = {
+	.get_hw_mac_from_pdev_id = qwz_hw_ipq8074_mac_from_pdev_id,
+	.wmi_init_config = qwz_init_wmi_config_ipq8074,
+	.mac_id_to_pdev_id = qwz_hw_mac_id_to_pdev_id_ipq8074,
+	.mac_id_to_srng_id = qwz_hw_mac_id_to_srng_id_ipq8074,
+#if notyet
+	.tx_mesh_enable = ath11k_hw_ipq8074_tx_mesh_enable,
+#endif
+	.rx_desc_get_first_msdu = qwz_hw_ipq8074_rx_desc_get_first_msdu,
+	.rx_desc_get_last_msdu = qwz_hw_ipq8074_rx_desc_get_last_msdu,
+	.rx_desc_get_l3_pad_bytes = qwz_hw_ipq8074_rx_desc_get_l3_pad_bytes,
+	.rx_desc_get_hdr_status = qwz_hw_ipq8074_rx_desc_get_hdr_status,
+	.rx_desc_encrypt_valid = qwz_hw_ipq8074_rx_desc_encrypt_valid,
+	.rx_desc_get_encrypt_type = qwz_hw_ipq8074_rx_desc_get_encrypt_type,
+	.rx_desc_get_decap_type = qwz_hw_ipq8074_rx_desc_get_decap_type,
+#ifdef notyet
+	.rx_desc_get_mesh_ctl = ath11k_hw_ipq8074_rx_desc_get_mesh_ctl,
+	.rx_desc_get_ldpc_support = ath11k_hw_ipq8074_rx_desc_get_ldpc_support,
+	.rx_desc_get_mpdu_seq_ctl_vld = ath11k_hw_ipq8074_rx_desc_get_mpdu_seq_ctl_vld,
+	.rx_desc_get_mpdu_fc_valid = ath11k_hw_ipq8074_rx_desc_get_mpdu_fc_valid,
+#endif
+	.rx_desc_get_mpdu_start_seq_no = qwz_hw_ipq8074_rx_desc_get_mpdu_start_seq_no,
+	.rx_desc_get_msdu_len = qwz_hw_ipq8074_rx_desc_get_msdu_len,
+	.rx_desc_get_msdu_sgi = qwz_hw_ipq8074_rx_desc_get_msdu_sgi,
+	.rx_desc_get_msdu_rate_mcs = qwz_hw_ipq8074_rx_desc_get_msdu_rate_mcs,
+	.rx_desc_get_msdu_rx_bw = qwz_hw_ipq8074_rx_desc_get_msdu_rx_bw,
+	.rx_desc_get_msdu_freq = qwz_hw_ipq8074_rx_desc_get_msdu_freq,
+#ifdef notyet
+	.rx_desc_get_msdu_pkt_type = ath11k_hw_ipq8074_rx_desc_get_msdu_pkt_type,
+#endif
+	.rx_desc_get_msdu_nss = qwz_hw_ipq8074_rx_desc_get_msdu_nss,
+	.rx_desc_get_mpdu_tid = qwz_hw_ipq8074_rx_desc_get_mpdu_tid,
+	.rx_desc_get_mpdu_peer_id = qwz_hw_ipq8074_rx_desc_get_mpdu_peer_id,
+#if 0
+	.rx_desc_copy_attn_end_tlv = ath11k_hw_ipq8074_rx_desc_copy_attn_end,
+	.rx_desc_get_mpdu_start_tag = ath11k_hw_ipq8074_rx_desc_get_mpdu_start_tag,
+	.rx_desc_get_mpdu_ppdu_id = ath11k_hw_ipq8074_rx_desc_get_mpdu_ppdu_id,
+	.rx_desc_set_msdu_len = ath11k_hw_ipq8074_rx_desc_set_msdu_len,
+#endif
+	.rx_desc_get_attention = qwz_hw_ipq8074_rx_desc_get_attention,
+#ifdef notyet
+	.rx_desc_get_msdu_payload = ath11k_hw_ipq8074_rx_desc_get_msdu_payload,
+#endif
+	.reo_setup = qwz_hw_ipq8074_reo_setup,
+#ifdef notyet
+	.mpdu_info_get_peerid = ath11k_hw_ipq8074_mpdu_info_get_peerid,
+	.rx_desc_mac_addr2_valid = ath11k_hw_ipq8074_rx_desc_mac_addr2_valid,
+	.rx_desc_mpdu_start_addr2 = ath11k_hw_ipq8074_rx_desc_mpdu_start_addr2,
+	.get_ring_selector = ath11k_hw_ipq8074_get_tcl_ring_selector,
+#endif
 };
 
-#define ATH12K_TX_RING_MASK_0 BIT(0)
-#define ATH12K_TX_RING_MASK_1 BIT(1)
-#define ATH12K_TX_RING_MASK_2 BIT(2)
-#define ATH12K_TX_RING_MASK_3 BIT(3)
-#define ATH12K_TX_RING_MASK_4 BIT(4)
+const struct ath11k_hw_ops ipq6018_ops = {
+	.get_hw_mac_from_pdev_id = qwz_hw_ipq6018_mac_from_pdev_id,
+	.wmi_init_config = qwz_init_wmi_config_ipq8074,
+	.mac_id_to_pdev_id = qwz_hw_mac_id_to_pdev_id_ipq8074,
+	.mac_id_to_srng_id = qwz_hw_mac_id_to_srng_id_ipq8074,
+#if notyet
+	.tx_mesh_enable = ath11k_hw_ipq8074_tx_mesh_enable,
+#endif
+	.rx_desc_get_first_msdu = qwz_hw_ipq8074_rx_desc_get_first_msdu,
+	.rx_desc_get_last_msdu = qwz_hw_ipq8074_rx_desc_get_last_msdu,
+	.rx_desc_get_l3_pad_bytes = qwz_hw_ipq8074_rx_desc_get_l3_pad_bytes,
+	.rx_desc_get_hdr_status = qwz_hw_ipq8074_rx_desc_get_hdr_status,
+	.rx_desc_encrypt_valid = qwz_hw_ipq8074_rx_desc_encrypt_valid,
+	.rx_desc_get_encrypt_type = qwz_hw_ipq8074_rx_desc_get_encrypt_type,
+	.rx_desc_get_decap_type = qwz_hw_ipq8074_rx_desc_get_decap_type,
+#ifdef notyet
+	.rx_desc_get_mesh_ctl = ath11k_hw_ipq8074_rx_desc_get_mesh_ctl,
+	.rx_desc_get_ldpc_support = ath11k_hw_ipq8074_rx_desc_get_ldpc_support,
+	.rx_desc_get_mpdu_seq_ctl_vld = ath11k_hw_ipq8074_rx_desc_get_mpdu_seq_ctl_vld,
+	.rx_desc_get_mpdu_fc_valid = ath11k_hw_ipq8074_rx_desc_get_mpdu_fc_valid,
+#endif
+	.rx_desc_get_mpdu_start_seq_no = qwz_hw_ipq8074_rx_desc_get_mpdu_start_seq_no,
+	.rx_desc_get_msdu_len = qwz_hw_ipq8074_rx_desc_get_msdu_len,
+	.rx_desc_get_msdu_sgi = qwz_hw_ipq8074_rx_desc_get_msdu_sgi,
+	.rx_desc_get_msdu_rate_mcs = qwz_hw_ipq8074_rx_desc_get_msdu_rate_mcs,
+	.rx_desc_get_msdu_rx_bw = qwz_hw_ipq8074_rx_desc_get_msdu_rx_bw,
+	.rx_desc_get_msdu_freq = qwz_hw_ipq8074_rx_desc_get_msdu_freq,
+	.rx_desc_get_msdu_pkt_type = qwz_hw_ipq8074_rx_desc_get_msdu_pkt_type,
+	.rx_desc_get_msdu_nss = qwz_hw_ipq8074_rx_desc_get_msdu_nss,
+	.rx_desc_get_mpdu_tid = qwz_hw_ipq8074_rx_desc_get_mpdu_tid,
+	.rx_desc_get_mpdu_peer_id = qwz_hw_ipq8074_rx_desc_get_mpdu_peer_id,
+#if 0
+	.rx_desc_copy_attn_end_tlv = ath11k_hw_ipq8074_rx_desc_copy_attn_end,
+	.rx_desc_get_mpdu_start_tag = ath11k_hw_ipq8074_rx_desc_get_mpdu_start_tag,
+	.rx_desc_get_mpdu_ppdu_id = ath11k_hw_ipq8074_rx_desc_get_mpdu_ppdu_id,
+	.rx_desc_set_msdu_len = ath11k_hw_ipq8074_rx_desc_set_msdu_len,
+#endif
+	.rx_desc_get_attention = qwz_hw_ipq8074_rx_desc_get_attention,
+#ifdef notyet
+	.rx_desc_get_msdu_payload = ath11k_hw_ipq8074_rx_desc_get_msdu_payload,
+#endif
+	.reo_setup = qwz_hw_ipq8074_reo_setup,
+#ifdef notyet
+	.mpdu_info_get_peerid = ath11k_hw_ipq8074_mpdu_info_get_peerid,
+	.rx_desc_mac_addr2_valid = ath11k_hw_ipq8074_rx_desc_mac_addr2_valid,
+	.rx_desc_mpdu_start_addr2 = ath11k_hw_ipq8074_rx_desc_mpdu_start_addr2,
+	.get_ring_selector = ath11k_hw_ipq8074_get_tcl_ring_selector,
+#endif
+};
 
-#define ATH12K_RX_RING_MASK_0 0x1
-#define ATH12K_RX_RING_MASK_1 0x2
-#define ATH12K_RX_RING_MASK_2 0x4
-#define ATH12K_RX_RING_MASK_3 0x8
+const struct ath11k_hw_ops qca6390_ops = {
+	.get_hw_mac_from_pdev_id = qwz_hw_ipq8074_mac_from_pdev_id,
+	.wmi_init_config = qwz_init_wmi_config_qca6390,
+	.mac_id_to_pdev_id = qwz_hw_mac_id_to_pdev_id_qca6390,
+	.mac_id_to_srng_id = qwz_hw_mac_id_to_srng_id_qca6390,
+#if notyet
+	.tx_mesh_enable = ath11k_hw_ipq8074_tx_mesh_enable,
+#endif
+	.rx_desc_get_first_msdu = qwz_hw_ipq8074_rx_desc_get_first_msdu,
+	.rx_desc_get_last_msdu = qwz_hw_ipq8074_rx_desc_get_last_msdu,
+	.rx_desc_get_l3_pad_bytes = qwz_hw_ipq8074_rx_desc_get_l3_pad_bytes,
+	.rx_desc_get_hdr_status = qwz_hw_ipq8074_rx_desc_get_hdr_status,
+	.rx_desc_encrypt_valid = qwz_hw_ipq8074_rx_desc_encrypt_valid,
+	.rx_desc_get_encrypt_type = qwz_hw_ipq8074_rx_desc_get_encrypt_type,
+	.rx_desc_get_decap_type = qwz_hw_ipq8074_rx_desc_get_decap_type,
+#ifdef notyet
+	.rx_desc_get_mesh_ctl = ath11k_hw_ipq8074_rx_desc_get_mesh_ctl,
+	.rx_desc_get_ldpc_support = ath11k_hw_ipq8074_rx_desc_get_ldpc_support,
+	.rx_desc_get_mpdu_seq_ctl_vld = ath11k_hw_ipq8074_rx_desc_get_mpdu_seq_ctl_vld,
+	.rx_desc_get_mpdu_fc_valid = ath11k_hw_ipq8074_rx_desc_get_mpdu_fc_valid,
+#endif
+	.rx_desc_get_mpdu_start_seq_no = qwz_hw_ipq8074_rx_desc_get_mpdu_start_seq_no,
+	.rx_desc_get_msdu_len = qwz_hw_ipq8074_rx_desc_get_msdu_len,
+	.rx_desc_get_msdu_sgi = qwz_hw_ipq8074_rx_desc_get_msdu_sgi,
+	.rx_desc_get_msdu_rate_mcs = qwz_hw_ipq8074_rx_desc_get_msdu_rate_mcs,
+	.rx_desc_get_msdu_rx_bw = qwz_hw_ipq8074_rx_desc_get_msdu_rx_bw,
+	.rx_desc_get_msdu_freq = qwz_hw_ipq8074_rx_desc_get_msdu_freq,
+	.rx_desc_get_msdu_pkt_type = qwz_hw_ipq8074_rx_desc_get_msdu_pkt_type,
+	.rx_desc_get_msdu_nss = qwz_hw_ipq8074_rx_desc_get_msdu_nss,
+	.rx_desc_get_mpdu_tid = qwz_hw_ipq8074_rx_desc_get_mpdu_tid,
+	.rx_desc_get_mpdu_peer_id = qwz_hw_ipq8074_rx_desc_get_mpdu_peer_id,
+#if 0
+	.rx_desc_copy_attn_end_tlv = ath11k_hw_ipq8074_rx_desc_copy_attn_end,
+	.rx_desc_get_mpdu_start_tag = ath11k_hw_ipq8074_rx_desc_get_mpdu_start_tag,
+	.rx_desc_get_mpdu_ppdu_id = ath11k_hw_ipq8074_rx_desc_get_mpdu_ppdu_id,
+	.rx_desc_set_msdu_len = ath11k_hw_ipq8074_rx_desc_set_msdu_len,
+#endif
+	.rx_desc_get_attention = qwz_hw_ipq8074_rx_desc_get_attention,
+#ifdef notyet
+	.rx_desc_get_msdu_payload = ath11k_hw_ipq8074_rx_desc_get_msdu_payload,
+#endif
+	.reo_setup = qwz_hw_ipq8074_reo_setup,
+#ifdef notyet
+	.mpdu_info_get_peerid = ath11k_hw_ipq8074_mpdu_info_get_peerid,
+	.rx_desc_mac_addr2_valid = ath11k_hw_ipq8074_rx_desc_mac_addr2_valid,
+	.rx_desc_mpdu_start_addr2 = ath11k_hw_ipq8074_rx_desc_mpdu_start_addr2,
+	.get_ring_selector = ath11k_hw_ipq8074_get_tcl_ring_selector,
+#endif
+};
 
-#define ATH12K_RX_ERR_RING_MASK_0 0x1
+const struct ath11k_hw_ops qcn9074_ops = {
+	.get_hw_mac_from_pdev_id = qwz_hw_ipq6018_mac_from_pdev_id,
+	.wmi_init_config = qwz_init_wmi_config_ipq8074,
+	.mac_id_to_pdev_id = qwz_hw_mac_id_to_pdev_id_ipq8074,
+	.mac_id_to_srng_id = qwz_hw_mac_id_to_srng_id_ipq8074,
+#if notyet
+	.tx_mesh_enable = ath11k_hw_qcn9074_tx_mesh_enable,
+#endif
+	.rx_desc_get_first_msdu = qwz_hw_qcn9074_rx_desc_get_first_msdu,
+	.rx_desc_get_last_msdu = qwz_hw_qcn9074_rx_desc_get_last_msdu,
+	.rx_desc_get_l3_pad_bytes = qwz_hw_qcn9074_rx_desc_get_l3_pad_bytes,
+	.rx_desc_get_hdr_status = qwz_hw_qcn9074_rx_desc_get_hdr_status,
+	.rx_desc_encrypt_valid = qwz_hw_qcn9074_rx_desc_encrypt_valid,
+	.rx_desc_get_encrypt_type = qwz_hw_qcn9074_rx_desc_get_encrypt_type,
+	.rx_desc_get_decap_type = qwz_hw_qcn9074_rx_desc_get_decap_type,
+#ifdef notyet
+	.rx_desc_get_mesh_ctl = ath11k_hw_qcn9074_rx_desc_get_mesh_ctl,
+	.rx_desc_get_ldpc_support = ath11k_hw_qcn9074_rx_desc_get_ldpc_support,
+	.rx_desc_get_mpdu_seq_ctl_vld = ath11k_hw_qcn9074_rx_desc_get_mpdu_seq_ctl_vld,
+	.rx_desc_get_mpdu_fc_valid = ath11k_hw_qcn9074_rx_desc_get_mpdu_fc_valid,
+#endif
+	.rx_desc_get_mpdu_start_seq_no = qwz_hw_qcn9074_rx_desc_get_mpdu_start_seq_no,
+	.rx_desc_get_msdu_len = qwz_hw_qcn9074_rx_desc_get_msdu_len,
+	.rx_desc_get_msdu_sgi = qwz_hw_qcn9074_rx_desc_get_msdu_sgi,
+	.rx_desc_get_msdu_rate_mcs = qwz_hw_qcn9074_rx_desc_get_msdu_rate_mcs,
+	.rx_desc_get_msdu_rx_bw = qwz_hw_qcn9074_rx_desc_get_msdu_rx_bw,
+	.rx_desc_get_msdu_freq = qwz_hw_qcn9074_rx_desc_get_msdu_freq,
+	.rx_desc_get_msdu_pkt_type = qwz_hw_qcn9074_rx_desc_get_msdu_pkt_type,
+	.rx_desc_get_msdu_nss = qwz_hw_qcn9074_rx_desc_get_msdu_nss,
+	.rx_desc_get_mpdu_tid = qwz_hw_qcn9074_rx_desc_get_mpdu_tid,
+	.rx_desc_get_mpdu_peer_id = qwz_hw_qcn9074_rx_desc_get_mpdu_peer_id,
+#if 0
+	.rx_desc_copy_attn_end_tlv = ath11k_hw_qcn9074_rx_desc_copy_attn_end,
+	.rx_desc_get_mpdu_start_tag = ath11k_hw_qcn9074_rx_desc_get_mpdu_start_tag,
+	.rx_desc_get_mpdu_ppdu_id = ath11k_hw_qcn9074_rx_desc_get_mpdu_ppdu_id,
+	.rx_desc_set_msdu_len = ath11k_hw_qcn9074_rx_desc_set_msdu_len,
+#endif
+	.rx_desc_get_attention = qwz_hw_qcn9074_rx_desc_get_attention,
+#ifdef notyet
+	.rx_desc_get_msdu_payload = ath11k_hw_qcn9074_rx_desc_get_msdu_payload,
+#endif
+	.reo_setup = qwz_hw_ipq8074_reo_setup,
+#ifdef notyet
+	.mpdu_info_get_peerid = ath11k_hw_ipq8074_mpdu_info_get_peerid,
+	.rx_desc_mac_addr2_valid = ath11k_hw_ipq9074_rx_desc_mac_addr2_valid,
+	.rx_desc_mpdu_start_addr2 = ath11k_hw_ipq9074_rx_desc_mpdu_start_addr2,
+	.get_ring_selector = ath11k_hw_ipq8074_get_tcl_ring_selector,
+#endif
+};
 
-#define ATH12K_RX_WBM_REL_RING_MASK_0 0x1
+const struct ath11k_hw_ops wcn6855_ops = {
+	.get_hw_mac_from_pdev_id = qwz_hw_ipq8074_mac_from_pdev_id,
+	.wmi_init_config = qwz_init_wmi_config_qca6390,
+	.mac_id_to_pdev_id = qwz_hw_mac_id_to_pdev_id_qca6390,
+	.mac_id_to_srng_id = qwz_hw_mac_id_to_srng_id_qca6390,
+#if notyet
+	.tx_mesh_enable = ath11k_hw_wcn6855_tx_mesh_enable,
+#endif
+	.rx_desc_get_first_msdu = qwz_hw_wcn6855_rx_desc_get_first_msdu,
+	.rx_desc_get_last_msdu = qwz_hw_wcn6855_rx_desc_get_last_msdu,
+	.rx_desc_get_l3_pad_bytes = qwz_hw_wcn6855_rx_desc_get_l3_pad_bytes,
+	.rx_desc_get_hdr_status = qwz_hw_wcn6855_rx_desc_get_hdr_status,
+	.rx_desc_encrypt_valid = qwz_hw_wcn6855_rx_desc_encrypt_valid,
+	.rx_desc_get_encrypt_type = qwz_hw_wcn6855_rx_desc_get_encrypt_type,
+	.rx_desc_get_decap_type = qwz_hw_wcn6855_rx_desc_get_decap_type,
+#ifdef notyet
+	.rx_desc_get_mesh_ctl = ath11k_hw_wcn6855_rx_desc_get_mesh_ctl,
+	.rx_desc_get_ldpc_support = ath11k_hw_wcn6855_rx_desc_get_ldpc_support,
+	.rx_desc_get_mpdu_seq_ctl_vld = ath11k_hw_wcn6855_rx_desc_get_mpdu_seq_ctl_vld,
+	.rx_desc_get_mpdu_fc_valid = ath11k_hw_wcn6855_rx_desc_get_mpdu_fc_valid,
+#endif
+	.rx_desc_get_mpdu_start_seq_no = qwz_hw_wcn6855_rx_desc_get_mpdu_start_seq_no,
+	.rx_desc_get_msdu_len = qwz_hw_wcn6855_rx_desc_get_msdu_len,
+	.rx_desc_get_msdu_sgi = qwz_hw_wcn6855_rx_desc_get_msdu_sgi,
+	.rx_desc_get_msdu_rate_mcs = qwz_hw_wcn6855_rx_desc_get_msdu_rate_mcs,
+	.rx_desc_get_msdu_rx_bw = qwz_hw_wcn6855_rx_desc_get_msdu_rx_bw,
+	.rx_desc_get_msdu_freq = qwz_hw_wcn6855_rx_desc_get_msdu_freq,
+	.rx_desc_get_msdu_pkt_type = qwz_hw_wcn6855_rx_desc_get_msdu_pkt_type,
+	.rx_desc_get_msdu_nss = qwz_hw_wcn6855_rx_desc_get_msdu_nss,
+	.rx_desc_get_mpdu_tid = qwz_hw_wcn6855_rx_desc_get_mpdu_tid,
+	.rx_desc_get_mpdu_peer_id = qwz_hw_wcn6855_rx_desc_get_mpdu_peer_id,
+#if 0
+	.rx_desc_copy_attn_end_tlv = ath11k_hw_wcn6855_rx_desc_copy_attn_end,
+	.rx_desc_get_mpdu_start_tag = ath11k_hw_wcn6855_rx_desc_get_mpdu_start_tag,
+	.rx_desc_get_mpdu_ppdu_id = ath11k_hw_wcn6855_rx_desc_get_mpdu_ppdu_id,
+	.rx_desc_set_msdu_len = ath11k_hw_wcn6855_rx_desc_set_msdu_len,
+#endif
+	.rx_desc_get_attention = qwz_hw_wcn6855_rx_desc_get_attention,
+#ifdef notyet
+	.rx_desc_get_msdu_payload = ath11k_hw_wcn6855_rx_desc_get_msdu_payload,
+#endif
+	.reo_setup = qwz_hw_wcn6855_reo_setup,
+#ifdef notyet
+	.mpdu_info_get_peerid = ath11k_hw_wcn6855_mpdu_info_get_peerid,
+	.rx_desc_mac_addr2_valid = ath11k_hw_wcn6855_rx_desc_mac_addr2_valid,
+	.rx_desc_mpdu_start_addr2 = ath11k_hw_wcn6855_rx_desc_mpdu_start_addr2,
+	.get_ring_selector = ath11k_hw_ipq8074_get_tcl_ring_selector,
+#endif
+};
 
-#define ATH12K_REO_STATUS_RING_MASK_0 0x1
+const struct ath11k_hw_ops wcn6750_ops = {
+	.get_hw_mac_from_pdev_id = qwz_hw_ipq8074_mac_from_pdev_id,
+	.wmi_init_config = qwz_init_wmi_config_qca6390,
+	.mac_id_to_pdev_id = qwz_hw_mac_id_to_pdev_id_qca6390,
+	.mac_id_to_srng_id = qwz_hw_mac_id_to_srng_id_qca6390,
+#if notyet
+	.tx_mesh_enable = ath11k_hw_qcn9074_tx_mesh_enable,
+#endif
+	.rx_desc_get_first_msdu = qwz_hw_qcn9074_rx_desc_get_first_msdu,
+	.rx_desc_get_last_msdu = qwz_hw_qcn9074_rx_desc_get_last_msdu,
+	.rx_desc_get_l3_pad_bytes = qwz_hw_qcn9074_rx_desc_get_l3_pad_bytes,
+	.rx_desc_get_hdr_status = qwz_hw_qcn9074_rx_desc_get_hdr_status,
+	.rx_desc_encrypt_valid = qwz_hw_qcn9074_rx_desc_encrypt_valid,
+	.rx_desc_get_encrypt_type = qwz_hw_qcn9074_rx_desc_get_encrypt_type,
+	.rx_desc_get_decap_type = qwz_hw_qcn9074_rx_desc_get_decap_type,
+#ifdef notyet
+	.rx_desc_get_mesh_ctl = ath11k_hw_qcn9074_rx_desc_get_mesh_ctl,
+	.rx_desc_get_ldpc_support = ath11k_hw_qcn9074_rx_desc_get_ldpc_support,
+	.rx_desc_get_mpdu_seq_ctl_vld = ath11k_hw_qcn9074_rx_desc_get_mpdu_seq_ctl_vld,
+	.rx_desc_get_mpdu_fc_valid = ath11k_hw_qcn9074_rx_desc_get_mpdu_fc_valid,
+#endif
+	.rx_desc_get_mpdu_start_seq_no = qwz_hw_qcn9074_rx_desc_get_mpdu_start_seq_no,
+	.rx_desc_get_msdu_len = qwz_hw_qcn9074_rx_desc_get_msdu_len,
+	.rx_desc_get_msdu_sgi = qwz_hw_qcn9074_rx_desc_get_msdu_sgi,
+	.rx_desc_get_msdu_rate_mcs = qwz_hw_qcn9074_rx_desc_get_msdu_rate_mcs,
+	.rx_desc_get_msdu_rx_bw = qwz_hw_qcn9074_rx_desc_get_msdu_rx_bw,
+	.rx_desc_get_msdu_freq = qwz_hw_qcn9074_rx_desc_get_msdu_freq,
+	.rx_desc_get_msdu_pkt_type = qwz_hw_qcn9074_rx_desc_get_msdu_pkt_type,
+	.rx_desc_get_msdu_nss = qwz_hw_qcn9074_rx_desc_get_msdu_nss,
+	.rx_desc_get_mpdu_tid = qwz_hw_qcn9074_rx_desc_get_mpdu_tid,
+	.rx_desc_get_mpdu_peer_id = qwz_hw_qcn9074_rx_desc_get_mpdu_peer_id,
+#if 0
+	.rx_desc_copy_attn_end_tlv = ath11k_hw_qcn9074_rx_desc_copy_attn_end,
+	.rx_desc_get_mpdu_start_tag = ath11k_hw_qcn9074_rx_desc_get_mpdu_start_tag,
+	.rx_desc_get_mpdu_ppdu_id = ath11k_hw_qcn9074_rx_desc_get_mpdu_ppdu_id,
+	.rx_desc_set_msdu_len = ath11k_hw_qcn9074_rx_desc_set_msdu_len,
+#endif
+	.rx_desc_get_attention = qwz_hw_qcn9074_rx_desc_get_attention,
+#ifdef notyet
+	.rx_desc_get_msdu_payload = ath11k_hw_qcn9074_rx_desc_get_msdu_payload,
+#endif
+	.reo_setup = qwz_hw_wcn6855_reo_setup,
+#ifdef notyet
+	.mpdu_info_get_peerid = ath11k_hw_ipq8074_mpdu_info_get_peerid,
+	.rx_desc_mac_addr2_valid = ath11k_hw_ipq9074_rx_desc_mac_addr2_valid,
+	.rx_desc_mpdu_start_addr2 = ath11k_hw_ipq9074_rx_desc_mpdu_start_addr2,
+	.get_ring_selector = ath11k_hw_wcn6750_get_tcl_ring_selector,
+#endif
+};
 
-#define ATH12K_HOST2RXDMA_RING_MASK_0 0x1
+#define ATH11K_TX_RING_MASK_0 BIT(0)
+#define ATH11K_TX_RING_MASK_1 BIT(1)
+#define ATH11K_TX_RING_MASK_2 BIT(2)
+#define ATH11K_TX_RING_MASK_3 BIT(3)
+#define ATH11K_TX_RING_MASK_4 BIT(4)
 
-#define ATH12K_RX_MON_STATUS_RING_MASK_0 0x1
-#define ATH12K_RX_MON_STATUS_RING_MASK_1 0x2
-#define ATH12K_RX_MON_STATUS_RING_MASK_2 0x4
+#define ATH11K_RX_RING_MASK_0 0x1
+#define ATH11K_RX_RING_MASK_1 0x2
+#define ATH11K_RX_RING_MASK_2 0x4
+#define ATH11K_RX_RING_MASK_3 0x8
 
-#define ATH12K_TX_MON_RING_MASK_0 0x1
-#define ATH12K_TX_MON_RING_MASK_1 0x2
+#define ATH11K_RX_ERR_RING_MASK_0 0x1
 
-const struct ath12k_hw_ring_mask ath12k_hw_ring_mask_wcn7850 = {
+#define ATH11K_RX_WBM_REL_RING_MASK_0 0x1
+
+#define ATH11K_REO_STATUS_RING_MASK_0 0x1
+
+#define ATH11K_RXDMA2HOST_RING_MASK_0 0x1
+#define ATH11K_RXDMA2HOST_RING_MASK_1 0x2
+#define ATH11K_RXDMA2HOST_RING_MASK_2 0x4
+
+#define ATH11K_HOST2RXDMA_RING_MASK_0 0x1
+#define ATH11K_HOST2RXDMA_RING_MASK_1 0x2
+#define ATH11K_HOST2RXDMA_RING_MASK_2 0x4
+
+#define ATH11K_RX_MON_STATUS_RING_MASK_0 0x1
+#define ATH11K_RX_MON_STATUS_RING_MASK_1 0x2
+#define ATH11K_RX_MON_STATUS_RING_MASK_2 0x4
+
+const struct ath11k_hw_ring_mask ath11k_hw_ring_mask_ipq8074 = {
 	.tx  = {
-		ATH12K_TX_RING_MASK_0,
-		ATH12K_TX_RING_MASK_1,
-		ATH12K_TX_RING_MASK_2,
+		ATH11K_TX_RING_MASK_0,
+		ATH11K_TX_RING_MASK_1,
+		ATH11K_TX_RING_MASK_2,
 	},
-	.rx_mon_dest = {
+	.rx_mon_status = {
+		0, 0, 0, 0,
+		ATH11K_RX_MON_STATUS_RING_MASK_0,
+		ATH11K_RX_MON_STATUS_RING_MASK_1,
+		ATH11K_RX_MON_STATUS_RING_MASK_2,
 	},
 	.rx = {
-		0, 0, 0,
-		ATH12K_RX_RING_MASK_0,
-		ATH12K_RX_RING_MASK_1,
-		ATH12K_RX_RING_MASK_2,
-		ATH12K_RX_RING_MASK_3,
+		0, 0, 0, 0, 0, 0, 0,
+		ATH11K_RX_RING_MASK_0,
+		ATH11K_RX_RING_MASK_1,
+		ATH11K_RX_RING_MASK_2,
+		ATH11K_RX_RING_MASK_3,
 	},
 	.rx_err = {
-		ATH12K_RX_ERR_RING_MASK_0,
+		ATH11K_RX_ERR_RING_MASK_0,
 	},
 	.rx_wbm_rel = {
-		ATH12K_RX_WBM_REL_RING_MASK_0,
+		ATH11K_RX_WBM_REL_RING_MASK_0,
 	},
 	.reo_status = {
-		ATH12K_REO_STATUS_RING_MASK_0,
+		ATH11K_REO_STATUS_RING_MASK_0,
+	},
+	.rxdma2host = {
+		ATH11K_RXDMA2HOST_RING_MASK_0,
+		ATH11K_RXDMA2HOST_RING_MASK_1,
+		ATH11K_RXDMA2HOST_RING_MASK_2,
+	},
+	.host2rxdma = {
+		ATH11K_HOST2RXDMA_RING_MASK_0,
+		ATH11K_HOST2RXDMA_RING_MASK_1,
+		ATH11K_HOST2RXDMA_RING_MASK_2,
+	},
+};
+
+const struct ath11k_hw_ring_mask ath11k_hw_ring_mask_qca6390 = {
+	.tx  = {
+		ATH11K_TX_RING_MASK_0,
+	},
+	.rx_mon_status = {
+		0, 0, 0, 0,
+		ATH11K_RX_MON_STATUS_RING_MASK_0,
+		ATH11K_RX_MON_STATUS_RING_MASK_1,
+		ATH11K_RX_MON_STATUS_RING_MASK_2,
+	},
+	.rx = {
+		0, 0, 0, 0, 0, 0, 0,
+		ATH11K_RX_RING_MASK_0,
+		ATH11K_RX_RING_MASK_1,
+		ATH11K_RX_RING_MASK_2,
+		ATH11K_RX_RING_MASK_3,
+	},
+	.rx_err = {
+		ATH11K_RX_ERR_RING_MASK_0,
+	},
+	.rx_wbm_rel = {
+		ATH11K_RX_WBM_REL_RING_MASK_0,
+	},
+	.reo_status = {
+		ATH11K_REO_STATUS_RING_MASK_0,
+	},
+	.rxdma2host = {
+		ATH11K_RXDMA2HOST_RING_MASK_0,
+		ATH11K_RXDMA2HOST_RING_MASK_1,
+		ATH11K_RXDMA2HOST_RING_MASK_2,
 	},
 	.host2rxdma = {
 	},
-	.tx_mon_dest = {
+};
+
+const struct ath11k_hw_ring_mask ath11k_hw_ring_mask_qcn9074 = {
+	.tx  = {
+		ATH11K_TX_RING_MASK_0,
+		ATH11K_TX_RING_MASK_1,
+		ATH11K_TX_RING_MASK_2,
+	},
+	.rx_mon_status = {
+		0, 0, 0,
+		ATH11K_RX_MON_STATUS_RING_MASK_0,
+		ATH11K_RX_MON_STATUS_RING_MASK_1,
+		ATH11K_RX_MON_STATUS_RING_MASK_2,
+	},
+	.rx = {
+		0, 0, 0, 0,
+		ATH11K_RX_RING_MASK_0,
+		ATH11K_RX_RING_MASK_1,
+		ATH11K_RX_RING_MASK_2,
+		ATH11K_RX_RING_MASK_3,
+	},
+	.rx_err = {
+		0, 0, 0,
+		ATH11K_RX_ERR_RING_MASK_0,
+	},
+	.rx_wbm_rel = {
+		0, 0, 0,
+		ATH11K_RX_WBM_REL_RING_MASK_0,
+	},
+	.reo_status = {
+		0, 0, 0,
+		ATH11K_REO_STATUS_RING_MASK_0,
+	},
+	.rxdma2host = {
+		0, 0, 0,
+		ATH11K_RXDMA2HOST_RING_MASK_0,
+	},
+	.host2rxdma = {
+		0, 0, 0,
+		ATH11K_HOST2RXDMA_RING_MASK_0,
+	},
+};
+
+const struct ath11k_hw_ring_mask ath11k_hw_ring_mask_wcn6750 = {
+	.tx  = {
+		ATH11K_TX_RING_MASK_0,
+		0,
+		ATH11K_TX_RING_MASK_2,
+		0,
+		ATH11K_TX_RING_MASK_4,
+	},
+	.rx_mon_status = {
+		0, 0, 0, 0, 0, 0,
+		ATH11K_RX_MON_STATUS_RING_MASK_0,
+	},
+	.rx = {
+		0, 0, 0, 0, 0, 0, 0,
+		ATH11K_RX_RING_MASK_0,
+		ATH11K_RX_RING_MASK_1,
+		ATH11K_RX_RING_MASK_2,
+		ATH11K_RX_RING_MASK_3,
+	},
+	.rx_err = {
+		0, ATH11K_RX_ERR_RING_MASK_0,
+	},
+	.rx_wbm_rel = {
+		0, ATH11K_RX_WBM_REL_RING_MASK_0,
+	},
+	.reo_status = {
+		0, ATH11K_REO_STATUS_RING_MASK_0,
+	},
+	.rxdma2host = {
+		ATH11K_RXDMA2HOST_RING_MASK_0,
+		ATH11K_RXDMA2HOST_RING_MASK_1,
+		ATH11K_RXDMA2HOST_RING_MASK_2,
+	},
+	.host2rxdma = {
 	},
 };
 
 /* Target firmware's Copy Engine configuration. */
-const struct ce_pipe_config ath12k_target_ce_config_wlan_wcn7850[] = {
+const struct ce_pipe_config ath11k_target_ce_config_wlan_ipq8074[] = {
+	/* CE0: host->target HTC control and raw streams */
+	{
+		.pipenum = htole32(0),
+		.pipedir = htole32(PIPEDIR_OUT),
+		.nentries = htole32(32),
+		.nbytes_max = htole32(2048),
+		.flags = htole32(CE_ATTR_FLAGS),
+		.reserved = htole32(0),
+	},
+
+	/* CE1: target->host HTT + HTC control */
+	{
+		.pipenum = htole32(1),
+		.pipedir = htole32(PIPEDIR_IN),
+		.nentries = htole32(32),
+		.nbytes_max = htole32(2048),
+		.flags = htole32(CE_ATTR_FLAGS),
+		.reserved = htole32(0),
+	},
+
+	/* CE2: target->host WMI */
+	{
+		.pipenum = htole32(2),
+		.pipedir = htole32(PIPEDIR_IN),
+		.nentries = htole32(32),
+		.nbytes_max = htole32(2048),
+		.flags = htole32(CE_ATTR_FLAGS),
+		.reserved = htole32(0),
+	},
+
+	/* CE3: host->target WMI */
+	{
+		.pipenum = htole32(3),
+		.pipedir = htole32(PIPEDIR_OUT),
+		.nentries = htole32(32),
+		.nbytes_max = htole32(2048),
+		.flags = htole32(CE_ATTR_FLAGS),
+		.reserved = htole32(0),
+	},
+
+	/* CE4: host->target HTT */
+	{
+		.pipenum = htole32(4),
+		.pipedir = htole32(PIPEDIR_OUT),
+		.nentries = htole32(256),
+		.nbytes_max = htole32(256),
+		.flags = htole32(CE_ATTR_FLAGS | CE_ATTR_DIS_INTR),
+		.reserved = htole32(0),
+	},
+
+	/* CE5: target->host Pktlog */
+	{
+		.pipenum = htole32(5),
+		.pipedir = htole32(PIPEDIR_IN),
+		.nentries = htole32(32),
+		.nbytes_max = htole32(2048),
+		.flags = htole32(0),
+		.reserved = htole32(0),
+	},
+
+	/* CE6: Reserved for target autonomous hif_memcpy */
+	{
+		.pipenum = htole32(6),
+		.pipedir = htole32(PIPEDIR_INOUT),
+		.nentries = htole32(32),
+		.nbytes_max = htole32(65535),
+		.flags = htole32(CE_ATTR_FLAGS),
+		.reserved = htole32(0),
+	},
+
+	/* CE7 used only by Host */
+	{
+		.pipenum = htole32(7),
+		.pipedir = htole32(PIPEDIR_OUT),
+		.nentries = htole32(32),
+		.nbytes_max = htole32(2048),
+		.flags = htole32(CE_ATTR_FLAGS),
+		.reserved = htole32(0),
+	},
+
+	/* CE8 target->host used only by IPA */
+	{
+		.pipenum = htole32(8),
+		.pipedir = htole32(PIPEDIR_INOUT),
+		.nentries = htole32(32),
+		.nbytes_max = htole32(65535),
+		.flags = htole32(CE_ATTR_FLAGS),
+		.reserved = htole32(0),
+	},
+
+	/* CE9 host->target HTT */
+	{
+		.pipenum = htole32(9),
+		.pipedir = htole32(PIPEDIR_OUT),
+		.nentries = htole32(32),
+		.nbytes_max = htole32(2048),
+		.flags = htole32(CE_ATTR_FLAGS),
+		.reserved = htole32(0),
+	},
+
+	/* CE10 target->host HTT */
+	{
+		.pipenum = htole32(10),
+		.pipedir = htole32(PIPEDIR_INOUT_H2H),
+		.nentries = htole32(0),
+		.nbytes_max = htole32(0),
+		.flags = htole32(CE_ATTR_FLAGS),
+		.reserved = htole32(0),
+	},
+
+	/* CE11 Not used */
+};
+
+/* Map from service/endpoint to Copy Engine.
+ * This table is derived from the CE_PCI TABLE, above.
+ * It is passed to the Target at startup for use by firmware.
+ */
+const struct service_to_pipe ath11k_target_service_to_ce_map_wlan_ipq8074[] = {
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_DATA_VO),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(3),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_DATA_VO),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(2),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_DATA_BK),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(3),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_DATA_BK),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(2),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_DATA_BE),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(3),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_DATA_BE),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(2),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_DATA_VI),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(3),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_DATA_VI),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(2),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_CONTROL),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(3),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_CONTROL),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(2),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_CONTROL_MAC1),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(7),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_CONTROL_MAC1),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(2),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_CONTROL_MAC2),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(9),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_CONTROL_MAC2),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(2),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_RSVD_CTRL),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(0),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_RSVD_CTRL),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(1),
+	},
+	{ /* not used */
+		.service_id = htole32(ATH11K_HTC_SVC_ID_TEST_RAW_STREAMS),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(0),
+	},
+	{ /* not used */
+		.service_id = htole32(ATH11K_HTC_SVC_ID_TEST_RAW_STREAMS),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(1),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_HTT_DATA_MSG),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(4),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_HTT_DATA_MSG),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(1),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_PKT_LOG),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(5),
+	},
+
+	/* (Additions here) */
+
+	{ /* terminator entry */ }
+};
+
+const struct service_to_pipe ath11k_target_service_to_ce_map_wlan_ipq6018[] = {
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_DATA_VO),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(3),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_DATA_VO),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(2),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_DATA_BK),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(3),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_DATA_BK),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(2),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_DATA_BE),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(3),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_DATA_BE),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(2),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_DATA_VI),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(3),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_DATA_VI),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(2),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_CONTROL),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(3),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_CONTROL),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(2),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_CONTROL_MAC1),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(7),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_WMI_CONTROL_MAC1),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(2),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_RSVD_CTRL),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(0),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_RSVD_CTRL),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(1),
+	},
+	{ /* not used */
+		.service_id = htole32(ATH11K_HTC_SVC_ID_TEST_RAW_STREAMS),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(0),
+	},
+	{ /* not used */
+		.service_id = htole32(ATH11K_HTC_SVC_ID_TEST_RAW_STREAMS),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(1),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_HTT_DATA_MSG),
+		.pipedir = htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		.pipenum = htole32(4),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_HTT_DATA_MSG),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(1),
+	},
+	{
+		.service_id = htole32(ATH11K_HTC_SVC_ID_PKT_LOG),
+		.pipedir = htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		.pipenum = htole32(5),
+	},
+
+	/* (Additions here) */
+
+	{ /* terminator entry */ }
+};
+
+/* Target firmware's Copy Engine configuration. */
+const struct ce_pipe_config ath11k_target_ce_config_wlan_qca6390[] = {
 	/* CE0: host->target HTC control and raw streams */
 	{
 		.pipenum = htole32(0),
@@ -2432,74 +3077,74 @@ const struct ce_pipe_config ath12k_target_ce_config_wlan_wcn7850[] = {
  * This table is derived from the CE_PCI TABLE, above.
  * It is passed to the Target at startup for use by firmware.
  */
-const struct service_to_pipe ath12k_target_service_to_ce_map_wlan_wcn7850[] = {
+const struct service_to_pipe ath11k_target_service_to_ce_map_wlan_qca6390[] = {
 	{
-		htole32(ATH12K_HTC_SVC_ID_WMI_DATA_VO),
+		htole32(ATH11K_HTC_SVC_ID_WMI_DATA_VO),
 		htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
 		htole32(3),
 	},
 	{
-		htole32(ATH12K_HTC_SVC_ID_WMI_DATA_VO),
+		htole32(ATH11K_HTC_SVC_ID_WMI_DATA_VO),
 		htole32(PIPEDIR_IN),	/* in = DL = target -> host */
 		htole32(2),
 	},
 	{
-		htole32(ATH12K_HTC_SVC_ID_WMI_DATA_BK),
+		htole32(ATH11K_HTC_SVC_ID_WMI_DATA_BK),
 		htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
 		htole32(3),
 	},
 	{
-		htole32(ATH12K_HTC_SVC_ID_WMI_DATA_BK),
+		htole32(ATH11K_HTC_SVC_ID_WMI_DATA_BK),
 		htole32(PIPEDIR_IN),	/* in = DL = target -> host */
 		htole32(2),
 	},
 	{
-		htole32(ATH12K_HTC_SVC_ID_WMI_DATA_BE),
+		htole32(ATH11K_HTC_SVC_ID_WMI_DATA_BE),
 		htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
 		htole32(3),
 	},
 	{
-		htole32(ATH12K_HTC_SVC_ID_WMI_DATA_BE),
+		htole32(ATH11K_HTC_SVC_ID_WMI_DATA_BE),
 		htole32(PIPEDIR_IN),	/* in = DL = target -> host */
 		htole32(2),
 	},
 	{
-		htole32(ATH12K_HTC_SVC_ID_WMI_DATA_VI),
+		htole32(ATH11K_HTC_SVC_ID_WMI_DATA_VI),
 		htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
 		htole32(3),
 	},
 	{
-		htole32(ATH12K_HTC_SVC_ID_WMI_DATA_VI),
+		htole32(ATH11K_HTC_SVC_ID_WMI_DATA_VI),
 		htole32(PIPEDIR_IN),	/* in = DL = target -> host */
 		htole32(2),
 	},
 	{
-		htole32(ATH12K_HTC_SVC_ID_WMI_CONTROL),
+		htole32(ATH11K_HTC_SVC_ID_WMI_CONTROL),
 		htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
 		htole32(3),
 	},
 	{
-		htole32(ATH12K_HTC_SVC_ID_WMI_CONTROL),
+		htole32(ATH11K_HTC_SVC_ID_WMI_CONTROL),
 		htole32(PIPEDIR_IN),	/* in = DL = target -> host */
 		htole32(2),
 	},
 	{
-		htole32(ATH12K_HTC_SVC_ID_RSVD_CTRL),
+		htole32(ATH11K_HTC_SVC_ID_RSVD_CTRL),
 		htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
 		htole32(0),
 	},
 	{
-		htole32(ATH12K_HTC_SVC_ID_RSVD_CTRL),
+		htole32(ATH11K_HTC_SVC_ID_RSVD_CTRL),
 		htole32(PIPEDIR_IN),	/* in = DL = target -> host */
 		htole32(2),
 	},
 	{
-		htole32(ATH12K_HTC_SVC_ID_HTT_DATA_MSG),
+		htole32(ATH11K_HTC_SVC_ID_HTT_DATA_MSG),
 		htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
 		htole32(4),
 	},
 	{
-		htole32(ATH12K_HTC_SVC_ID_HTT_DATA_MSG),
+		htole32(ATH11K_HTC_SVC_ID_HTT_DATA_MSG),
 		htole32(PIPEDIR_IN),	/* in = DL = target -> host */
 		htole32(1),
 	},
@@ -2513,9 +3158,311 @@ const struct service_to_pipe ath12k_target_service_to_ce_map_wlan_wcn7850[] = {
 	},
 };
 
-#define QWZ_CE_COUNT_WCN7850	9
+/* Target firmware's Copy Engine configuration. */
+const struct ce_pipe_config ath11k_target_ce_config_wlan_qcn9074[] = {
+	/* CE0: host->target HTC control and raw streams */
+	{
+		.pipenum = htole32(0),
+		.pipedir = htole32(PIPEDIR_OUT),
+		.nentries = htole32(32),
+		.nbytes_max = htole32(2048),
+		.flags = htole32(CE_ATTR_FLAGS),
+		.reserved = htole32(0),
+	},
 
-const struct ce_attr qwz_host_ce_config_wcn7850[QWZ_CE_COUNT_WCN7850] = {
+	/* CE1: target->host HTT + HTC control */
+	{
+		.pipenum = htole32(1),
+		.pipedir = htole32(PIPEDIR_IN),
+		.nentries = htole32(32),
+		.nbytes_max = htole32(2048),
+		.flags = htole32(CE_ATTR_FLAGS),
+		.reserved = htole32(0),
+	},
+
+	/* CE2: target->host WMI */
+	{
+		.pipenum = htole32(2),
+		.pipedir = htole32(PIPEDIR_IN),
+		.nentries = htole32(32),
+		.nbytes_max = htole32(2048),
+		.flags = htole32(CE_ATTR_FLAGS),
+		.reserved = htole32(0),
+	},
+
+	/* CE3: host->target WMI */
+	{
+		.pipenum = htole32(3),
+		.pipedir = htole32(PIPEDIR_OUT),
+		.nentries = htole32(32),
+		.nbytes_max = htole32(2048),
+		.flags = htole32(CE_ATTR_FLAGS),
+		.reserved = htole32(0),
+	},
+
+	/* CE4: host->target HTT */
+	{
+		.pipenum = htole32(4),
+		.pipedir = htole32(PIPEDIR_OUT),
+		.nentries = htole32(256),
+		.nbytes_max = htole32(256),
+		.flags = htole32(CE_ATTR_FLAGS | CE_ATTR_DIS_INTR),
+		.reserved = htole32(0),
+	},
+
+	/* CE5: target->host Pktlog */
+	{
+		.pipenum = htole32(5),
+		.pipedir = htole32(PIPEDIR_IN),
+		.nentries = htole32(32),
+		.nbytes_max = htole32(2048),
+		.flags = htole32(CE_ATTR_FLAGS),
+		.reserved = htole32(0),
+	},
+
+	/* CE6: Reserved for target autonomous hif_memcpy */
+	{
+		.pipenum = htole32(6),
+		.pipedir = htole32(PIPEDIR_INOUT),
+		.nentries = htole32(32),
+		.nbytes_max = htole32(16384),
+		.flags = htole32(CE_ATTR_FLAGS),
+		.reserved = htole32(0),
+	},
+
+	/* CE7 used only by Host */
+	{
+		.pipenum = htole32(7),
+		.pipedir = htole32(PIPEDIR_INOUT_H2H),
+		.nentries = htole32(0),
+		.nbytes_max = htole32(0),
+		.flags = htole32(CE_ATTR_FLAGS | CE_ATTR_DIS_INTR),
+		.reserved = htole32(0),
+	},
+
+	/* CE8 target->host used only by IPA */
+	{
+		.pipenum = htole32(8),
+		.pipedir = htole32(PIPEDIR_INOUT),
+		.nentries = htole32(32),
+		.nbytes_max = htole32(16384),
+		.flags = htole32(CE_ATTR_FLAGS),
+		.reserved = htole32(0),
+	},
+	/* CE 9, 10, 11 are used by MHI driver */
+};
+
+/* Map from service/endpoint to Copy Engine.
+ * This table is derived from the CE_PCI TABLE, above.
+ * It is passed to the Target at startup for use by firmware.
+ */
+const struct service_to_pipe ath11k_target_service_to_ce_map_wlan_qcn9074[] = {
+	{
+		htole32(ATH11K_HTC_SVC_ID_WMI_DATA_VO),
+		htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		htole32(3),
+	},
+	{
+		htole32(ATH11K_HTC_SVC_ID_WMI_DATA_VO),
+		htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		htole32(2),
+	},
+	{
+		htole32(ATH11K_HTC_SVC_ID_WMI_DATA_BK),
+		htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		htole32(3),
+	},
+	{
+		htole32(ATH11K_HTC_SVC_ID_WMI_DATA_BK),
+		htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		htole32(2),
+	},
+	{
+		htole32(ATH11K_HTC_SVC_ID_WMI_DATA_BE),
+		htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		htole32(3),
+	},
+	{
+		htole32(ATH11K_HTC_SVC_ID_WMI_DATA_BE),
+		htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		htole32(2),
+	},
+	{
+		htole32(ATH11K_HTC_SVC_ID_WMI_DATA_VI),
+		htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		htole32(3),
+	},
+	{
+		htole32(ATH11K_HTC_SVC_ID_WMI_DATA_VI),
+		htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		htole32(2),
+	},
+	{
+		htole32(ATH11K_HTC_SVC_ID_WMI_CONTROL),
+		htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		htole32(3),
+	},
+	{
+		htole32(ATH11K_HTC_SVC_ID_WMI_CONTROL),
+		htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		htole32(2),
+	},
+	{
+		htole32(ATH11K_HTC_SVC_ID_RSVD_CTRL),
+		htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		htole32(0),
+	},
+	{
+		htole32(ATH11K_HTC_SVC_ID_RSVD_CTRL),
+		htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		htole32(1),
+	},
+	{
+		htole32(ATH11K_HTC_SVC_ID_TEST_RAW_STREAMS),
+		htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		htole32(0),
+	},
+	{
+		htole32(ATH11K_HTC_SVC_ID_TEST_RAW_STREAMS),
+		htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		htole32(1),
+	},
+	{
+		htole32(ATH11K_HTC_SVC_ID_HTT_DATA_MSG),
+		htole32(PIPEDIR_OUT),	/* out = UL = host -> target */
+		htole32(4),
+	},
+	{
+		htole32(ATH11K_HTC_SVC_ID_HTT_DATA_MSG),
+		htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		htole32(1),
+	},
+	{
+		htole32(ATH11K_HTC_SVC_ID_PKT_LOG),
+		htole32(PIPEDIR_IN),	/* in = DL = target -> host */
+		htole32(5),
+	},
+
+	/* (Additions here) */
+
+	{ /* must be last */
+		htole32(0),
+		htole32(0),
+		htole32(0),
+	},
+};
+
+#define QWZ_CE_COUNT_IPQ8074	21
+
+const struct ce_attr qwz_host_ce_config_ipq8074[QWZ_CE_COUNT_IPQ8074] = {
+	/* CE0: host->target HTC control and raw streams */
+	{
+		.flags = CE_ATTR_FLAGS,
+		.src_nentries = 16,
+		.src_sz_max = 2048,
+		.dest_nentries = 0,
+		.send_cb = qwz_htc_tx_completion_handler,
+	},
+
+	/* CE1: target->host HTT + HTC control */
+	{
+		.flags = CE_ATTR_FLAGS,
+		.src_nentries = 0,
+		.src_sz_max = 2048,
+		.dest_nentries = 512,
+		.recv_cb = qwz_htc_rx_completion_handler,
+	},
+
+	/* CE2: target->host WMI */
+	{
+		.flags = CE_ATTR_FLAGS,
+		.src_nentries = 0,
+		.src_sz_max = 2048,
+		.dest_nentries = 512,
+		.recv_cb = qwz_htc_rx_completion_handler,
+	},
+
+	/* CE3: host->target WMI (mac0) */
+	{
+		.flags = CE_ATTR_FLAGS,
+		.src_nentries = 32,
+		.src_sz_max = 2048,
+		.dest_nentries = 0,
+		.send_cb = qwz_htc_tx_completion_handler,
+	},
+
+	/* CE4: host->target HTT */
+	{
+		.flags = CE_ATTR_FLAGS | CE_ATTR_DIS_INTR,
+		.src_nentries = 2048,
+		.src_sz_max = 256,
+		.dest_nentries = 0,
+	},
+
+	/* CE5: target->host pktlog */
+	{
+		.flags = CE_ATTR_FLAGS,
+		.src_nentries = 0,
+		.src_sz_max = 2048,
+		.dest_nentries = 512,
+		.recv_cb = qwz_dp_htt_htc_t2h_msg_handler,
+	},
+
+	/* CE6: target autonomous hif_memcpy */
+	{
+		.flags = CE_ATTR_FLAGS | CE_ATTR_DIS_INTR,
+		.src_nentries = 0,
+		.src_sz_max = 0,
+		.dest_nentries = 0,
+	},
+
+	/* CE7: host->target WMI (mac1) */
+	{
+		.flags = CE_ATTR_FLAGS,
+		.src_nentries = 32,
+		.src_sz_max = 2048,
+		.dest_nentries = 0,
+		.send_cb = qwz_htc_tx_completion_handler,
+	},
+
+	/* CE8: target autonomous hif_memcpy */
+	{
+		.flags = CE_ATTR_FLAGS | CE_ATTR_DIS_INTR,
+		.src_nentries = 0,
+		.src_sz_max = 0,
+		.dest_nentries = 0,
+	},
+
+	/* CE9: host->target WMI (mac2) */
+	{
+		.flags = CE_ATTR_FLAGS,
+		.src_nentries = 32,
+		.src_sz_max = 2048,
+		.dest_nentries = 0,
+		.send_cb = qwz_htc_tx_completion_handler,
+	},
+
+	/* CE10: target->host HTT */
+	{
+		.flags = CE_ATTR_FLAGS,
+		.src_nentries = 0,
+		.src_sz_max = 2048,
+		.dest_nentries = 512,
+		.recv_cb = qwz_htc_rx_completion_handler,
+	},
+
+	/* CE11: Not used */
+	{
+		.flags = CE_ATTR_FLAGS,
+		.src_nentries = 0,
+		.src_sz_max = 0,
+		.dest_nentries = 0,
+	},
+};
+
+#define QWZ_CE_COUNT_QCA6390	9
+
+const struct ce_attr qwz_host_ce_config_qca6390[QWZ_CE_COUNT_QCA6390] = {
 	/* CE0: host->target HTC control and raw streams */
 	{
 		.flags = CE_ATTR_FLAGS,
@@ -2538,7 +3485,7 @@ const struct ce_attr qwz_host_ce_config_wcn7850[QWZ_CE_COUNT_WCN7850] = {
 		.flags = CE_ATTR_FLAGS,
 		.src_nentries = 0,
 		.src_sz_max = 2048,
-		.dest_nentries = 64,
+		.dest_nentries = 512,
 		.recv_cb = qwz_htc_rx_completion_handler,
 	},
 
@@ -2548,6 +3495,7 @@ const struct ce_attr qwz_host_ce_config_wcn7850[QWZ_CE_COUNT_WCN7850] = {
 		.src_nentries = 32,
 		.src_sz_max = 2048,
 		.dest_nentries = 0,
+		.send_cb = qwz_htc_tx_completion_handler,
 	},
 
 	/* CE4: host->target HTT */
@@ -2558,12 +3506,13 @@ const struct ce_attr qwz_host_ce_config_wcn7850[QWZ_CE_COUNT_WCN7850] = {
 		.dest_nentries = 0,
 	},
 
-	/* CE5: target->host pktlog (DIS_INTR: frees MSI vector 8 for DP group 0) */
+	/* CE5: target->host pktlog */
 	{
-		.flags = CE_ATTR_FLAGS | CE_ATTR_DIS_INTR,
+		.flags = CE_ATTR_FLAGS,
 		.src_nentries = 0,
-		.src_sz_max = 0,
-		.dest_nentries = 0,
+		.src_sz_max = 2048,
+		.dest_nentries = 512,
+		.recv_cb = qwz_dp_htt_htc_t2h_msg_handler,
 	},
 
 	/* CE6: target autonomous hif_memcpy */
@@ -2576,235 +3525,1290 @@ const struct ce_attr qwz_host_ce_config_wcn7850[QWZ_CE_COUNT_WCN7850] = {
 
 	/* CE7: host->target WMI (mac1) */
 	{
-		.flags = CE_ATTR_FLAGS | CE_ATTR_DIS_INTR,
-		.src_nentries = 0,
+		.flags = CE_ATTR_FLAGS,
+		.src_nentries = 32,
 		.src_sz_max = 2048,
 		.dest_nentries = 0,
+		.send_cb = qwz_htc_tx_completion_handler,
 	},
 
 	/* CE8: target autonomous hif_memcpy */
 	{
-		.flags = CE_ATTR_FLAGS | CE_ATTR_DIS_INTR,
+		.flags = CE_ATTR_FLAGS,
 		.src_nentries = 0,
 		.src_sz_max = 0,
 		.dest_nentries = 0,
 	},
+
 };
 
-static const struct ath12k_hal_tcl_to_wbm_rbm_map
-ath12k_hal_wcn7850_tcl_to_wbm_rbm_map[DP_TCL_NUM_RING_MAX] = {
+#define QWZ_CE_COUNT_QCN9074	6
+
+const struct ce_attr qwz_host_ce_config_qcn9074[QWZ_CE_COUNT_QCN9074] = {
+	/* CE0: host->target HTC control and raw streams */
 	{
+		.flags = CE_ATTR_FLAGS,
+		.src_nentries = 16,
+		.src_sz_max = 2048,
+		.dest_nentries = 0,
+	},
+
+	/* CE1: target->host HTT + HTC control */
+	{
+		.flags = CE_ATTR_FLAGS,
+		.src_nentries = 0,
+		.src_sz_max = 2048,
+		.dest_nentries = 512,
+		.recv_cb = qwz_htc_rx_completion_handler,
+	},
+
+	/* CE2: target->host WMI */
+	{
+		.flags = CE_ATTR_FLAGS,
+		.src_nentries = 0,
+		.src_sz_max = 2048,
+		.dest_nentries = 32,
+		.recv_cb = qwz_htc_rx_completion_handler,
+	},
+
+	/* CE3: host->target WMI (mac0) */
+	{
+		.flags = CE_ATTR_FLAGS,
+		.src_nentries = 32,
+		.src_sz_max = 2048,
+		.dest_nentries = 0,
+		.send_cb = qwz_htc_tx_completion_handler,
+	},
+
+	/* CE4: host->target HTT */
+	{
+		.flags = CE_ATTR_FLAGS | CE_ATTR_DIS_INTR,
+		.src_nentries = 2048,
+		.src_sz_max = 256,
+		.dest_nentries = 0,
+	},
+
+	/* CE5: target->host pktlog */
+	{
+		.flags = CE_ATTR_FLAGS,
+		.src_nentries = 0,
+		.src_sz_max = 2048,
+		.dest_nentries = 512,
+		.recv_cb = qwz_dp_htt_htc_t2h_msg_handler,
+	},
+};
+
+static const struct ath11k_hw_tcl2wbm_rbm_map ath11k_hw_tcl2wbm_rbm_map_ipq8074[] = {
+	{
+		.tcl_ring_num = 0,
 		.wbm_ring_num = 0,
 		.rbm_id = HAL_RX_BUF_RBM_SW0_BM,
 	},
 	{
+		.tcl_ring_num = 1,
+		.wbm_ring_num = 1,
+		.rbm_id = HAL_RX_BUF_RBM_SW1_BM,
+	},
+	{
+		.tcl_ring_num = 2,
 		.wbm_ring_num = 2,
 		.rbm_id = HAL_RX_BUF_RBM_SW2_BM,
 	},
+};
+
+static const struct ath11k_hw_tcl2wbm_rbm_map ath11k_hw_tcl2wbm_rbm_map_wcn6750[] = {
 	{
+		.tcl_ring_num = 0,
+		.wbm_ring_num = 0,
+		.rbm_id = HAL_RX_BUF_RBM_SW0_BM,
+	},
+	{
+		.tcl_ring_num = 1,
 		.wbm_ring_num = 4,
 		.rbm_id = HAL_RX_BUF_RBM_SW4_BM,
 	},
-};
-
-static const struct ath12k_hw_hal_params ath12k_hw_hal_params_wcn7850 = {
-	.rx_buf_rbm = HAL_RX_BUF_RBM_SW1_BM,
-	/*
-	 * Keep HW cookie-conversion enabled only for the RX release ring
-	 * (WBM2SW3, DP_RX_RELEASE_RING_NUM=3).  Linux ath12k handles the
-	 * new HW-CC TX completion layout (hal_wbm_completion_ring_tx with
-	 * buf_va_lo/buf_va_hi), but qwz parses TX completions using the
-	 * older hal_wbm_release_ring layout with buf_addr_info.  Disabling
-	 * HW CC for the TX rings forces FW to use the SW-cookie path so
-	 * qwz's BUFFER_ADDR_INFO1_SW_COOKIE lookup matches FW writeback.
-	 */
-	.wbm2sw_cc_enable = HAL_WBM_SW_COOKIE_CONV_CFG_WBM2SW3_EN,
-};
-
-const struct hal_rx_ops hal_rx_wcn7850_ops = {
-	.rx_desc_get_first_msdu = qwz_hw_wcn7850_rx_desc_get_first_msdu,
-#ifdef notyet
-	.rx_desc_get_last_msdu = qwz_hw_wcn7850_rx_desc_get_last_msdu,
-#endif
-	.rx_desc_get_l3_pad_bytes = qwz_hw_wcn7850_rx_desc_get_l3_pad_bytes,
-	.rx_desc_encrypt_valid = qwz_hw_wcn7850_rx_desc_encrypt_valid,
-	.rx_desc_get_encrypt_type = qwz_hw_wcn7850_rx_desc_get_encrypt_type,
-	.rx_desc_get_decap_type = qwz_hw_wcn7850_rx_desc_get_decap_type,
-#ifdef notyet
-	.rx_desc_get_mesh_ctl = qwz_hw_wcn7850_rx_desc_get_mesh_ctl,
-	.rx_desc_get_mpdu_seq_ctl_vld = qwz_hw_wcn7850_rx_desc_get_mpdu_seq_ctl_vld,
-#endif
-	.rx_desc_get_mpdu_start_seq_no = qwz_hw_wcn7850_rx_desc_get_mpdu_start_seq_no,
-	.rx_desc_get_mpdu_fc_valid = qwz_hw_wcn7850_rx_desc_get_mpdu_fc_valid,
-	.rx_desc_get_msdu_len = qwz_hw_wcn7850_rx_desc_get_msdu_len,
-	.rx_desc_get_msdu_sgi = qwz_hw_wcn7850_rx_desc_get_msdu_sgi,
-	.rx_desc_get_msdu_rx_bw = qwz_hw_wcn7850_rx_desc_get_msdu_rx_bw,
-	.rx_desc_get_msdu_rate_mcs = qwz_hw_wcn7850_rx_desc_get_msdu_rate_mcs,
-	.rx_desc_get_msdu_rssi = qwz_hw_wcn7850_rx_desc_get_msdu_rssi,
-	.rx_desc_get_msdu_freq = qwz_hw_wcn7850_rx_desc_get_msdu_freq,
-	.rx_desc_get_msdu_pkt_type = qwz_hw_wcn7850_rx_desc_get_msdu_pkt_type,
-	.rx_desc_get_msdu_nss = qwz_hw_wcn7850_rx_desc_get_msdu_nss,
-	.rx_desc_get_mpdu_tid = qwz_hw_wcn7850_rx_desc_get_mpdu_tid,
-	.rx_desc_get_mpdu_peer_id = qwz_hw_wcn7850_rx_desc_get_mpdu_peer_id,
-	.rx_desc_copy_end_tlv = qwz_hw_wcn7850_rx_desc_copy_end_tlv,
-	.rx_desc_get_mpdu_start_tag = qwz_hw_wcn7850_rx_desc_get_mpdu_start_tag,
-	.rx_desc_get_mpdu_ppdu_id = qwz_hw_wcn7850_rx_desc_get_mpdu_ppdu_id,
-	.rx_desc_set_msdu_len = qwz_hw_wcn7850_rx_desc_set_msdu_len,
-#ifdef notyet
-	.rx_desc_get_msdu_payload = qwz_hw_wcn7850_rx_desc_get_msdu_payload,
-	.rx_desc_get_mpdu_start_offset = qwz_hw_wcn7850_rx_desc_get_mpdu_start_offset,
-	.rx_desc_get_msdu_end_offset = qwz_hw_wcn7850_rx_desc_get_msdu_end_offset,
-	.rx_desc_mac_addr2_valid = qwz_hw_wcn7850_rx_desc_mac_addr2_valid,
-	.rx_desc_mpdu_start_addr2 = qwz_hw_wcn7850_rx_desc_mpdu_start_addr2,
-#endif
-	.rx_desc_is_da_mcbc = qwz_hw_wcn7850_rx_desc_is_da_mcbc,
-#ifdef notyet
-	.rx_desc_get_dot11_hdr = qwz_hw_wcn7850_rx_desc_get_dot11_hdr,
-	.rx_desc_get_crypto_header = qwz_hw_wcn7850_rx_desc_get_crypto_hdr,
-	.rx_desc_get_mpdu_frame_ctl = qwz_hw_wcn7850_rx_desc_get_mpdu_frame_ctl,
-	.dp_rx_h_l4_cksum_fail = qwz_hw_wcn7850_dp_rx_h_l4_cksum_fail,
-	.dp_rx_h_ip_cksum_fail = qwz_hw_wcn7850_dp_rx_h_ip_cksum_fail,
-#endif
-	.dp_rx_h_msdu_done = qwz_hw_wcn7850_dp_rx_h_msdu_done,
-	.dp_rx_h_is_decrypted = qwz_hw_wcn7850_dp_rx_h_is_decrypted,
-	.dp_rx_h_mpdu_err = qwz_hw_wcn7850_dp_rx_h_mpdu_err,
-	.rx_desc_get_desc_size = qwz_hw_wcn7850_get_rx_desc_size,
-#ifdef notyet
-	.rx_desc_get_msdu_src_link_id = qwz_hw_wcn7850_rx_desc_get_msdu_src_link,
-#endif
-};
-
-const struct hal_ops hal_wcn7850_ops = {
-	.create_srng_config = qwz_hal_srng_create_config_wcn7850,
-	.tcl_to_wbm_rbm_map = ath12k_hal_wcn7850_tcl_to_wbm_rbm_map,
-	.rxdma_ring_wmask_rx_mpdu_start = NULL,
-	.rxdma_ring_wmask_rx_msdu_end = NULL,
-	.get_hal_rx_compact_ops = NULL,
-};
-
-static const struct ath12k_hw_params ath12k_hw_params[] = {
 	{
-		.name = "wcn7850 hw2.0",
-		.hw_rev = ATH12K_HW_WCN7850_HW20,
-		.fw = {
-			.dir = "wcn7850-hw2.0",
-			.board_size = 256 * 1024,
-			.cal_offset = 256 * 1024,
-		},
-		.max_radios = 1,
-		.single_pdev_only = true,
-		.internal_sleep_clock = true,
-		.hw_ops = &wcn7850_ops,
-		.ring_mask = &ath12k_hw_ring_mask_wcn7850,
-		.regs = &wcn7850_regs,
-		.qmi_service_ins_id = ATH12K_QMI_WLFW_SERVICE_INS_ID_V01_WCN7850,
-		.host_ce_config = qwz_host_ce_config_wcn7850,
-		.ce_count = QWZ_CE_COUNT_WCN7850,
-		.target_ce_config = ath12k_target_ce_config_wlan_wcn7850,
-		.target_ce_count = 9,
-		.svc_to_ce_map = ath12k_target_service_to_ce_map_wlan_wcn7850,
-		.svc_to_ce_map_len = 14,
-		.rxdma1_enable = false,
-		.num_rxmda_per_pdev = 2,
-		.num_rxdma_dst_ring = 1,
-		.rx_mac_buf_ring = true,
-		.num_tcl_banks = 7,
-		.max_tx_ring = 3,
-		.htt_peer_map_v2 = false,
-		.reoq_lut_support = false,
-		.supports_shadow_regs = true,
-		.fix_l1ss = false,
-		.hal_params = &ath12k_hw_hal_params_wcn7850,
-		.hal_ops = &hal_wcn7850_ops,
-		.wmi_init = qwz_wmi_init_wcn7850,
-		.qmi_cnss_feature_bitmap = BIT(CNSS_QDSS_CFG_MISS_V01) |
-					   BIT(CNSS_PCIE_PERST_NO_PULL_V01),
-		.tx_ring_size = DP_TCL_DATA_RING_SIZE,
-		.rddm_size = 0x780000,
+		.tcl_ring_num = 2,
+		.wbm_ring_num = 2,
+		.rbm_id = HAL_RX_BUF_RBM_SW2_BM,
 	},
 };
 
-const struct ath12k_hw_regs wcn7850_regs = {
+
+static const struct ath11k_hw_hal_params ath11k_hw_hal_params_ipq8074 = {
+	.rx_buf_rbm = HAL_RX_BUF_RBM_SW3_BM,
+	.tcl2wbm_rbm_map = ath11k_hw_tcl2wbm_rbm_map_ipq8074,
+};
+
+static const struct ath11k_hw_hal_params ath11k_hw_hal_params_qca6390 = {
+	.rx_buf_rbm = HAL_RX_BUF_RBM_SW1_BM,
+	.tcl2wbm_rbm_map = ath11k_hw_tcl2wbm_rbm_map_ipq8074,
+};
+
+static const struct ath11k_hw_hal_params ath11k_hw_hal_params_wcn6750 = {
+	.rx_buf_rbm = HAL_RX_BUF_RBM_SW1_BM,
+	.tcl2wbm_rbm_map = ath11k_hw_tcl2wbm_rbm_map_wcn6750,
+};
+
+static const struct ath11k_hw_params ath11k_hw_params[] = {
+	{
+		.hw_rev = ATH11K_HW_IPQ8074,
+		.name = "ipq8074 hw2.0",
+		.fw = {
+			.dir = "ipq8074-hw2.0",
+			.board_size = 256 * 1024,
+			.cal_offset = 128 * 1024,
+		},
+		.max_radios = 3,
+		.bdf_addr = 0x4B0C0000,
+		.hw_ops = &ipq8074_ops,
+		.ring_mask = &ath11k_hw_ring_mask_ipq8074,
+		.internal_sleep_clock = false,
+		.regs = &ipq8074_regs,
+		.qmi_service_ins_id = ATH11K_QMI_WLFW_SERVICE_INS_ID_V01_IPQ8074,
+		.host_ce_config = qwz_host_ce_config_ipq8074,
+		.ce_count = QWZ_CE_COUNT_IPQ8074,
+		.target_ce_config = ath11k_target_ce_config_wlan_ipq8074,
+		.target_ce_count = 11,
+		.svc_to_ce_map = ath11k_target_service_to_ce_map_wlan_ipq8074,
+		.svc_to_ce_map_len = 21,
+		.single_pdev_only = false,
+		.rxdma1_enable = true,
+		.num_rxmda_per_pdev = 1,
+		.rx_mac_buf_ring = false,
+		.vdev_start_delay = false,
+		.htt_peer_map_v2 = true,
+#if notyet
+		.spectral = {
+			.fft_sz = 2,
+			/* HW bug, expected BIN size is 2 bytes but HW report as 4 bytes.
+			 * so added pad size as 2 bytes to compensate the BIN size
+			 */
+			.fft_pad_sz = 2,
+			.summary_pad_sz = 0,
+			.fft_hdr_len = 16,
+			.max_fft_bins = 512,
+			.fragment_160mhz = true,
+		},
+
+		.interface_modes = BIT(NL80211_IFTYPE_STATION) |
+					BIT(NL80211_IFTYPE_AP) |
+					BIT(NL80211_IFTYPE_MESH_POINT),
+		.supports_monitor = true,
+		.full_monitor_mode = false,
+#endif
+		.supports_shadow_regs = false,
+		.idle_ps = false,
+		.supports_sta_ps = false,
+		.cold_boot_calib = true,
+		.cbcal_restart_fw = true,
+		.fw_mem_mode = 0,
+		.num_vdevs = 16 + 1,
+		.num_peers = 512,
+		.supports_suspend = false,
+		.hal_desc_sz = sizeof(struct hal_rx_desc_ipq8074),
+		.supports_regdb = false,
+		.fix_l1ss = true,
+		.credit_flow = false,
+		.max_tx_ring = DP_TCL_NUM_RING_MAX,
+		.hal_params = &ath11k_hw_hal_params_ipq8074,
+#if notyet
+		.supports_dynamic_smps_6ghz = false,
+		.alloc_cacheable_memory = true,
+		.supports_rssi_stats = false,
+#endif
+		.fw_wmi_diag_event = false,
+		.current_cc_support = false,
+		.dbr_debug_support = true,
+		.global_reset = false,
+#ifdef notyet
+		.bios_sar_capa = NULL,
+#endif
+		.m3_fw_support = false,
+		.fixed_bdf_addr = true,
+		.fixed_mem_region = true,
+		.static_window_map = false,
+#if notyet
+		.hybrid_bus_type = false,
+		.fixed_fw_mem = false,
+		.support_off_channel_tx = false,
+		.supports_multi_bssid = false,
+
+		.sram_dump = {},
+
+		.tcl_ring_retry = true,
+#endif
+		.tx_ring_size = DP_TCL_DATA_RING_SIZE,
+#ifdef notyet
+		.smp2p_wow_exit = false,
+#endif
+	},
+	{
+		.hw_rev = ATH11K_HW_IPQ6018_HW10,
+		.name = "ipq6018 hw1.0",
+		.fw = {
+			.dir = "ipq6018-hw1.0",
+			.board_size = 256 * 1024,
+			.cal_offset = 128 * 1024,
+		},
+		.max_radios = 2,
+		.bdf_addr = 0x4ABC0000,
+		.hw_ops = &ipq6018_ops,
+		.ring_mask = &ath11k_hw_ring_mask_ipq8074,
+		.internal_sleep_clock = false,
+		.regs = &ipq8074_regs,
+		.qmi_service_ins_id = ATH11K_QMI_WLFW_SERVICE_INS_ID_V01_IPQ8074,
+		.host_ce_config = qwz_host_ce_config_ipq8074,
+		.ce_count = QWZ_CE_COUNT_IPQ8074,
+		.target_ce_config = ath11k_target_ce_config_wlan_ipq8074,
+		.target_ce_count = 11,
+		.svc_to_ce_map = ath11k_target_service_to_ce_map_wlan_ipq6018,
+		.svc_to_ce_map_len = 19,
+		.single_pdev_only = false,
+		.rxdma1_enable = true,
+		.num_rxmda_per_pdev = 1,
+		.rx_mac_buf_ring = false,
+		.vdev_start_delay = false,
+		.htt_peer_map_v2 = true,
+#if notyet
+		.spectral = {
+			.fft_sz = 4,
+			.fft_pad_sz = 0,
+			.summary_pad_sz = 0,
+			.fft_hdr_len = 16,
+			.max_fft_bins = 512,
+			.fragment_160mhz = true,
+		},
+
+		.interface_modes = BIT(NL80211_IFTYPE_STATION) |
+					BIT(NL80211_IFTYPE_AP) |
+					BIT(NL80211_IFTYPE_MESH_POINT),
+		.supports_monitor = true,
+		.full_monitor_mode = false,
+#endif
+		.supports_shadow_regs = false,
+		.idle_ps = false,
+		.supports_sta_ps = false,
+		.cold_boot_calib = true,
+		.cbcal_restart_fw = true,
+		.fw_mem_mode = 0,
+		.num_vdevs = 16 + 1,
+		.num_peers = 512,
+		.supports_suspend = false,
+		.hal_desc_sz = sizeof(struct hal_rx_desc_ipq8074),
+		.supports_regdb = false,
+		.fix_l1ss = true,
+		.credit_flow = false,
+		.max_tx_ring = DP_TCL_NUM_RING_MAX,
+		.hal_params = &ath11k_hw_hal_params_ipq8074,
+#if notyet
+		.supports_dynamic_smps_6ghz = false,
+		.alloc_cacheable_memory = true,
+		.supports_rssi_stats = false,
+#endif
+		.fw_wmi_diag_event = false,
+		.current_cc_support = false,
+		.dbr_debug_support = true,
+		.global_reset = false,
+#ifdef notyet
+		.bios_sar_capa = NULL,
+#endif
+		.m3_fw_support = false,
+		.fixed_bdf_addr = true,
+		.fixed_mem_region = true,
+		.static_window_map = false,
+		.hybrid_bus_type = false,
+		.fixed_fw_mem = false,
+#if notyet
+		.support_off_channel_tx = false,
+		.supports_multi_bssid = false,
+
+		.sram_dump = {},
+
+		.tcl_ring_retry = true,
+#endif
+		.tx_ring_size = DP_TCL_DATA_RING_SIZE,
+#ifdef notyet
+		.smp2p_wow_exit = false,
+#endif
+	},
+	{
+		.name = "qca6390 hw2.0",
+		.hw_rev = ATH11K_HW_QCA6390_HW20,
+		.fw = {
+			.dir = "qca6390-hw2.0",
+			.board_size = 256 * 1024,
+			.cal_offset = 128 * 1024,
+		},
+		.max_radios = 3,
+		.bdf_addr = 0x4B0C0000,
+		.hw_ops = &qca6390_ops,
+		.ring_mask = &ath11k_hw_ring_mask_qca6390,
+		.internal_sleep_clock = true,
+		.regs = &qca6390_regs,
+		.qmi_service_ins_id = ATH11K_QMI_WLFW_SERVICE_INS_ID_V01_QCA6390,
+		.host_ce_config = qwz_host_ce_config_qca6390,
+		.ce_count = QWZ_CE_COUNT_QCA6390,
+		.target_ce_config = ath11k_target_ce_config_wlan_qca6390,
+		.target_ce_count = 9,
+		.svc_to_ce_map = ath11k_target_service_to_ce_map_wlan_qca6390,
+		.svc_to_ce_map_len = 14,
+		.single_pdev_only = true,
+		.rxdma1_enable = false,
+		.num_rxmda_per_pdev = 2,
+		.rx_mac_buf_ring = true,
+		.vdev_start_delay = true,
+		.htt_peer_map_v2 = false,
+#if notyet
+		.spectral = {
+			.fft_sz = 0,
+			.fft_pad_sz = 0,
+			.summary_pad_sz = 0,
+			.fft_hdr_len = 0,
+			.max_fft_bins = 0,
+			.fragment_160mhz = false,
+		},
+
+		.interface_modes = BIT(NL80211_IFTYPE_STATION) |
+					BIT(NL80211_IFTYPE_AP),
+		.supports_monitor = false,
+		.full_monitor_mode = false,
+#endif
+		.supports_shadow_regs = true,
+		.idle_ps = true,
+		.supports_sta_ps = true,
+		.cold_boot_calib = false,
+		.cbcal_restart_fw = false,
+		.fw_mem_mode = 0,
+		.num_vdevs = 16 + 1,
+		.num_peers = 512,
+		.supports_suspend = true,
+		.hal_desc_sz = sizeof(struct hal_rx_desc_ipq8074),
+		.supports_regdb = false,
+		.fix_l1ss = true,
+		.credit_flow = true,
+		.max_tx_ring = DP_TCL_NUM_RING_MAX_QCA6390,
+		.hal_params = &ath11k_hw_hal_params_qca6390,
+#if notyet
+		.supports_dynamic_smps_6ghz = false,
+		.alloc_cacheable_memory = false,
+		.supports_rssi_stats = true,
+#endif
+		.fw_wmi_diag_event = true,
+		.current_cc_support = true,
+		.dbr_debug_support = false,
+		.global_reset = true,
+#ifdef notyet
+		.bios_sar_capa = NULL,
+#endif
+		.m3_fw_support = true,
+		.fixed_bdf_addr = false,
+		.fixed_mem_region = false,
+		.static_window_map = false,
+		.hybrid_bus_type = false,
+		.fixed_fw_mem = false,
+#if notyet
+		.support_off_channel_tx = true,
+		.supports_multi_bssid = true,
+
+		.sram_dump = {
+			.start = 0x01400000,
+			.end = 0x0171ffff,
+		},
+
+		.tcl_ring_retry = true,
+#endif
+		.tx_ring_size = DP_TCL_DATA_RING_SIZE,
+#ifdef notyet
+		.smp2p_wow_exit = false,
+#endif
+	},
+	{
+		.name = "qcn9074 hw1.0",
+		.hw_rev = ATH11K_HW_QCN9074_HW10,
+		.fw = {
+			.dir = "qcn9074-hw1.0",
+			.board_size = 256 * 1024,
+			.cal_offset = 128 * 1024,
+		},
+		.max_radios = 1,
+#if notyet
+		.single_pdev_only = false,
+		.qmi_service_ins_id = ATH11K_QMI_WLFW_SERVICE_INS_ID_V01_QCN9074,
+#endif
+		.hw_ops = &qcn9074_ops,
+		.ring_mask = &ath11k_hw_ring_mask_qcn9074,
+		.internal_sleep_clock = false,
+		.regs = &qcn9074_regs,
+		.host_ce_config = qwz_host_ce_config_qcn9074,
+		.ce_count = QWZ_CE_COUNT_QCN9074,
+		.target_ce_config = ath11k_target_ce_config_wlan_qcn9074,
+		.target_ce_count = 9,
+		.svc_to_ce_map = ath11k_target_service_to_ce_map_wlan_qcn9074,
+		.svc_to_ce_map_len = 18,
+		.rxdma1_enable = true,
+		.num_rxmda_per_pdev = 1,
+		.rx_mac_buf_ring = false,
+		.vdev_start_delay = false,
+		.htt_peer_map_v2 = true,
+#if notyet
+		.spectral = {
+			.fft_sz = 2,
+			.fft_pad_sz = 0,
+			.summary_pad_sz = 16,
+			.fft_hdr_len = 24,
+			.max_fft_bins = 1024,
+			.fragment_160mhz = false,
+		},
+
+		.interface_modes = BIT(NL80211_IFTYPE_STATION) |
+					BIT(NL80211_IFTYPE_AP) |
+					BIT(NL80211_IFTYPE_MESH_POINT),
+		.supports_monitor = true,
+		.full_monitor_mode = true,
+#endif
+		.supports_shadow_regs = false,
+		.idle_ps = false,
+		.supports_sta_ps = false,
+		.cold_boot_calib = false,
+		.cbcal_restart_fw = false,
+		.fw_mem_mode = 2,
+		.num_vdevs = 8,
+		.num_peers = 128,
+		.supports_suspend = false,
+		.hal_desc_sz = sizeof(struct hal_rx_desc_qcn9074),
+		.supports_regdb = false,
+		.fix_l1ss = true,
+		.credit_flow = false,
+		.max_tx_ring = DP_TCL_NUM_RING_MAX,
+		.hal_params = &ath11k_hw_hal_params_ipq8074,
+#if notyet
+		.supports_dynamic_smps_6ghz = true,
+		.alloc_cacheable_memory = true,
+		.supports_rssi_stats = false,
+#endif
+		.fw_wmi_diag_event = false,
+		.current_cc_support = false,
+		.dbr_debug_support = true,
+		.global_reset = false,
+#ifdef notyet
+		.bios_sar_capa = NULL,
+#endif
+		.m3_fw_support = true,
+		.fixed_bdf_addr = false,
+		.fixed_mem_region = false,
+		.static_window_map = true,
+		.hybrid_bus_type = false,
+		.fixed_fw_mem = false,
+#if notyet
+		.support_off_channel_tx = false,
+		.supports_multi_bssid = false,
+
+		.sram_dump = {},
+
+		.tcl_ring_retry = true,
+#endif
+		.tx_ring_size = DP_TCL_DATA_RING_SIZE,
+#ifdef notyet
+		.smp2p_wow_exit = false,
+#endif
+	},
+	{
+		.name = "wcn6855 hw2.0",
+		.hw_rev = ATH11K_HW_WCN6855_HW20,
+		.fw = {
+			.dir = "wcn6855-hw2.0",
+			.board_size = 256 * 1024,
+			.cal_offset = 128 * 1024,
+		},
+		.max_radios = 3,
+		.bdf_addr = 0x4B0C0000,
+		.hw_ops = &wcn6855_ops,
+		.ring_mask = &ath11k_hw_ring_mask_qca6390,
+		.internal_sleep_clock = true,
+		.regs = &wcn6855_regs,
+		.qmi_service_ins_id = ATH11K_QMI_WLFW_SERVICE_INS_ID_V01_QCA6390,
+		.host_ce_config = qwz_host_ce_config_qca6390,
+		.ce_count = QWZ_CE_COUNT_QCA6390,
+		.target_ce_config = ath11k_target_ce_config_wlan_qca6390,
+		.target_ce_count = 9,
+		.svc_to_ce_map = ath11k_target_service_to_ce_map_wlan_qca6390,
+		.svc_to_ce_map_len = 14,
+		.single_pdev_only = true,
+		.rxdma1_enable = false,
+		.num_rxmda_per_pdev = 2,
+		.rx_mac_buf_ring = true,
+		.vdev_start_delay = true,
+		.htt_peer_map_v2 = false,
+#if notyet
+		.spectral = {
+			.fft_sz = 0,
+			.fft_pad_sz = 0,
+			.summary_pad_sz = 0,
+			.fft_hdr_len = 0,
+			.max_fft_bins = 0,
+			.fragment_160mhz = false,
+		},
+
+		.interface_modes = BIT(NL80211_IFTYPE_STATION) |
+					BIT(NL80211_IFTYPE_AP),
+		.supports_monitor = false,
+		.full_monitor_mode = false,
+#endif
+		.supports_shadow_regs = true,
+		.idle_ps = true,
+		.supports_sta_ps = true,
+		.cold_boot_calib = false,
+		.cbcal_restart_fw = false,
+		.fw_mem_mode = 0,
+		.num_vdevs = 16 + 1,
+		.num_peers = 512,
+		.supports_suspend = true,
+		.hal_desc_sz = sizeof(struct hal_rx_desc_wcn6855),
+		.supports_regdb = true,
+		.fix_l1ss = false,
+		.credit_flow = true,
+		.max_tx_ring = DP_TCL_NUM_RING_MAX_QCA6390,
+		.hal_params = &ath11k_hw_hal_params_qca6390,
+#if notyet
+		.supports_dynamic_smps_6ghz = false,
+		.alloc_cacheable_memory = false,
+		.supports_rssi_stats = true,
+#endif
+		.fw_wmi_diag_event = true,
+		.current_cc_support = true,
+		.dbr_debug_support = false,
+		.global_reset = true,
+#ifdef notyet
+		.bios_sar_capa = &ath11k_hw_sar_capa_wcn6855,
+#endif
+		.m3_fw_support = true,
+		.fixed_bdf_addr = false,
+		.fixed_mem_region = false,
+		.static_window_map = false,
+		.hybrid_bus_type = false,
+		.fixed_fw_mem = false,
+#if notyet
+		.support_off_channel_tx = true,
+		.supports_multi_bssid = true,
+
+		.sram_dump = {
+			.start = 0x01400000,
+			.end = 0x0177ffff,
+		},
+
+		.tcl_ring_retry = true,
+#endif
+		.tx_ring_size = DP_TCL_DATA_RING_SIZE,
+#ifdef notyet
+		.smp2p_wow_exit = false,
+#endif
+	},
+	{
+		.name = "wcn6855 hw2.1",
+		.hw_rev = ATH11K_HW_WCN6855_HW21,
+		.fw = {
+			.dir = "wcn6855-hw2.0",
+			.board_size = 256 * 1024,
+			.cal_offset = 128 * 1024,
+		},
+		.max_radios = 3,
+		.bdf_addr = 0x4B0C0000,
+		.hw_ops = &wcn6855_ops,
+		.ring_mask = &ath11k_hw_ring_mask_qca6390,
+		.internal_sleep_clock = true,
+		.regs = &wcn6855_regs,
+		.qmi_service_ins_id = ATH11K_QMI_WLFW_SERVICE_INS_ID_V01_QCA6390,
+		.host_ce_config = qwz_host_ce_config_qca6390,
+		.ce_count = QWZ_CE_COUNT_QCA6390,
+		.target_ce_config = ath11k_target_ce_config_wlan_qca6390,
+		.target_ce_count = 9,
+		.svc_to_ce_map = ath11k_target_service_to_ce_map_wlan_qca6390,
+		.svc_to_ce_map_len = 14,
+		.single_pdev_only = true,
+		.rxdma1_enable = false,
+		.num_rxmda_per_pdev = 2,
+		.rx_mac_buf_ring = true,
+		.vdev_start_delay = true,
+		.htt_peer_map_v2 = false,
+#if notyet
+		.spectral = {
+			.fft_sz = 0,
+			.fft_pad_sz = 0,
+			.summary_pad_sz = 0,
+			.fft_hdr_len = 0,
+			.max_fft_bins = 0,
+			.fragment_160mhz = false,
+		},
+
+		.interface_modes = BIT(NL80211_IFTYPE_STATION) |
+					BIT(NL80211_IFTYPE_AP),
+		.supports_monitor = false,
+#endif
+		.supports_shadow_regs = true,
+		.idle_ps = true,
+		.supports_sta_ps = true,
+		.cold_boot_calib = false,
+		.cbcal_restart_fw = false,
+		.fw_mem_mode = 0,
+		.num_vdevs = 16 + 1,
+		.num_peers = 512,
+		.supports_suspend = true,
+		.hal_desc_sz = sizeof(struct hal_rx_desc_wcn6855),
+		.supports_regdb = true,
+		.fix_l1ss = false,
+		.credit_flow = true,
+		.max_tx_ring = DP_TCL_NUM_RING_MAX_QCA6390,
+		.hal_params = &ath11k_hw_hal_params_qca6390,
+#if notyet
+		.supports_dynamic_smps_6ghz = false,
+		.alloc_cacheable_memory = false,
+		.supports_rssi_stats = true,
+#endif
+		.fw_wmi_diag_event = true,
+		.current_cc_support = true,
+		.dbr_debug_support = false,
+		.global_reset = true,
+#ifdef notyet
+		.bios_sar_capa = &ath11k_hw_sar_capa_wcn6855,
+#endif
+		.m3_fw_support = true,
+		.fixed_bdf_addr = false,
+		.fixed_mem_region = false,
+		.static_window_map = false,
+		.hybrid_bus_type = false,
+		.fixed_fw_mem = false,
+#if notyet
+		.support_off_channel_tx = true,
+		.supports_multi_bssid = true,
+
+		.sram_dump = {
+			.start = 0x01400000,
+			.end = 0x0177ffff,
+		},
+
+		.tcl_ring_retry = true,
+#endif
+		.tx_ring_size = DP_TCL_DATA_RING_SIZE,
+#ifdef notyet
+		.smp2p_wow_exit = false,
+#endif
+	},
+	{
+		.name = "wcn6750 hw1.0",
+		.hw_rev = ATH11K_HW_WCN6750_HW10,
+		.fw = {
+			.dir = "wcn6750-hw1.0",
+			.board_size = 256 * 1024,
+			.cal_offset = 128 * 1024,
+		},
+		.max_radios = 1,
+		.bdf_addr = 0x4B0C0000,
+		.hw_ops = &wcn6750_ops,
+		.ring_mask = &ath11k_hw_ring_mask_wcn6750,
+		.internal_sleep_clock = false,
+		.regs = &wcn6750_regs,
+		.qmi_service_ins_id = ATH11K_QMI_WLFW_SERVICE_INS_ID_V01_WCN6750,
+		.host_ce_config = qwz_host_ce_config_qca6390,
+		.ce_count = QWZ_CE_COUNT_QCA6390,
+		.target_ce_config = ath11k_target_ce_config_wlan_qca6390,
+		.target_ce_count = 9,
+		.svc_to_ce_map = ath11k_target_service_to_ce_map_wlan_qca6390,
+		.svc_to_ce_map_len = 14,
+		.single_pdev_only = true,
+		.rxdma1_enable = false,
+		.num_rxmda_per_pdev = 1,
+		.rx_mac_buf_ring = true,
+		.vdev_start_delay = true,
+		.htt_peer_map_v2 = false,
+#if notyet
+		.spectral = {
+			.fft_sz = 0,
+			.fft_pad_sz = 0,
+			.summary_pad_sz = 0,
+			.fft_hdr_len = 0,
+			.max_fft_bins = 0,
+			.fragment_160mhz = false,
+		},
+
+		.interface_modes = BIT(NL80211_IFTYPE_STATION) |
+					BIT(NL80211_IFTYPE_AP),
+		.supports_monitor = false,
+#endif
+		.supports_shadow_regs = true,
+		.idle_ps = true,
+		.supports_sta_ps = true,
+		.cold_boot_calib = true,
+		.cbcal_restart_fw = false,
+		.fw_mem_mode = 0,
+		.num_vdevs = 16 + 1,
+		.num_peers = 512,
+		.supports_suspend = false,
+		.hal_desc_sz = sizeof(struct hal_rx_desc_qcn9074),
+		.supports_regdb = true,
+		.fix_l1ss = false,
+		.credit_flow = true,
+		.max_tx_ring = DP_TCL_NUM_RING_MAX,
+		.hal_params = &ath11k_hw_hal_params_wcn6750,
+#if notyet
+		.supports_dynamic_smps_6ghz = false,
+		.alloc_cacheable_memory = false,
+		.supports_rssi_stats = true,
+#endif
+		.fw_wmi_diag_event = false,
+		.current_cc_support = true,
+		.dbr_debug_support = false,
+		.global_reset = false,
+#ifdef notyet
+		.bios_sar_capa = NULL,
+#endif
+		.m3_fw_support = false,
+		.fixed_bdf_addr = false,
+		.fixed_mem_region = false,
+		.static_window_map = true,
+		.hybrid_bus_type = true,
+		.fixed_fw_mem = true,
+#if notyet
+		.support_off_channel_tx = true,
+		.supports_multi_bssid = true,
+
+		.sram_dump = {},
+
+		.tcl_ring_retry = false,
+#endif
+		.tx_ring_size = DP_TCL_DATA_RING_SIZE_WCN6750,
+#ifdef notyet
+		.smp2p_wow_exit = true,
+#endif
+	},
+	{
+		.name = "qca2066 hw2.1",
+		.hw_rev = ATH11K_HW_QCA2066_HW21,
+		.fw = {
+			.dir = "qca2066-hw2.1",
+			.board_size = 256 * 1024,
+			.cal_offset = 128 * 1024,
+		},
+		.max_radios = 3,
+		.bdf_addr = 0x4B0C0000,
+		.hw_ops = &wcn6855_ops,
+		.ring_mask = &ath11k_hw_ring_mask_qca6390,
+		.internal_sleep_clock = true,
+		.regs = &wcn6855_regs,
+		.qmi_service_ins_id = ATH11K_QMI_WLFW_SERVICE_INS_ID_V01_QCA6390,
+		.host_ce_config = qwz_host_ce_config_qca6390,
+		.ce_count = QWZ_CE_COUNT_QCA6390,
+		.target_ce_config = ath11k_target_ce_config_wlan_qca6390,
+		.target_ce_count = 9,
+		.svc_to_ce_map = ath11k_target_service_to_ce_map_wlan_qca6390,
+		.svc_to_ce_map_len = 14,
+		.single_pdev_only = true,
+		.rxdma1_enable = false,
+		.num_rxmda_per_pdev = 2,
+		.rx_mac_buf_ring = true,
+		.vdev_start_delay = true,
+		.htt_peer_map_v2 = false,
+#if notyet
+		.spectral = {
+			.fft_sz = 0,
+			.fft_pad_sz = 0,
+			.summary_pad_sz = 0,
+			.fft_hdr_len = 0,
+			.max_fft_bins = 0,
+			.fragment_160mhz = false,
+		},
+
+		.interface_modes = BIT(NL80211_IFTYPE_STATION) |
+					BIT(NL80211_IFTYPE_AP),
+		.supports_monitor = false,
+		.full_monitor_mode = false,
+#endif
+		.supports_shadow_regs = true,
+		.idle_ps = true,
+		.supports_sta_ps = true,
+		.cold_boot_calib = false,
+		.cbcal_restart_fw = false,
+		.fw_mem_mode = 0,
+		.num_vdevs = 16 + 1,
+		.num_peers = 512,
+		.supports_suspend = true,
+		.hal_desc_sz = sizeof(struct hal_rx_desc_wcn6855),
+		.supports_regdb = true,
+		.fix_l1ss = false,
+		.credit_flow = true,
+		.max_tx_ring = DP_TCL_NUM_RING_MAX_QCA6390,
+		.hal_params = &ath11k_hw_hal_params_qca6390,
+#if notyet
+		.supports_dynamic_smps_6ghz = false,
+		.alloc_cacheable_memory = false,
+		.supports_rssi_stats = true,
+#endif
+		.fw_wmi_diag_event = true,
+		.current_cc_support = true,
+		.dbr_debug_support = false,
+		.global_reset = true,
+#ifdef notyet
+		.bios_sar_capa = &ath11k_hw_sar_capa_wcn6855,
+#endif
+		.m3_fw_support = true,
+		.fixed_bdf_addr = false,
+		.fixed_mem_region = false,
+		.static_window_map = false,
+		.hybrid_bus_type = false,
+		.fixed_fw_mem = false,
+#if notyet
+		.support_off_channel_tx = true,
+		.supports_multi_bssid = true,
+
+		.sram_dump = {
+			.start = 0x01400000,
+			.end = 0x0177ffff,
+		},
+
+		.tcl_ring_retry = true,
+#endif
+		.tx_ring_size = DP_TCL_DATA_RING_SIZE,
+#ifdef notyet
+		.smp2p_wow_exit = false,
+#endif
+	},
+};
+
+const struct ath11k_hw_regs ipq8074_regs = {
 	/* SW2TCL(x) R0 ring configuration address */
-	.hal_tcl1_ring_id = 0x00000908,
-	.hal_tcl1_ring_misc = 0x00000910,
-	.hal_tcl1_ring_tp_addr_lsb = 0x0000091c,
-	.hal_tcl1_ring_tp_addr_msb = 0x00000920,
-	.hal_tcl1_ring_consumer_int_setup_ix0 = 0x00000930,
-	.hal_tcl1_ring_consumer_int_setup_ix1 = 0x00000934,
-	.hal_tcl1_ring_msi1_base_lsb = 0x00000948,
-	.hal_tcl1_ring_msi1_base_msb = 0x0000094c,
-	.hal_tcl1_ring_msi1_data = 0x00000950,
-	.hal_tcl_ring_base_lsb = 0x00000b58,
+	.hal_tcl1_ring_base_lsb = 0x00000510,
+	.hal_tcl1_ring_base_msb = 0x00000514,
+	.hal_tcl1_ring_id = 0x00000518,
+	.hal_tcl1_ring_misc = 0x00000520,
+	.hal_tcl1_ring_tp_addr_lsb = 0x0000052c,
+	.hal_tcl1_ring_tp_addr_msb = 0x00000530,
+	.hal_tcl1_ring_consumer_int_setup_ix0 = 0x00000540,
+	.hal_tcl1_ring_consumer_int_setup_ix1 = 0x00000544,
+	.hal_tcl1_ring_msi1_base_lsb = 0x00000558,
+	.hal_tcl1_ring_msi1_base_msb = 0x0000055c,
+	.hal_tcl1_ring_msi1_data = 0x00000560,
+	.hal_tcl2_ring_base_lsb = 0x00000568,
+	.hal_tcl_ring_base_lsb = 0x00000618,
 
 	/* TCL STATUS ring address */
-	.hal_tcl_status_ring_base_lsb = 0x00000d38,
+	.hal_tcl_status_ring_base_lsb = 0x00000720,
 
-	.hal_wbm_idle_ring_base_lsb = 0x00000d3c,
-	.hal_wbm_idle_ring_misc_addr = 0x00000d4c,
-	.hal_wbm_r0_idle_list_cntl_addr = 0x00000240,
-	.hal_wbm_r0_idle_list_size_addr = 0x00000244,
-	.hal_wbm_scattered_ring_base_lsb = 0x00000250,
-	.hal_wbm_scattered_ring_base_msb = 0x00000254,
-	.hal_wbm_scattered_desc_head_info_ix0 = 0x00000260,
-	.hal_wbm_scattered_desc_head_info_ix1 = 0x00000264,
-	.hal_wbm_scattered_desc_tail_info_ix0 = 0x00000270,
-	.hal_wbm_scattered_desc_tail_info_ix1 = 0x00000274,
-	.hal_wbm_scattered_desc_ptr_hp_addr = 0x00000027c,
+	/* REO2SW(x) R0 ring configuration address */
+	.hal_reo1_ring_base_lsb = 0x0000029c,
+	.hal_reo1_ring_base_msb = 0x000002a0,
+	.hal_reo1_ring_id = 0x000002a4,
+	.hal_reo1_ring_misc = 0x000002ac,
+	.hal_reo1_ring_hp_addr_lsb = 0x000002b0,
+	.hal_reo1_ring_hp_addr_msb = 0x000002b4,
+	.hal_reo1_ring_producer_int_setup = 0x000002c0,
+	.hal_reo1_ring_msi1_base_lsb = 0x000002e4,
+	.hal_reo1_ring_msi1_base_msb = 0x000002e8,
+	.hal_reo1_ring_msi1_data = 0x000002ec,
+	.hal_reo2_ring_base_lsb = 0x000002f4,
+	.hal_reo1_aging_thresh_ix_0 = 0x00000564,
+	.hal_reo1_aging_thresh_ix_1 = 0x00000568,
+	.hal_reo1_aging_thresh_ix_2 = 0x0000056c,
+	.hal_reo1_aging_thresh_ix_3 = 0x00000570,
 
-	.hal_wbm_sw_release_ring_base_lsb = 0x0000037c,
-	.hal_wbm_sw1_release_ring_base_lsb = 0x00000284,
-	.hal_wbm0_release_ring_base_lsb = 0x00000e08,
-	.hal_wbm1_release_ring_base_lsb = 0x00000e80,
+	/* REO2SW(x) R2 ring pointers (head/tail) address */
+	.hal_reo1_ring_hp = 0x00003038,
+	.hal_reo1_ring_tp = 0x0000303c,
+	.hal_reo2_ring_hp = 0x00003040,
+
+	/* REO2TCL R0 ring configuration address */
+	.hal_reo_tcl_ring_base_lsb = 0x000003fc,
+	.hal_reo_tcl_ring_hp = 0x00003058,
+
+	/* REO CMD ring address */
+	.hal_reo_cmd_ring_base_lsb = 0x00000194,
+	.hal_reo_cmd_ring_hp = 0x00003020,
+
+	/* REO status address */
+	.hal_reo_status_ring_base_lsb = 0x00000504,
+	.hal_reo_status_hp = 0x00003070,
+
+	/* SW2REO ring address */
+	.hal_sw2reo_ring_base_lsb = 0x000001ec,
+	.hal_sw2reo_ring_hp = 0x00003028,
+
+	/* WCSS relative address */
+	.hal_seq_wcss_umac_ce0_src_reg = 0x00a00000,
+	.hal_seq_wcss_umac_ce0_dst_reg = 0x00a01000,
+	.hal_seq_wcss_umac_ce1_src_reg = 0x00a02000,
+	.hal_seq_wcss_umac_ce1_dst_reg = 0x00a03000,
+
+	/* WBM Idle address */
+	.hal_wbm_idle_link_ring_base_lsb = 0x00000860,
+	.hal_wbm_idle_link_ring_misc = 0x00000870,
+
+	/* SW2WBM release address */
+	.hal_wbm_release_ring_base_lsb = 0x000001d8,
+
+	/* WBM2SW release address */
+	.hal_wbm0_release_ring_base_lsb = 0x00000910,
+	.hal_wbm1_release_ring_base_lsb = 0x00000968,
+
+	/* PCIe base address */
+	.pcie_qserdes_sysclk_en_sel = 0x0,
+	.pcie_pcs_osc_dtct_config_base = 0x0,
+
+	/* Shadow register area */
+	.hal_shadow_base_addr = 0x0,
+
+	/* REO misc control register, not used in IPQ8074 */
+	.hal_reo1_misc_ctl = 0x0,
+};
+
+const struct ath11k_hw_regs qca6390_regs = {
+	/* SW2TCL(x) R0 ring configuration address */
+	.hal_tcl1_ring_base_lsb = 0x00000684,
+	.hal_tcl1_ring_base_msb = 0x00000688,
+	.hal_tcl1_ring_id = 0x0000068c,
+	.hal_tcl1_ring_misc = 0x00000694,
+	.hal_tcl1_ring_tp_addr_lsb = 0x000006a0,
+	.hal_tcl1_ring_tp_addr_msb = 0x000006a4,
+	.hal_tcl1_ring_consumer_int_setup_ix0 = 0x000006b4,
+	.hal_tcl1_ring_consumer_int_setup_ix1 = 0x000006b8,
+	.hal_tcl1_ring_msi1_base_lsb = 0x000006cc,
+	.hal_tcl1_ring_msi1_base_msb = 0x000006d0,
+	.hal_tcl1_ring_msi1_data = 0x000006d4,
+	.hal_tcl2_ring_base_lsb = 0x000006dc,
+	.hal_tcl_ring_base_lsb = 0x0000078c,
+
+	/* TCL STATUS ring address */
+	.hal_tcl_status_ring_base_lsb = 0x00000894,
+
+	/* REO2SW(x) R0 ring configuration address */
+	.hal_reo1_ring_base_lsb = 0x00000244,
+	.hal_reo1_ring_base_msb = 0x00000248,
+	.hal_reo1_ring_id = 0x0000024c,
+	.hal_reo1_ring_misc = 0x00000254,
+	.hal_reo1_ring_hp_addr_lsb = 0x00000258,
+	.hal_reo1_ring_hp_addr_msb = 0x0000025c,
+	.hal_reo1_ring_producer_int_setup = 0x00000268,
+	.hal_reo1_ring_msi1_base_lsb = 0x0000028c,
+	.hal_reo1_ring_msi1_base_msb = 0x00000290,
+	.hal_reo1_ring_msi1_data = 0x00000294,
+	.hal_reo2_ring_base_lsb = 0x0000029c,
+	.hal_reo1_aging_thresh_ix_0 = 0x0000050c,
+	.hal_reo1_aging_thresh_ix_1 = 0x00000510,
+	.hal_reo1_aging_thresh_ix_2 = 0x00000514,
+	.hal_reo1_aging_thresh_ix_3 = 0x00000518,
+
+	/* REO2SW(x) R2 ring pointers (head/tail) address */
+	.hal_reo1_ring_hp = 0x00003030,
+	.hal_reo1_ring_tp = 0x00003034,
+	.hal_reo2_ring_hp = 0x00003038,
+
+	/* REO2TCL R0 ring configuration address */
+	.hal_reo_tcl_ring_base_lsb = 0x000003a4,
+	.hal_reo_tcl_ring_hp = 0x00003050,
+
+	/* REO CMD ring address */
+	.hal_reo_cmd_ring_base_lsb = 0x00000194,
+	.hal_reo_cmd_ring_hp = 0x00003020,
+
+	/* REO status address */
+	.hal_reo_status_ring_base_lsb = 0x000004ac,
+	.hal_reo_status_hp = 0x00003068,
+
+	/* SW2REO ring address */
+	.hal_sw2reo_ring_base_lsb = 0x000001ec,
+	.hal_sw2reo_ring_hp = 0x00003028,
+
+	/* WCSS relative address */
+	.hal_seq_wcss_umac_ce0_src_reg = 0x00a00000,
+	.hal_seq_wcss_umac_ce0_dst_reg = 0x00a01000,
+	.hal_seq_wcss_umac_ce1_src_reg = 0x00a02000,
+	.hal_seq_wcss_umac_ce1_dst_reg = 0x00a03000,
+
+	/* WBM Idle address */
+	.hal_wbm_idle_link_ring_base_lsb = 0x00000860,
+	.hal_wbm_idle_link_ring_misc = 0x00000870,
+
+	/* SW2WBM release address */
+	.hal_wbm_release_ring_base_lsb = 0x000001d8,
+
+	/* WBM2SW release address */
+	.hal_wbm0_release_ring_base_lsb = 0x00000910,
+	.hal_wbm1_release_ring_base_lsb = 0x00000968,
+
+	/* PCIe base address */
+	.pcie_qserdes_sysclk_en_sel = 0x01e0c0ac,
+	.pcie_pcs_osc_dtct_config_base = 0x01e0c628,
+
+	/* Shadow register area */
+	.hal_shadow_base_addr = 0x000008fc,
+
+	/* REO misc control register, not used in QCA6390 */
+	.hal_reo1_misc_ctl = 0x0,
+};
+
+const struct ath11k_hw_regs qcn9074_regs = {
+	/* SW2TCL(x) R0 ring configuration address */
+	.hal_tcl1_ring_base_lsb = 0x000004f0,
+	.hal_tcl1_ring_base_msb = 0x000004f4,
+	.hal_tcl1_ring_id = 0x000004f8,
+	.hal_tcl1_ring_misc = 0x00000500,
+	.hal_tcl1_ring_tp_addr_lsb = 0x0000050c,
+	.hal_tcl1_ring_tp_addr_msb = 0x00000510,
+	.hal_tcl1_ring_consumer_int_setup_ix0 = 0x00000520,
+	.hal_tcl1_ring_consumer_int_setup_ix1 = 0x00000524,
+	.hal_tcl1_ring_msi1_base_lsb = 0x00000538,
+	.hal_tcl1_ring_msi1_base_msb = 0x0000053c,
+	.hal_tcl1_ring_msi1_data = 0x00000540,
+	.hal_tcl2_ring_base_lsb = 0x00000548,
+	.hal_tcl_ring_base_lsb = 0x000005f8,
+
+	/* TCL STATUS ring address */
+	.hal_tcl_status_ring_base_lsb = 0x00000700,
+
+	/* REO2SW(x) R0 ring configuration address */
+	.hal_reo1_ring_base_lsb = 0x0000029c,
+	.hal_reo1_ring_base_msb = 0x000002a0,
+	.hal_reo1_ring_id = 0x000002a4,
+	.hal_reo1_ring_misc = 0x000002ac,
+	.hal_reo1_ring_hp_addr_lsb = 0x000002b0,
+	.hal_reo1_ring_hp_addr_msb = 0x000002b4,
+	.hal_reo1_ring_producer_int_setup = 0x000002c0,
+	.hal_reo1_ring_msi1_base_lsb = 0x000002e4,
+	.hal_reo1_ring_msi1_base_msb = 0x000002e8,
+	.hal_reo1_ring_msi1_data = 0x000002ec,
+	.hal_reo2_ring_base_lsb = 0x000002f4,
+	.hal_reo1_aging_thresh_ix_0 = 0x00000564,
+	.hal_reo1_aging_thresh_ix_1 = 0x00000568,
+	.hal_reo1_aging_thresh_ix_2 = 0x0000056c,
+	.hal_reo1_aging_thresh_ix_3 = 0x00000570,
+
+	/* REO2SW(x) R2 ring pointers (head/tail) address */
+	.hal_reo1_ring_hp = 0x00003038,
+	.hal_reo1_ring_tp = 0x0000303c,
+	.hal_reo2_ring_hp = 0x00003040,
+
+	/* REO2TCL R0 ring configuration address */
+	.hal_reo_tcl_ring_base_lsb = 0x000003fc,
+	.hal_reo_tcl_ring_hp = 0x00003058,
+
+	/* REO CMD ring address */
+	.hal_reo_cmd_ring_base_lsb = 0x00000194,
+	.hal_reo_cmd_ring_hp = 0x00003020,
+
+	/* REO status address */
+	.hal_reo_status_ring_base_lsb = 0x00000504,
+	.hal_reo_status_hp = 0x00003070,
+
+	/* SW2REO ring address */
+	.hal_sw2reo_ring_base_lsb = 0x000001ec,
+	.hal_sw2reo_ring_hp = 0x00003028,
+
+	/* WCSS relative address */
+	.hal_seq_wcss_umac_ce0_src_reg = 0x01b80000,
+	.hal_seq_wcss_umac_ce0_dst_reg = 0x01b81000,
+	.hal_seq_wcss_umac_ce1_src_reg = 0x01b82000,
+	.hal_seq_wcss_umac_ce1_dst_reg = 0x01b83000,
+
+	/* WBM Idle address */
+	.hal_wbm_idle_link_ring_base_lsb = 0x00000874,
+	.hal_wbm_idle_link_ring_misc = 0x00000884,
+
+	/* SW2WBM release address */
+	.hal_wbm_release_ring_base_lsb = 0x000001ec,
+
+	/* WBM2SW release address */
+	.hal_wbm0_release_ring_base_lsb = 0x00000924,
+	.hal_wbm1_release_ring_base_lsb = 0x0000097c,
 
 	/* PCIe base address */
 	.pcie_qserdes_sysclk_en_sel = 0x01e0e0a8,
 	.pcie_pcs_osc_dtct_config_base = 0x01e0f45c,
 
-	/* PPE release ring address */
-	.hal_ppe_rel_ring_base = 0x0000043c,
+	/* Shadow register area */
+	.hal_shadow_base_addr = 0x0,
 
-	/* REO DEST ring address */
-	.hal_reo2_ring_base = 0x0000055c,
-	.hal_reo1_misc_ctrl_addr = 0x00000b7c,
-	.hal_reo1_sw_cookie_cfg0 = 0x00000050,
-	.hal_reo1_sw_cookie_cfg1 = 0x00000054,
-	.hal_reo1_qdesc_lut_base0 = 0x00000058,
-	.hal_reo1_qdesc_lut_base1 = 0x0000005c,
-	.hal_reo1_ring_base_lsb = 0x000004e4,
-	.hal_reo1_ring_base_msb = 0x000004e8,
-	.hal_reo1_ring_id = 0x000004ec,
-	.hal_reo1_ring_misc = 0x000004f4,
-	.hal_reo1_ring_hp_addr_lsb = 0x000004f8,
-	.hal_reo1_ring_hp_addr_msb = 0x000004fc,
-	.hal_reo1_ring_producer_int_setup = 0x00000508,
-	.hal_reo1_ring_msi1_base_lsb = 0x0000052C,
-	.hal_reo1_ring_msi1_base_msb = 0x00000530,
-	.hal_reo1_ring_msi1_data = 0x00000534,
-	.hal_reo1_aging_thres_ix0 = 0x00000b08,
-	.hal_reo1_aging_thres_ix1 = 0x00000b0c,
-	.hal_reo1_aging_thres_ix2 = 0x00000b10,
-	.hal_reo1_aging_thres_ix3 = 0x00000b14,
+	/* REO misc control register, not used in QCN9074 */
+	.hal_reo1_misc_ctl = 0x0,
+};
 
-	/* REO Exception ring address */
-	.hal_reo2_sw0_ring_base = 0x000008a4,
+const struct ath11k_hw_regs wcn6855_regs = {
+	/* SW2TCL(x) R0 ring configuration address */
+	.hal_tcl1_ring_base_lsb = 0x00000690,
+	.hal_tcl1_ring_base_msb = 0x00000694,
+	.hal_tcl1_ring_id = 0x00000698,
+	.hal_tcl1_ring_misc = 0x000006a0,
+	.hal_tcl1_ring_tp_addr_lsb = 0x000006ac,
+	.hal_tcl1_ring_tp_addr_msb = 0x000006b0,
+	.hal_tcl1_ring_consumer_int_setup_ix0 = 0x000006c0,
+	.hal_tcl1_ring_consumer_int_setup_ix1 = 0x000006c4,
+	.hal_tcl1_ring_msi1_base_lsb = 0x000006d8,
+	.hal_tcl1_ring_msi1_base_msb = 0x000006dc,
+	.hal_tcl1_ring_msi1_data = 0x000006e0,
+	.hal_tcl2_ring_base_lsb = 0x000006e8,
+	.hal_tcl_ring_base_lsb = 0x00000798,
 
-	/* REO Reinject ring address */
-	.hal_sw2reo_ring_base = 0x00000304,
-	.hal_sw2reo1_ring_base = 0x0000037c,
+	/* TCL STATUS ring address */
+	.hal_tcl_status_ring_base_lsb = 0x000008a0,
 
-	/* REO cmd ring address */
-	.hal_reo_cmd_ring_base = 0x0000028c,
+	/* REO2SW(x) R0 ring configuration address */
+	.hal_reo1_ring_base_lsb = 0x00000244,
+	.hal_reo1_ring_base_msb = 0x00000248,
+	.hal_reo1_ring_id = 0x0000024c,
+	.hal_reo1_ring_misc = 0x00000254,
+	.hal_reo1_ring_hp_addr_lsb = 0x00000258,
+	.hal_reo1_ring_hp_addr_msb = 0x0000025c,
+	.hal_reo1_ring_producer_int_setup = 0x00000268,
+	.hal_reo1_ring_msi1_base_lsb = 0x0000028c,
+	.hal_reo1_ring_msi1_base_msb = 0x00000290,
+	.hal_reo1_ring_msi1_data = 0x00000294,
+	.hal_reo2_ring_base_lsb = 0x0000029c,
+	.hal_reo1_aging_thresh_ix_0 = 0x000005bc,
+	.hal_reo1_aging_thresh_ix_1 = 0x000005c0,
+	.hal_reo1_aging_thresh_ix_2 = 0x000005c4,
+	.hal_reo1_aging_thresh_ix_3 = 0x000005c8,
 
-	/* REO status ring address */
-	.hal_reo_status_ring_base = 0x00000a84,
+	/* REO2SW(x) R2 ring pointers (head/tail) address */
+	.hal_reo1_ring_hp = 0x00003030,
+	.hal_reo1_ring_tp = 0x00003034,
+	.hal_reo2_ring_hp = 0x00003038,
+
+	/* REO2TCL R0 ring configuration address */
+	.hal_reo_tcl_ring_base_lsb = 0x00000454,
+	.hal_reo_tcl_ring_hp = 0x00003060,
+
+	/* REO CMD ring address */
+	.hal_reo_cmd_ring_base_lsb = 0x00000194,
+	.hal_reo_cmd_ring_hp = 0x00003020,
+
+	/* REO status address */
+	.hal_reo_status_ring_base_lsb = 0x0000055c,
+	.hal_reo_status_hp = 0x00003078,
+
+	/* SW2REO ring address */
+	.hal_sw2reo_ring_base_lsb = 0x000001ec,
+	.hal_sw2reo_ring_hp = 0x00003028,
+
+	/* WCSS relative address */
+	.hal_seq_wcss_umac_ce0_src_reg = 0x1b80000,
+	.hal_seq_wcss_umac_ce0_dst_reg = 0x1b81000,
+	.hal_seq_wcss_umac_ce1_src_reg = 0x1b82000,
+	.hal_seq_wcss_umac_ce1_dst_reg = 0x1b83000,
+
+	/* WBM Idle address */
+	.hal_wbm_idle_link_ring_base_lsb = 0x00000870,
+	.hal_wbm_idle_link_ring_misc = 0x00000880,
+
+	/* SW2WBM release address */
+	.hal_wbm_release_ring_base_lsb = 0x000001e8,
+
+	/* WBM2SW release address */
+	.hal_wbm0_release_ring_base_lsb = 0x00000920,
+	.hal_wbm1_release_ring_base_lsb = 0x00000978,
+
+	/* PCIe base address */
+	.pcie_qserdes_sysclk_en_sel = 0x01e0c0ac,
+	.pcie_pcs_osc_dtct_config_base = 0x01e0c628,
+
+	/* Shadow register area */
+	.hal_shadow_base_addr = 0x000008fc,
+
+	/* REO misc control register, used for fragment
+	 * destination ring config in WCN6855.
+	 */
+	.hal_reo1_misc_ctl = 0x00000630,
+};
+
+const struct ath11k_hw_regs wcn6750_regs = {
+	/* SW2TCL(x) R0 ring configuration address */
+	.hal_tcl1_ring_base_lsb = 0x00000694,
+	.hal_tcl1_ring_base_msb = 0x00000698,
+	.hal_tcl1_ring_id = 0x0000069c,
+	.hal_tcl1_ring_misc = 0x000006a4,
+	.hal_tcl1_ring_tp_addr_lsb = 0x000006b0,
+	.hal_tcl1_ring_tp_addr_msb = 0x000006b4,
+	.hal_tcl1_ring_consumer_int_setup_ix0 = 0x000006c4,
+	.hal_tcl1_ring_consumer_int_setup_ix1 = 0x000006c8,
+	.hal_tcl1_ring_msi1_base_lsb = 0x000006dc,
+	.hal_tcl1_ring_msi1_base_msb = 0x000006e0,
+	.hal_tcl1_ring_msi1_data = 0x000006e4,
+	.hal_tcl2_ring_base_lsb = 0x000006ec,
+	.hal_tcl_ring_base_lsb = 0x0000079c,
+
+	/* TCL STATUS ring address */
+	.hal_tcl_status_ring_base_lsb = 0x000008a4,
+
+	/* REO2SW(x) R0 ring configuration address */
+	.hal_reo1_ring_base_lsb = 0x000001ec,
+	.hal_reo1_ring_base_msb = 0x000001f0,
+	.hal_reo1_ring_id = 0x000001f4,
+	.hal_reo1_ring_misc = 0x000001fc,
+	.hal_reo1_ring_hp_addr_lsb = 0x00000200,
+	.hal_reo1_ring_hp_addr_msb = 0x00000204,
+	.hal_reo1_ring_producer_int_setup = 0x00000210,
+	.hal_reo1_ring_msi1_base_lsb = 0x00000234,
+	.hal_reo1_ring_msi1_base_msb = 0x00000238,
+	.hal_reo1_ring_msi1_data = 0x0000023c,
+	.hal_reo2_ring_base_lsb = 0x00000244,
+	.hal_reo1_aging_thresh_ix_0 = 0x00000564,
+	.hal_reo1_aging_thresh_ix_1 = 0x00000568,
+	.hal_reo1_aging_thresh_ix_2 = 0x0000056c,
+	.hal_reo1_aging_thresh_ix_3 = 0x00000570,
+
+	/* REO2SW(x) R2 ring pointers (head/tail) address */
+	.hal_reo1_ring_hp = 0x00003028,
+	.hal_reo1_ring_tp = 0x0000302c,
+	.hal_reo2_ring_hp = 0x00003030,
+
+	/* REO2TCL R0 ring configuration address */
+	.hal_reo_tcl_ring_base_lsb = 0x000003fc,
+	.hal_reo_tcl_ring_hp = 0x00003058,
+
+	/* REO CMD ring address */
+	.hal_reo_cmd_ring_base_lsb = 0x000000e4,
+	.hal_reo_cmd_ring_hp = 0x00003010,
+
+	/* REO status address */
+	.hal_reo_status_ring_base_lsb = 0x00000504,
+	.hal_reo_status_hp = 0x00003070,
+
+	/* SW2REO ring address */
+	.hal_sw2reo_ring_base_lsb = 0x0000013c,
+	.hal_sw2reo_ring_hp = 0x00003018,
+
+	/* WCSS relative address */
+	.hal_seq_wcss_umac_ce0_src_reg = 0x01b80000,
+	.hal_seq_wcss_umac_ce0_dst_reg = 0x01b81000,
+	.hal_seq_wcss_umac_ce1_src_reg = 0x01b82000,
+	.hal_seq_wcss_umac_ce1_dst_reg = 0x01b83000,
+
+	/* WBM Idle address */
+	.hal_wbm_idle_link_ring_base_lsb = 0x00000874,
+	.hal_wbm_idle_link_ring_misc = 0x00000884,
+
+	/* SW2WBM release address */
+	.hal_wbm_release_ring_base_lsb = 0x000001ec,
+
+	/* WBM2SW release address */
+	.hal_wbm0_release_ring_base_lsb = 0x00000924,
+	.hal_wbm1_release_ring_base_lsb = 0x0000097c,
+
+	/* PCIe base address */
+	.pcie_qserdes_sysclk_en_sel = 0x0,
+	.pcie_pcs_osc_dtct_config_base = 0x0,
+
+	/* Shadow register area */
+	.hal_shadow_base_addr = 0x00000504,
+
+	/* REO misc control register, used for fragment
+	 * destination ring config in WCN6750.
+	 */
+	.hal_reo1_misc_ctl = 0x000005d8,
 };
 
 #define QWZ_SLEEP_CLOCK_SELECT_INTERNAL_BIT	0x02
 #define QWZ_HOST_CSTATE_BIT			0x04
 #define QWZ_PLATFORM_CAP_PCIE_GLOBAL_RESET	0x08
+#define QWZ_PLATFORM_CAP_PCIE_PME_D3COLD	0x10
 
-static const struct qmi_elem_info qmi_response_type_v01_ei[] = {
+const struct qmi_elem_info qmi_response_type_v01_ei[] = {
 	{
 		.data_type	= QMI_SIGNED_2_BYTE_ENUM,
 		.elem_len	= 1,
@@ -2834,7 +4838,7 @@ static const struct qmi_elem_info qmi_response_type_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_ind_register_req_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_ind_register_req_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_OPT_FLAG,
 		.elem_len	= 1,
@@ -3059,7 +5063,7 @@ static const struct qmi_elem_info qmi_wlanfw_ind_register_req_msg_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_ind_register_resp_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_ind_register_resp_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_STRUCT,
 		.elem_len	= 1,
@@ -3095,51 +5099,7 @@ static const struct qmi_elem_info qmi_wlanfw_ind_register_resp_msg_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info wlfw_host_mlo_chip_info_s_v01_ei[] = {
-	{
-		.data_type      = QMI_UNSIGNED_1_BYTE,
-		.elem_len       = 1,
-		.elem_size      = sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type       = 0,
-		.offset         = offsetof(struct wlfw_host_mlo_chip_info_s_v01,
-					   chip_id),
-	},
-	{
-		.data_type      = QMI_UNSIGNED_1_BYTE,
-		.elem_len       = 1,
-		.elem_size      = sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type       = 0,
-		.offset         = offsetof(struct wlfw_host_mlo_chip_info_s_v01,
-					   num_local_links),
-	},
-	{
-		.data_type      = QMI_UNSIGNED_1_BYTE,
-		.elem_len       = QMI_WLFW_MAX_NUM_MLO_LINKS_PER_CHIP_V01,
-		.elem_size      = sizeof(uint8_t),
-		.array_type     = STATIC_ARRAY,
-		.tlv_type       = 0,
-		.offset         = offsetof(struct wlfw_host_mlo_chip_info_s_v01,
-					   hw_link_id),
-	},
-	{
-		.data_type      = QMI_UNSIGNED_1_BYTE,
-		.elem_len       = QMI_WLFW_MAX_NUM_MLO_LINKS_PER_CHIP_V01,
-		.elem_size      = sizeof(uint8_t),
-		.array_type     = STATIC_ARRAY,
-		.tlv_type       = 0,
-		.offset         = offsetof(struct wlfw_host_mlo_chip_info_s_v01,
-					   valid_mlo_link_id),
-	},
-	{
-		.data_type      = QMI_EOTI,
-		.array_type	= NO_ARRAY,
-		.tlv_type       = QMI_COMMON_TLV_TYPE,
-	},
-};
-
-static const struct qmi_elem_info qmi_wlanfw_host_cap_req_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_host_cap_req_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_OPT_FLAG,
 		.elem_len	= 1,
@@ -3384,212 +5344,13 @@ static const struct qmi_elem_info qmi_wlanfw_host_cap_req_msg_v01_ei[] = {
 					   mem_cfg_mode),
 	},
 	{
-		.data_type	= QMI_OPT_FLAG,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x1D,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   cal_duration_valid),
-	},
-	{
-		.data_type	= QMI_UNSIGNED_2_BYTE,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint16_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x1D,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   cal_duration),
-	},
-	{
-		.data_type	= QMI_OPT_FLAG,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x1E,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   platform_name_valid),
-	},
-	{
-		.data_type	= QMI_STRING,
-		.elem_len	= QMI_WLANFW_MAX_PLATFORM_NAME_LEN_V01 + 1,
-		.elem_size	= sizeof(char),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x1E,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   platform_name),
-	},
-	{
-		.data_type	= QMI_OPT_FLAG,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x1F,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   ddr_range_valid),
-	},
-	{
-		.data_type	= QMI_STRUCT,
-		.elem_len	= QMI_WLANFW_MAX_HOST_DDR_RANGE_SIZE_V01,
-		.elem_size	= sizeof(struct qmi_wlanfw_host_ddr_range),
-		.array_type	= STATIC_ARRAY,
-		.tlv_type	= 0x1F,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   ddr_range),
-	},
-	{
-		.data_type	= QMI_OPT_FLAG,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x20,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   host_build_type_valid),
-	},
-	{
-		.data_type	= QMI_SIGNED_4_BYTE_ENUM,
-		.elem_len	= 1,
-		.elem_size	= sizeof(enum qmi_wlanfw_host_build_type),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x20,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   host_build_type),
-	},
-	{
-		.data_type	= QMI_OPT_FLAG,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x21,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   mlo_capable_valid),
-	},
-	{
-		.data_type	= QMI_UNSIGNED_1_BYTE,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x21,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   mlo_capable),
-	},
-	{
-		.data_type	= QMI_OPT_FLAG,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x22,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   mlo_chip_id_valid),
-	},
-	{
-		.data_type	= QMI_UNSIGNED_2_BYTE,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint16_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x22,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   mlo_chip_id),
-	},
-	{
-		.data_type	= QMI_OPT_FLAG,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x23,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   mlo_group_id_valid),
-	},
-	{
-		.data_type	= QMI_UNSIGNED_1_BYTE,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x23,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   mlo_group_id),
-	},
-	{
-		.data_type	= QMI_OPT_FLAG,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x24,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   max_mlo_peer_valid),
-	},
-	{
-		.data_type	= QMI_UNSIGNED_2_BYTE,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint16_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x24,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   max_mlo_peer),
-	},
-	{
-		.data_type	= QMI_OPT_FLAG,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x25,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   mlo_num_chips_valid),
-	},
-	{
-		.data_type	= QMI_UNSIGNED_1_BYTE,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x25,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   mlo_num_chips),
-	},
-	{
-		.data_type	= QMI_OPT_FLAG,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x26,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   mlo_chip_info_valid),
-	},
-	{
-		.data_type	= QMI_STRUCT,
-		.elem_len	= QMI_WLFW_MAX_NUM_MLO_CHIPS_V01,
-		.elem_size	= sizeof(struct wlfw_host_mlo_chip_info_s_v01),
-		.array_type	= STATIC_ARRAY,
-		.tlv_type	= 0x26,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   mlo_chip_info),
-		.ei_array	= wlfw_host_mlo_chip_info_s_v01_ei,
-	},
-	{
-		.data_type	= QMI_OPT_FLAG,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x27,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   feature_list_valid),
-	},
-	{
-		.data_type	= QMI_UNSIGNED_8_BYTE,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint64_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x27,
-		.offset		= offsetof(struct qmi_wlanfw_host_cap_req_msg_v01,
-					   feature_list),
-	},
-	{
 		.data_type	= QMI_EOTI,
 		.array_type	= NO_ARRAY,
 		.tlv_type	= QMI_COMMON_TLV_TYPE,
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_host_cap_resp_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_host_cap_resp_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_STRUCT,
 		.elem_len	= 1,
@@ -3606,86 +5367,7 @@ static const struct qmi_elem_info qmi_wlanfw_host_cap_resp_msg_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_phy_cap_req_msg_v01_ei[] = {
-	{
-		.data_type	= QMI_EOTI,
-		.array_type	= NO_ARRAY,
-		.tlv_type	= QMI_COMMON_TLV_TYPE,
-	},
-};
-
-static const struct qmi_elem_info qmi_wlanfw_phy_cap_resp_msg_v01_ei[] = {
-	{
-		.data_type	= QMI_STRUCT,
-		.elem_len	= 1,
-		.elem_size	= sizeof(struct qmi_response_type_v01),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x02,
-		.offset		= offsetof(struct qmi_wlanfw_phy_cap_resp_msg_v01, resp),
-		.ei_array	= qmi_response_type_v01_ei,
-	},
-	{
-		.data_type	= QMI_OPT_FLAG,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x10,
-		.offset		= offsetof(struct qmi_wlanfw_phy_cap_resp_msg_v01,
-					   num_phy_valid),
-	},
-	{
-		.data_type	= QMI_UNSIGNED_1_BYTE,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x10,
-		.offset		= offsetof(struct qmi_wlanfw_phy_cap_resp_msg_v01,
-					   num_phy),
-	},
-	{
-		.data_type	= QMI_OPT_FLAG,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x11,
-		.offset		= offsetof(struct qmi_wlanfw_phy_cap_resp_msg_v01,
-					   board_id_valid),
-	},
-	{
-		.data_type	= QMI_UNSIGNED_4_BYTE,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint32_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x11,
-		.offset		= offsetof(struct qmi_wlanfw_phy_cap_resp_msg_v01,
-					   board_id),
-	},
-	{
-		.data_type	= QMI_OPT_FLAG,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x13,
-		.offset		= offsetof(struct qmi_wlanfw_phy_cap_resp_msg_v01,
-					   single_chip_mlo_support_valid),
-	},
-	{
-		.data_type	= QMI_UNSIGNED_1_BYTE,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x13,
-		.offset		 = offsetof(struct qmi_wlanfw_phy_cap_resp_msg_v01,
-					    single_chip_mlo_support),
-	},
-	{
-		.data_type	= QMI_EOTI,
-		.array_type	= NO_ARRAY,
-		.tlv_type	= QMI_COMMON_TLV_TYPE,
-	},
-};
-
-static const struct qmi_elem_info qmi_wlanfw_mem_cfg_s_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_mem_cfg_s_v01_ei[] = {
 	{
 		.data_type	= QMI_UNSIGNED_8_BYTE,
 		.elem_len	= 1,
@@ -3717,7 +5399,7 @@ static const struct qmi_elem_info qmi_wlanfw_mem_cfg_s_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_mem_seg_s_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_mem_seg_s_v01_ei[] = {
 	{
 		.data_type	= QMI_UNSIGNED_4_BYTE,
 		.elem_len	= 1,
@@ -3759,7 +5441,7 @@ static const struct qmi_elem_info qmi_wlanfw_mem_seg_s_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_request_mem_ind_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_request_mem_ind_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_DATA_LEN,
 		.elem_len	= 1,
@@ -3771,7 +5453,7 @@ static const struct qmi_elem_info qmi_wlanfw_request_mem_ind_msg_v01_ei[] = {
 	},
 	{
 		.data_type	= QMI_STRUCT,
-		.elem_len	= ATH12K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01,
+		.elem_len	= ATH11K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01,
 		.elem_size	= sizeof(struct qmi_wlanfw_mem_seg_s_v01),
 		.array_type	= VAR_LEN_ARRAY,
 		.tlv_type	= 0x01,
@@ -3786,7 +5468,7 @@ static const struct qmi_elem_info qmi_wlanfw_request_mem_ind_msg_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_mem_seg_resp_s_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_mem_seg_resp_s_v01_ei[] = {
 	{
 		.data_type	= QMI_UNSIGNED_8_BYTE,
 		.elem_len	= 1,
@@ -3826,7 +5508,7 @@ static const struct qmi_elem_info qmi_wlanfw_mem_seg_resp_s_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_respond_mem_req_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_respond_mem_req_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_DATA_LEN,
 		.elem_len	= 1,
@@ -3838,7 +5520,7 @@ static const struct qmi_elem_info qmi_wlanfw_respond_mem_req_msg_v01_ei[] = {
 	},
 	{
 		.data_type	= QMI_STRUCT,
-		.elem_len	= ATH12K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01,
+		.elem_len	= ATH11K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01,
 		.elem_size	= sizeof(struct qmi_wlanfw_mem_seg_resp_s_v01),
 		.array_type	= VAR_LEN_ARRAY,
 		.tlv_type	= 0x01,
@@ -3853,7 +5535,7 @@ static const struct qmi_elem_info qmi_wlanfw_respond_mem_req_msg_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_respond_mem_resp_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_respond_mem_resp_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_STRUCT,
 		.elem_len	= 1,
@@ -3871,7 +5553,7 @@ static const struct qmi_elem_info qmi_wlanfw_respond_mem_resp_msg_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_cap_req_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_cap_req_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_EOTI,
 		.array_type	= NO_ARRAY,
@@ -3879,7 +5561,7 @@ static const struct qmi_elem_info qmi_wlanfw_cap_req_msg_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_rf_chip_info_s_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_rf_chip_info_s_v01_ei[] = {
 	{
 		.data_type	= QMI_UNSIGNED_4_BYTE,
 		.elem_len	= 1,
@@ -3905,7 +5587,7 @@ static const struct qmi_elem_info qmi_wlanfw_rf_chip_info_s_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_rf_board_info_s_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_rf_board_info_s_v01_ei[] = {
 	{
 		.data_type	= QMI_UNSIGNED_4_BYTE,
 		.elem_len	= 1,
@@ -3922,7 +5604,7 @@ static const struct qmi_elem_info qmi_wlanfw_rf_board_info_s_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_soc_info_s_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_soc_info_s_v01_ei[] = {
 	{
 		.data_type	= QMI_UNSIGNED_4_BYTE,
 		.elem_len	= 1,
@@ -3938,33 +5620,7 @@ static const struct qmi_elem_info qmi_wlanfw_soc_info_s_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_dev_mem_info_s_v01_ei[] = {
-	{
-		.data_type	= QMI_UNSIGNED_8_BYTE,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint64_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0,
-		.offset		= offsetof(struct qmi_wlanfw_dev_mem_info_s_v01,
-					   start),
-	},
-	{
-		.data_type	= QMI_UNSIGNED_8_BYTE,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint64_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0,
-		.offset		= offsetof(struct qmi_wlanfw_dev_mem_info_s_v01,
-					   size),
-	},
-	{
-		.data_type	= QMI_EOTI,
-		.array_type	= NO_ARRAY,
-		.tlv_type	= QMI_COMMON_TLV_TYPE,
-	},
-};
-
-static const struct qmi_elem_info qmi_wlanfw_fw_version_info_s_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_fw_version_info_s_v01_ei[] = {
 	{
 		.data_type	= QMI_UNSIGNED_4_BYTE,
 		.elem_len	= 1,
@@ -3976,7 +5632,7 @@ static const struct qmi_elem_info qmi_wlanfw_fw_version_info_s_v01_ei[] = {
 	},
 	{
 		.data_type	= QMI_STRING,
-		.elem_len	= ATH12K_QMI_WLANFW_MAX_TIMESTAMP_LEN_V01 + 1,
+		.elem_len	= ATH11K_QMI_WLANFW_MAX_TIMESTAMP_LEN_V01 + 1,
 		.elem_size	= sizeof(char),
 		.array_type	= NO_ARRAY,
 		.tlv_type	= 0,
@@ -3990,7 +5646,7 @@ static const struct qmi_elem_info qmi_wlanfw_fw_version_info_s_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_cap_resp_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_cap_resp_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_STRUCT,
 		.elem_len	= 1,
@@ -4087,7 +5743,7 @@ static const struct qmi_elem_info qmi_wlanfw_cap_resp_msg_v01_ei[] = {
 	},
 	{
 		.data_type	= QMI_STRING,
-		.elem_len	= ATH12K_QMI_WLANFW_MAX_BUILD_ID_LEN_V01 + 1,
+		.elem_len	= ATH11K_QMI_WLANFW_MAX_BUILD_ID_LEN_V01 + 1,
 		.elem_size	= sizeof(char),
 		.array_type	= NO_ARRAY,
 		.tlv_type	= 0x14,
@@ -4185,66 +5841,13 @@ static const struct qmi_elem_info qmi_wlanfw_cap_resp_msg_v01_ei[] = {
 					   eeprom_read_timeout),
 	},
 	{
-		.data_type	= QMI_OPT_FLAG,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x1A,
-		.offset		= offsetof(struct qmi_wlanfw_cap_resp_msg_v01,
-					   fw_caps_valid),
-	},
-	{
-		.data_type	= QMI_UNSIGNED_8_BYTE,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint64_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x1A,
-		.offset		= offsetof(struct qmi_wlanfw_cap_resp_msg_v01, fw_caps),
-	},
-	{
-		.data_type	= QMI_OPT_FLAG,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x1B,
-		.offset		= offsetof(struct qmi_wlanfw_cap_resp_msg_v01,
-					   rd_card_chain_cap_valid),
-	},
-	{
-		.data_type	= QMI_UNSIGNED_4_BYTE,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint32_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x1B,
-		.offset		= offsetof(struct qmi_wlanfw_cap_resp_msg_v01,
-					   rd_card_chain_cap),
-	},
-	{
-		.data_type	= QMI_OPT_FLAG,
-		.elem_len	= 1,
-		.elem_size	= sizeof(uint8_t),
-		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x1C,
-		.offset		= offsetof(struct qmi_wlanfw_cap_resp_msg_v01,
-					   dev_mem_info_valid),
-	},
-	{
-		.data_type	= QMI_STRUCT,
-		.elem_len	= ATH12K_QMI_WLFW_MAX_DEV_MEM_NUM_V01,
-		.elem_size	= sizeof(struct qmi_wlanfw_dev_mem_info_s_v01),
-		.array_type	= STATIC_ARRAY,
-		.tlv_type	= 0x1C,
-		.offset		= offsetof(struct qmi_wlanfw_cap_resp_msg_v01, dev_mem),
-		.ei_array	= qmi_wlanfw_dev_mem_info_s_v01_ei,
-	},
-	{
 		.data_type	= QMI_EOTI,
 		.array_type	= NO_ARRAY,
 		.tlv_type	= QMI_COMMON_TLV_TYPE,
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_bdf_download_req_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_bdf_download_req_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_UNSIGNED_1_BYTE,
 		.elem_len	= 1,
@@ -4379,7 +5982,7 @@ static const struct qmi_elem_info qmi_wlanfw_bdf_download_req_msg_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_bdf_download_resp_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_bdf_download_resp_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_STRUCT,
 		.elem_len	= 1,
@@ -4397,7 +6000,7 @@ static const struct qmi_elem_info qmi_wlanfw_bdf_download_resp_msg_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_m3_info_req_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_m3_info_req_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_UNSIGNED_8_BYTE,
 		.elem_len	= 1,
@@ -4421,7 +6024,7 @@ static const struct qmi_elem_info qmi_wlanfw_m3_info_req_msg_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_m3_info_resp_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_m3_info_resp_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_STRUCT,
 		.elem_len	= 1,
@@ -4438,7 +6041,7 @@ static const struct qmi_elem_info qmi_wlanfw_m3_info_resp_msg_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_wlan_ini_req_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_wlan_ini_req_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_OPT_FLAG,
 		.elem_len	= 1,
@@ -4464,7 +6067,7 @@ static const struct qmi_elem_info qmi_wlanfw_wlan_ini_req_msg_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_wlan_ini_resp_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_wlan_ini_resp_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_STRUCT,
 		.elem_len	= 1,
@@ -4482,7 +6085,7 @@ static const struct qmi_elem_info qmi_wlanfw_wlan_ini_resp_msg_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_ce_tgt_pipe_cfg_s_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_ce_tgt_pipe_cfg_s_v01_ei[] = {
 	{
 		.data_type	= QMI_UNSIGNED_4_BYTE,
 		.elem_len	= 1,
@@ -4535,7 +6138,7 @@ static const struct qmi_elem_info qmi_wlanfw_ce_tgt_pipe_cfg_s_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_ce_svc_pipe_cfg_s_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_ce_svc_pipe_cfg_s_v01_ei[] = {
 	{
 		.data_type	= QMI_UNSIGNED_4_BYTE,
 		.elem_len	= 1,
@@ -4570,7 +6173,7 @@ static const struct qmi_elem_info qmi_wlanfw_ce_svc_pipe_cfg_s_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_shadow_reg_cfg_s_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_shadow_reg_cfg_s_v01_ei[] = {
 	{
 		.data_type	= QMI_UNSIGNED_2_BYTE,
 		.elem_len	= 1,
@@ -4590,18 +6193,18 @@ static const struct qmi_elem_info qmi_wlanfw_shadow_reg_cfg_s_v01_ei[] = {
 	},
 	{
 		.data_type	= QMI_EOTI,
-		.array_type	= (enum qmi_array_type)(QMI_COMMON_TLV_TYPE),
+		.array_type	= QMI_COMMON_TLV_TYPE,
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_shadow_reg_v3_cfg_s_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_shadow_reg_v2_cfg_s_v01_ei[] = {
 	{
 		.data_type	= QMI_UNSIGNED_4_BYTE,
 		.elem_len	= 1,
 		.elem_size	= sizeof(uint32_t),
 		.array_type	= NO_ARRAY,
 		.tlv_type	= 0,
-		.offset		= offsetof(struct qmi_wlanfw_shadow_reg_v3_cfg_s_v01,
+		.offset		= offsetof(struct qmi_wlanfw_shadow_reg_v2_cfg_s_v01,
 					   addr),
 	},
 	{
@@ -4611,7 +6214,7 @@ static const struct qmi_elem_info qmi_wlanfw_shadow_reg_v3_cfg_s_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_wlan_mode_req_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_wlan_mode_req_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_UNSIGNED_4_BYTE,
 		.elem_len	= 1,
@@ -4646,7 +6249,7 @@ static const struct qmi_elem_info qmi_wlanfw_wlan_mode_req_msg_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_wlan_mode_resp_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_wlan_mode_resp_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_STRUCT,
 		.elem_len	= 1,
@@ -4664,7 +6267,7 @@ static const struct qmi_elem_info qmi_wlanfw_wlan_mode_resp_msg_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_wlan_cfg_req_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_wlan_cfg_req_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_OPT_FLAG,
 		.elem_len	= 1,
@@ -4773,28 +6376,28 @@ static const struct qmi_elem_info qmi_wlanfw_wlan_cfg_req_msg_v01_ei[] = {
 		.elem_len	= 1,
 		.elem_size	= sizeof(uint8_t),
 		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x17,
+		.tlv_type	= 0x14,
 		.offset		= offsetof(struct qmi_wlanfw_wlan_cfg_req_msg_v01,
-					   shadow_reg_v3_valid),
+					   shadow_reg_v2_valid),
 	},
 	{
 		.data_type	= QMI_DATA_LEN,
 		.elem_len	= 1,
 		.elem_size	= sizeof(uint8_t),
 		.array_type	= NO_ARRAY,
-		.tlv_type	= 0x17,
+		.tlv_type	= 0x14,
 		.offset		= offsetof(struct qmi_wlanfw_wlan_cfg_req_msg_v01,
-					   shadow_reg_v3_len),
+					   shadow_reg_v2_len),
 	},
 	{
 		.data_type	= QMI_STRUCT,
-		.elem_len	= QMI_WLANFW_MAX_NUM_SHADOW_REG_V3_V01,
-		.elem_size	= sizeof(struct qmi_wlanfw_shadow_reg_v3_cfg_s_v01),
+		.elem_len	= QMI_WLANFW_MAX_NUM_SHADOW_REG_V2_V01,
+		.elem_size	= sizeof(struct qmi_wlanfw_shadow_reg_v2_cfg_s_v01),
 		.array_type	= VAR_LEN_ARRAY,
-		.tlv_type	= 0x17,
+		.tlv_type	= 0x14,
 		.offset		= offsetof(struct qmi_wlanfw_wlan_cfg_req_msg_v01,
-					   shadow_reg_v3),
-		.ei_array	= qmi_wlanfw_shadow_reg_v3_cfg_s_v01_ei,
+					   shadow_reg_v2),
+		.ei_array	= qmi_wlanfw_shadow_reg_v2_cfg_s_v01_ei,
 	},
 	{
 		.data_type	= QMI_EOTI,
@@ -4803,7 +6406,7 @@ static const struct qmi_elem_info qmi_wlanfw_wlan_cfg_req_msg_v01_ei[] = {
 	},
 };
 
-static const struct qmi_elem_info qmi_wlanfw_wlan_cfg_resp_msg_v01_ei[] = {
+const struct qmi_elem_info qmi_wlanfw_wlan_cfg_resp_msg_v01_ei[] = {
 	{
 		.data_type	= QMI_STRUCT,
 		.elem_len	= 1,
@@ -4823,46 +6426,26 @@ static const struct qmi_elem_info qmi_wlanfw_wlan_cfg_resp_msg_v01_ei[] = {
 int
 qwz_ce_intr(void *arg)
 {
-	struct qwz_ce_pipe *pipe = (struct qwz_ce_pipe *)(arg);
+	struct qwz_ce_pipe *pipe = arg;
 	struct qwz_softc *sc = pipe->sc;
-	int ret;
 
-	if (!test_bit(ATH12K_FLAG_CE_IRQ_ENABLED, sc->sc_flags) ||
+	if (!test_bit(ATH11K_FLAG_CE_IRQ_ENABLED, sc->sc_flags) ||
 	    ((sc->msi_ce_irqmask & (1 << pipe->pipe_num)) == 0)) {
-		/*
-		 * macOS: with a single MSI vector every interrupt is offered to
-		 * every pipe, so this is routine there; only report it when
-		 * the pipe has a vector of its own.
-		 */
-		if (test_bit(ATH12K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
-			DPRINTF("%s: unexpected interrupt on pipe %d\n",
-			    __func__, pipe->pipe_num);
+		DPRINTF("%s: unexpected interrupt on pipe %d\n",
+		    __func__, pipe->pipe_num);
 		return 1;
 	}
 
-	ret = qwz_ce_per_engine_service(sc, pipe->pipe_num);
-
-	/*
-	 * Multi-MSI ext-IRQ vectors do not deliver on X1E80100; drive
-	 * the DP service path from the CE interrupt instead.
-	 */
-	if (test_bit(ATH12K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags) &&
-	    test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, sc->sc_flags)) {
-		int i;
-		for (i = 0; i < nitems(sc->ext_irq_grp); i++)
-			qwz_dp_service_srng(sc, i);
-	}
-
-	return ret;
+	return qwz_ce_per_engine_service(sc, pipe->pipe_num);
 }
 
 int
 qwz_ext_intr(void *arg)
 {
-	struct qwz_ext_irq_grp *irq_grp = (struct qwz_ext_irq_grp *)(arg);
+	struct qwz_ext_irq_grp *irq_grp = arg;
 	struct qwz_softc *sc = irq_grp->sc;
 
-	if (!test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, sc->sc_flags)) {
+	if (!test_bit(ATH11K_FLAG_EXT_IRQ_ENABLED, sc->sc_flags)) {
 		DPRINTF("%s: unexpected interrupt for ext group %d\n",
 		    __func__, irq_grp->grp_id);
 		return 1;
@@ -4871,7 +6454,7 @@ qwz_ext_intr(void *arg)
 	return qwz_dp_service_srng(sc, irq_grp->grp_id);
 }
 
-static const char *qmi_data_type_name[QMI_NUM_DATA_TYPES] = {
+const char *qmi_data_type_name[QMI_NUM_DATA_TYPES] = {
 	"EOTI",
 	"OPT_FLAG",
 	"DATA_LEN",
@@ -5166,7 +6749,7 @@ qwz_qmi_decode_datalen(struct qwz_softc *sc, size_t *used, uint32_t *datalen,
 		printf("%s: bad datalen element size %u\n",
 		    sc->sc_dev.dv_xname, ei->elem_size);
 		return -1;
-
+		
 	}
 	*used = ei->elem_size;
 
@@ -5175,7 +6758,7 @@ qwz_qmi_decode_datalen(struct qwz_softc *sc, size_t *used, uint32_t *datalen,
 		    sc->sc_dev.dv_xname, ei->tlv_type);
 		return -1;
 	}
-	memcpy(((uint8_t *)output) + ei->offset, datalen, sizeof(*datalen));
+	memcpy(output + ei->offset, datalen, sizeof(*datalen));
 	return 0;
 }
 
@@ -5240,7 +6823,7 @@ qwz_qmi_decode_string(struct qwz_softc *sc, size_t *used_total,
 
 	memcpy(output, p, len);
 
-	p = (uint8_t *)(output);
+	p = output;
 	p[len] = '\0';
 	DNPRINTF(QWZ_D_QMI, "%s: string (len %u): %s\n", __func__, len, p);
 
@@ -5330,7 +6913,7 @@ qwz_qmi_decode_struct(struct qwz_softc *sc, size_t *used_total,
 		    ei->data_type, ei->elem_size, ei->elem_size, remain);
 		switch (ei->data_type) {
 		case QMI_UNSIGNED_1_BYTE:
-			if (qwz_qmi_decode_byte(((uint8_t *)output) + ei->offset, ei, p))
+			if (qwz_qmi_decode_byte(output + ei->offset, ei, p))
 				return -1;
 			remain -= ei->elem_size;
 			p += ei->elem_size;
@@ -5338,7 +6921,7 @@ qwz_qmi_decode_struct(struct qwz_softc *sc, size_t *used_total,
 			break;
 		case QMI_UNSIGNED_2_BYTE:
 		case QMI_SIGNED_2_BYTE_ENUM:
-			if (qwz_qmi_decode_word(((uint8_t *)output) + ei->offset, ei, p))
+			if (qwz_qmi_decode_word(output + ei->offset, ei, p))
 				return -1;
 			remain -= ei->elem_size;
 			p += ei->elem_size;
@@ -5346,14 +6929,14 @@ qwz_qmi_decode_struct(struct qwz_softc *sc, size_t *used_total,
 			break;
 		case QMI_UNSIGNED_4_BYTE:
 		case QMI_SIGNED_4_BYTE_ENUM:
-			if (qwz_qmi_decode_dword(((uint8_t *)output) + ei->offset, ei, p))
+			if (qwz_qmi_decode_dword(output + ei->offset, ei, p))
 				return -1;
 			remain -= ei->elem_size;
 			p += ei->elem_size;
 			*used_total += ei->elem_size;
 			break;
 		case QMI_UNSIGNED_8_BYTE:
-			if (qwz_qmi_decode_qword(((uint8_t *)output) + ei->offset, ei, p))
+			if (qwz_qmi_decode_qword(output + ei->offset, ei, p))
 				return -1;
 			remain -= ei->elem_size;
 			p += ei->elem_size;
@@ -5368,7 +6951,7 @@ qwz_qmi_decode_struct(struct qwz_softc *sc, size_t *used_total,
 			}
 			used = 0;
 			if (qwz_qmi_decode_struct(sc, &used,
-			    ((uint8_t *)output) + ei->offset, output_len - ei->offset,
+			    output + ei->offset, output_len - ei->offset,
 			    ei, p, remain, nested + 1))
 				return -1;
 			remain -= used;
@@ -5378,7 +6961,7 @@ qwz_qmi_decode_struct(struct qwz_softc *sc, size_t *used_total,
 		case QMI_STRING:
 			used = 0;
 			if (qwz_qmi_decode_string(sc, &used,
-			    ((uint8_t *)output) + ei->offset, output_len - ei->offset,
+			    output + ei->offset, output_len - ei->offset,
 			    ei, p, remain, 0, 1))
 				return -1;
 			remain -= used;
@@ -5549,7 +7132,7 @@ qwz_qmi_decode_msg(struct qwz_softc *sc, void *output, size_t output_len,
 			case QMI_STRUCT:
 				used = 0;
 				if (qwz_qmi_decode_struct(sc, &used,
-				    ((uint8_t *)output) + outoff, output_len - outoff,
+				    output + outoff, output_len - outoff,
 				    ei, p, remain, 0))
 					return -1;
 				remain -= used;
@@ -5568,7 +7151,7 @@ qwz_qmi_decode_msg(struct qwz_softc *sc, void *output, size_t output_len,
 			case QMI_STRING:
 				used = 0;
 				if (qwz_qmi_decode_string(sc, &used,
-				    ((uint8_t *)output) + outoff, output_len - outoff,
+				    output + outoff, output_len - outoff,
 				    ei, p, remain, datalen, 0))
 					return -1;
 				remain -= used;
@@ -5590,7 +7173,7 @@ qwz_qmi_decode_msg(struct qwz_softc *sc, void *output, size_t output_len,
 					    "short\n", __func__);
 					return -1;
 				}
-				if (qwz_qmi_decode_byte(((uint8_t *)output) + outoff,
+				if (qwz_qmi_decode_byte(output + outoff,
 				    ei, p))
 					return -1;
 				remain -= ei->elem_size;
@@ -5603,7 +7186,7 @@ qwz_qmi_decode_msg(struct qwz_softc *sc, void *output, size_t output_len,
 					    "short\n", __func__);
 					return -1;
 				}
-				if (qwz_qmi_decode_word(((uint8_t *)output) + outoff,
+				if (qwz_qmi_decode_word(output + outoff,
 				    ei, p))
 					return -1;
 				remain -= ei->elem_size;
@@ -5616,7 +7199,7 @@ qwz_qmi_decode_msg(struct qwz_softc *sc, void *output, size_t output_len,
 					    "short\n", __func__);
 					return -1;
 				}
-				if (qwz_qmi_decode_dword(((uint8_t *)output) + outoff,
+				if (qwz_qmi_decode_dword(output + outoff,
 				    ei, p))
 					return -1;
 				remain -= ei->elem_size;
@@ -5628,7 +7211,7 @@ qwz_qmi_decode_msg(struct qwz_softc *sc, void *output, size_t output_len,
 					    "short 4\n", __func__);
 					return -1;
 				}
-				if (qwz_qmi_decode_qword(((uint8_t *)output) + outoff,
+				if (qwz_qmi_decode_qword(output + outoff,
 				    ei, p))
 					return -1;
 				remain -= ei->elem_size;
@@ -5654,54 +7237,6 @@ qwz_qmi_decode_msg(struct qwz_softc *sc, void *output, size_t output_len,
 	}
 
 	return 0;
-}
-
-void
-qwz_qmi_recv_wlanfw_phy_cap_req_v1(struct qwz_softc *sc, struct mbuf *m,
-    uint16_t txn_id, uint16_t msg_len)
-{
-	struct qmi_wlanfw_phy_cap_resp_msg_v01 resp;
-	const struct qmi_elem_info *ei;
-	uint8_t *msg = mtod(m, uint8_t *);
-
-	DNPRINTF(QWZ_D_QMI, "%s\n", __func__);
-
-	ei = qmi_wlanfw_phy_cap_resp_msg_v01_ei;
-	if (qwz_qmi_decode_msg(sc, &resp, sizeof(resp), ei, msg, msg_len))
-		return;
-
-	DNPRINTF(QWZ_D_QMI, "%s: resp.resp.result=0x%x\n",
-	    __func__, le16toh(resp.resp.result));
-	DNPRINTF(QWZ_D_QMI, "%s: resp.resp.error=0x%x\n",
-	    __func__, le16toh(resp.resp.error));
-	DNPRINTF(QWZ_D_QMI, "%s: resp.num_phy_valid=0x%x\n",
-	   __func__, resp.num_phy_valid);
-	DNPRINTF(QWZ_D_QMI, "%s: resp.num_phy=0x%x\n",
-	   __func__, resp.num_phy);
-	DNPRINTF(QWZ_D_QMI, "%s: resp.board_id_valid=0x%x\n",
-	   __func__, resp.board_id_valid);
-	DNPRINTF(QWZ_D_QMI, "%s: resp.board_id=0x%x\n",
-	   __func__, le32toh(resp.board_id));
-	DNPRINTF(QWZ_D_QMI, "%s: resp.single_chip_mlo_support_valid=0x%x\n",
-	   __func__, resp.single_chip_mlo_support_valid);
-	DNPRINTF(QWZ_D_QMI, "%s: resp.single_chip_mlo_support=0x%x\n",
-	   __func__, resp.single_chip_mlo_support);
-
-	/*
-	 * Capture WCN7850's QMI single_chip_mlo_support bit so that
-	 * qwz_qmi_host_cap_send can echo MLO capability back to FW.
-	 * Linux ath12k core.c notes that "WCN7850 firmware uses QMI
-	 * single_chip_mlo_support bit" specifically for MLO advertisement,
-	 * and qwz never captured/echoed this -- without it, FW takes a
-	 * code path different from Linux for this chip.
-	 */
-	if (resp.single_chip_mlo_support_valid && resp.single_chip_mlo_support)
-		sc->single_chip_mlo_support = 1;
-	if (resp.num_phy_valid)
-		sc->qmi_phy_cap_num_phy = resp.num_phy;
-	sc->qmi_resp.result = le16toh(resp.resp.result);
-	sc->qmi_resp.error = le16toh(resp.resp.error);
-	wakeup(&sc->qmi_resp);
 }
 
 void
@@ -5785,7 +7320,6 @@ qwz_qmi_recv_wlanfw_cap_resp_v1(struct qwz_softc *sc, struct mbuf *m,
 	struct qmi_wlanfw_cap_resp_msg_v01 resp;
 	const struct qmi_elem_info *ei;
 	uint8_t *msg = mtod(m, uint8_t *);
-	int i;
 
 	DNPRINTF(QWZ_D_QMI, "%s\n", __func__);
 
@@ -5818,20 +7352,6 @@ qwz_qmi_recv_wlanfw_cap_resp_v1(struct qwz_softc *sc, struct mbuf *m,
 	if (resp.fw_build_id_valid)
 		strlcpy(sc->qmi_target.fw_build_id, resp.fw_build_id,
 			sizeof(sc->qmi_target.fw_build_id));
-
-	if (resp.dev_mem_info_valid) {
-		for (i = 0; i < ATH12K_QMI_WLFW_MAX_DEV_MEM_NUM_V01; i++) {
-			sc->qmi_dev_mem[i].start =
-				resp.dev_mem[i].start;
-			sc->qmi_dev_mem[i].size =
-				resp.dev_mem[i].size;
-			DNPRINTF(QWZ_D_QMI,
-				   "%s: devmem [%d] start 0x%llx size %llu\n",
-				   sc->sc_dev.dv_xname, i,
-				   sc->qmi_dev_mem[i].start,
-				   sc->qmi_dev_mem[i].size);
-		}
-	}
 
 	if (resp.eeprom_read_timeout_valid) {
 		sc->qmi_target.eeprom_caldata = resp.eeprom_read_timeout;
@@ -5984,9 +7504,6 @@ qwz_qmi_recv_response(struct qwz_softc *sc, struct mbuf *m,
     uint16_t txn_id, uint16_t msg_id, uint16_t msg_len)
 {
 	switch (msg_id) {
-	case QMI_WLANFW_PHY_CAP_REQ_V01:
-		qwz_qmi_recv_wlanfw_phy_cap_req_v1(sc, m, txn_id, msg_len);
-		break;
 	case QMI_WLANFW_IND_REGISTER_REQ_V01:
 		qwz_qmi_recv_wlanfw_ind_register_req_v1(sc, m, txn_id, msg_len);
 		break;
@@ -6064,9 +7581,9 @@ qwz_qmi_recv_indication(struct qwz_softc *sc, struct mbuf *m,
 		sc->fwmem_ready = 1;
 		wakeup(&sc->fwmem_ready);
 		break;
-	case QMI_WLFW_FW_READY_IND_V01:
-		sc->fw_ready = 1;
-		wakeup(&sc->fw_ready);
+	case QMI_WLFW_FW_INIT_DONE_IND_V01:
+		sc->fw_init_done = 1;
+		wakeup(&sc->fw_init_done);
 		break;
 	default:
 		printf("%s: unhandled QMI indication 0x%x\n",
@@ -6332,7 +7849,7 @@ int
 qwz_qmi_encode_datalen(uint8_t *p, uint32_t *datalen,
     const struct qmi_elem_info *ei, void *input)
 {
-	memcpy(datalen, ((uint8_t *)input) + ei->offset, sizeof(uint32_t));
+	memcpy(datalen, input + ei->offset, sizeof(uint32_t));
 
 	if (ei->elem_size == sizeof(uint8_t)) {
 		p[0] = (*datalen & 0xff);
@@ -6359,7 +7876,7 @@ qwz_qmi_encode_byte(uint8_t *p, const struct qmi_elem_info *ei, void *input,
 	if (p == NULL)
 		return 0;
 
-	memcpy(p, ((uint8_t *)input) + ei->offset + (i * ei->elem_size), ei->elem_size);
+	memcpy(p, input + ei->offset + (i * ei->elem_size), ei->elem_size);
 	return 0;
 }
 
@@ -6377,7 +7894,7 @@ qwz_qmi_encode_word(uint8_t *p, const struct qmi_elem_info *ei, void *input,
 	if (p == NULL)
 		return 0;
 
-	memcpy(&val, ((uint8_t *)input) + ei->offset + (i * ei->elem_size), ei->elem_size);
+	memcpy(&val, input + ei->offset + (i * ei->elem_size), ei->elem_size);
 	val = htole16(val);
 	memcpy(p, &val, sizeof(val));
 	return 0;
@@ -6397,7 +7914,7 @@ qwz_qmi_encode_dword(uint8_t *p, const struct qmi_elem_info *ei, void *input,
 	if (p == NULL)
 		return 0;
 
-	memcpy(&val, ((uint8_t *)input) + ei->offset + (i * ei->elem_size), ei->elem_size);
+	memcpy(&val, input + ei->offset + (i * ei->elem_size), ei->elem_size);
 	val = htole32(val);
 	memcpy(p, &val, sizeof(val));
 	return 0;
@@ -6417,7 +7934,7 @@ qwz_qmi_encode_qword(uint8_t *p, const struct qmi_elem_info *ei, void *input,
 	if (p == NULL)
 		return 0;
 
-	memcpy(&val, ((uint8_t *)input) + ei->offset + (i * ei->elem_size), ei->elem_size);
+	memcpy(&val, input + ei->offset + (i * ei->elem_size), ei->elem_size);
 	val = htole64(val);
 	memcpy(p, &val, sizeof(val));
 	return 0;
@@ -6429,7 +7946,6 @@ qwz_qmi_encode_struct(uint8_t *p, size_t *encoded_len,
 {
 	const struct qmi_elem_info *ei = struct_ei->ei_array;
 	size_t remain = input_len;
-	int nelem, idx;
 
 	*encoded_len = 0;
 
@@ -6437,7 +7953,7 @@ qwz_qmi_encode_struct(uint8_t *p, size_t *encoded_len,
 		if (ei->data_type == QMI_OPT_FLAG) {
 			uint8_t do_encode, tlv_type;
 
-			memcpy(&do_encode, ((uint8_t *)input) + ei->offset, sizeof(uint8_t));
+			memcpy(&do_encode, input + ei->offset, sizeof(uint8_t));
 			ei++; /* Advance to element we might have to encode. */
 			if (ei->data_type == QMI_OPT_FLAG ||
 			    ei->data_type == QMI_EOTI) {
@@ -6455,50 +7971,39 @@ qwz_qmi_encode_struct(uint8_t *p, size_t *encoded_len,
 			}
 		}
 
-		/*
-		 * STATIC_ARRAY in a struct member (e.g. hw_link_id[2] in
-		 * wlfw_host_mlo_chip_info_s_v01) means we have to emit
-		 * elem_len consecutive elements; the per-byte/word/etc.
-		 * encoders already use input + offset + idx*elem_size so
-		 * we just call them in a loop and advance p per iteration.
-		 * NO_ARRAY collapses to nelem=1 -- preserves prior behavior.
-		 */
-		nelem = (ei->array_type == STATIC_ARRAY) ? ei->elem_len : 1;
-		if ((size_t)ei->elem_size * nelem > remain) {
+		if (ei->elem_size > remain) {
 			printf("%s: QMI message buffer too short\n", __func__);
 			return -1;
 		}
 
-		for (idx = 0; idx < nelem; idx++) {
-			switch (ei->data_type) {
-			case QMI_UNSIGNED_1_BYTE:
-				if (qwz_qmi_encode_byte(p, ei, input, idx))
-					return -1;
-				break;
-			case QMI_UNSIGNED_2_BYTE:
-				if (qwz_qmi_encode_word(p, ei, input, idx))
-					return -1;
-				break;
-			case QMI_UNSIGNED_4_BYTE:
-			case QMI_SIGNED_4_BYTE_ENUM:
-				if (qwz_qmi_encode_dword(p, ei, input, idx))
-					return -1;
-				break;
-			case QMI_UNSIGNED_8_BYTE:
-				if (qwz_qmi_encode_qword(p, ei, input, idx))
-					return -1;
-				break;
-			default:
-				printf("%s: unhandled QMI struct element "
-				    "type %d\n", __func__, ei->data_type);
+		switch (ei->data_type) {
+		case QMI_UNSIGNED_1_BYTE:
+			if (qwz_qmi_encode_byte(p, ei, input, 0))
 				return -1;
-			}
-			if (p != NULL)
-				p += ei->elem_size;
+			break;
+		case QMI_UNSIGNED_2_BYTE:
+			if (qwz_qmi_encode_word(p, ei, input, 0))
+				return -1;
+			break;
+		case QMI_UNSIGNED_4_BYTE:
+		case QMI_SIGNED_4_BYTE_ENUM:
+			if (qwz_qmi_encode_dword(p, ei, input, 0))
+				return -1;
+			break;
+		case QMI_UNSIGNED_8_BYTE:
+			if (qwz_qmi_encode_qword(p, ei, input, 0))
+				return -1;
+			break;
+		default:
+			printf("%s: unhandled QMI struct element type %d\n",
+			    __func__, ei->data_type);
+			return -1;
 		}
 
-		remain -= (size_t)ei->elem_size * nelem;
-		*encoded_len += (size_t)ei->elem_size * nelem;
+		remain -= ei->elem_size;
+		if (p != NULL)
+			p += ei->elem_size;
+		*encoded_len += ei->elem_size;
 		ei++;
 	}
 
@@ -6552,7 +8057,7 @@ qwz_qmi_encode_msg(uint8_t **encoded_msg, size_t *encoded_len, int type,
 		if (ei->data_type == QMI_OPT_FLAG) {
 			uint8_t do_encode, tlv_type;
 
-			memcpy(&do_encode, ((uint8_t *)input) + ei->offset, sizeof(uint8_t));
+			memcpy(&do_encode, input + ei->offset, sizeof(uint8_t));
 			ei++; /* Advance to element we might have to encode. */
 			if (ei->data_type == QMI_OPT_FLAG ||
 			    ei->data_type == QMI_EOTI) {
@@ -6591,7 +8096,7 @@ qwz_qmi_encode_msg(uint8_t **encoded_msg, size_t *encoded_len, int type,
 
 					if (qwz_qmi_encode_struct(NULL,
 					    &encoded_struct_len, ei,
-					    ((uint8_t *)input) + inoff, input_len - inoff))
+					    input + inoff, input_len - inoff))
 						goto err;
 
 					*encoded_len += encoded_struct_len;
@@ -6605,36 +8110,9 @@ qwz_qmi_encode_msg(uint8_t **encoded_msg, size_t *encoded_len, int type,
 
 			if (qwz_qmi_encode_string(NULL,
 			    &encoded_string_len, ei,
-			    ((uint8_t *)input) + inoff, input_len - inoff))
+			    input + inoff, input_len - inoff))
 				goto err;
 			*encoded_len += encoded_string_len;
-			ei++;
-		} else if (ei->array_type == STATIC_ARRAY) {
-			/*
-			 * STATIC_ARRAY without a preceding QMI_DATA_LEN
-			 * always emits exactly elem_len entries on the wire,
-			 * regardless of any "valid count" field elsewhere
-			 * in the message.  Mirrors Linux's QMI library --
-			 * required for fields like mlo_chip_info[3] in
-			 * qmi_wlanfw_host_cap_req_msg_v01.
-			 */
-			if (ei->data_type == QMI_STRUCT) {
-				for (i = 0; i < ei->elem_len; i++) {
-					size_t encoded_struct_len = 0;
-					size_t inoff = ei->offset +
-					    (i * ei->elem_size);
-
-					if (qwz_qmi_encode_struct(NULL,
-					    &encoded_struct_len, ei,
-					    ((uint8_t *)input) + inoff,
-					    input_len - inoff))
-						goto err;
-					*encoded_len += encoded_struct_len;
-				}
-			} else {
-				*encoded_len += (size_t)ei->elem_size *
-				    ei->elem_len;
-			}
 			ei++;
 		} else {
 			*encoded_len += ei->elem_size;
@@ -6664,7 +8142,7 @@ qwz_qmi_encode_msg(uint8_t **encoded_msg, size_t *encoded_len, int type,
 		if (ei->data_type == QMI_OPT_FLAG) {
 			uint8_t do_encode, tlv_type;
 
-			memcpy(&do_encode, ((uint8_t *)input) + ei->offset, sizeof(uint8_t));
+			memcpy(&do_encode, input + ei->offset, sizeof(uint8_t));
 			ei++; /* Advance to element we might have to encode. */
 			if (ei->data_type == QMI_OPT_FLAG ||
 			    ei->data_type == QMI_EOTI) {
@@ -6698,9 +8176,6 @@ qwz_qmi_encode_msg(uint8_t **encoded_msg, size_t *encoded_len, int type,
 			ei++;
 			if (ei->array_type == VAR_LEN_ARRAY)
 				nelem = datalen;
-		} else if (ei->array_type == STATIC_ARRAY) {
-			/* See first-pass STATIC_ARRAY comment above. */
-			nelem = ei->elem_len;
 		}
 
 		for (i = 0; i < nelem; i++) {
@@ -6738,7 +8213,7 @@ qwz_qmi_encode_msg(uint8_t **encoded_msg, size_t *encoded_len, int type,
 			case QMI_STRUCT:
 				if (qwz_qmi_encode_struct(p,
 				    &encoded_struct_len, ei,
-				    ((uint8_t *)input) + inoff, input_len - inoff))
+				    input + inoff, input_len - inoff))
 					goto err;
 				remain -= encoded_struct_len;
 				p += encoded_struct_len;
@@ -6746,7 +8221,7 @@ qwz_qmi_encode_msg(uint8_t **encoded_msg, size_t *encoded_len, int type,
 			case QMI_STRING:
 				if (qwz_qmi_encode_string(p,
 				    &encoded_string_len, ei,
-				    ((uint8_t *)input) + inoff, input_len - inoff))
+				    input + inoff, input_len - inoff))
 					goto err;
 				remain -= encoded_string_len;
 				p += encoded_string_len;
@@ -6830,7 +8305,7 @@ qwz_qmi_send_request(struct qwz_softc *sc, uint16_t msg_id, size_t msg_len,
 	hdr.src_port_id = htole32(0x4000); /* TODO make human-readable */
 	hdr.dst_node_id = htole32(0x07); /* TODO make human-readable */
 	hdr.dst_port_id = htole32(0x01); /* TODO make human-readable */
-	hdr.size = htole32(encoded_len);
+	hdr.size = htole32(encoded_len); 
 
 	err = m_copyback(m, 0, sizeof(hdr), &hdr, M_NOWAIT);
 	if (err)
@@ -6857,39 +8332,6 @@ done:
 }
 
 int
-qwz_qmi_phy_cap_send(struct qwz_softc *sc)
-{
-	struct qmi_wlanfw_phy_cap_req_msg_v01 req;
-	int ret;
-
-	memset(&req, 0, sizeof(req));
-
-	DNPRINTF(QWZ_D_QMI, "%s: qmi phy cap request\n", __func__);
-
-	ret = qwz_qmi_send_request(sc, QMI_WLANFW_PHY_CAP_REQ_V01,
-			       QMI_WLANFW_PHY_CAP_REQ_MSG_V01_MAX_LEN,
-			       qmi_wlanfw_phy_cap_req_msg_v01_ei,
-			       &req, sizeof(req));
-	if (ret) {
-		printf("%s: failed to send phy cap request: %d\n",
-		    sc->sc_dev.dv_xname, ret);
-		return -1;
-	}
-
-	sc->qmi_resp.result = QMI_RESULT_FAILURE_V01;
-	while (sc->qmi_resp.result != QMI_RESULT_SUCCESS_V01) {
-		ret = tsleep_nsec(&sc->qmi_resp, 0, "qwzphycap",
-		    SEC_TO_NSEC(1));
-		if (ret) {
-			/* Not having a phy cap is OK */
-			return 0;
-		}
-	}
-
-	return 0;
-}
-
-int
 qwz_qmi_fw_ind_register_send(struct qwz_softc *sc)
 {
 	struct qmi_wlanfw_ind_register_req_msg_v01 req;
@@ -6901,10 +8343,6 @@ qwz_qmi_fw_ind_register_send(struct qwz_softc *sc)
 	req.client_id = QMI_WLANFW_CLIENT_ID;
 	req.fw_ready_enable_valid = 1;
 	req.fw_ready_enable = 1;
-	req.request_mem_enable_valid = 1;
-	req.request_mem_enable = 1;
-	req.fw_mem_ready_enable_valid = 1;
-	req.fw_mem_ready_enable = 1;
 	req.cal_done_enable_valid = 1;
 	req.cal_done_enable = 1;
 	req.fw_init_done_enable_valid = 1;
@@ -6912,6 +8350,17 @@ qwz_qmi_fw_ind_register_send(struct qwz_softc *sc)
 
 	req.pin_connect_result_enable_valid = 0;
 	req.pin_connect_result_enable = 0;
+
+	/*
+	 * WCN6750 doesn't request for DDR memory via QMI,
+	 * instead it uses a fixed 12MB reserved memory region in DDR.
+	 */
+	if (!sc->hw_params.fixed_fw_mem) {
+		req.request_mem_enable_valid = 1;
+		req.request_mem_enable = 1;
+		req.fw_mem_ready_enable_valid = 1;
+		req.fw_mem_ready_enable = 1;
+	}
 
 	DNPRINTF(QWZ_D_QMI, "%s: qmi indication register request\n", __func__);
 
@@ -6925,7 +8374,7 @@ qwz_qmi_fw_ind_register_send(struct qwz_softc *sc)
 		return -1;
 	}
 
-	sc->qmi_resp.result = QMI_RESULT_FAILURE_V01;
+	sc->qmi_resp.result = QMI_RESULT_FAILURE_V01; 
 	while (sc->qmi_resp.result != QMI_RESULT_SUCCESS_V01) {
 		ret = tsleep_nsec(&sc->qmi_resp, 0, "qwzfwind",
 		    SEC_TO_NSEC(1));
@@ -6948,23 +8397,25 @@ qwz_qmi_host_cap_send(struct qwz_softc *sc)
 	memset(&req, 0, sizeof(req));
 	req.num_clients_valid = 1;
 	req.num_clients = 1;
-	req.mem_cfg_mode = ATH12K_QMI_TARGET_MEM_MODE_DEFAULT;
+	req.mem_cfg_mode = sc->hw_params.fw_mem_mode;
 	req.mem_cfg_mode_valid = 1;
 	req.bdf_support_valid = 1;
 	req.bdf_support = 1;
 
-	req.m3_support_valid = 1;
-	req.m3_support = 1;
-	req.m3_cache_support_valid = 1;
-	req.m3_cache_support = 1;
+	if (sc->hw_params.m3_fw_support) {
+		req.m3_support_valid = 1;
+		req.m3_support = 1;
+		req.m3_cache_support_valid = 1;
+		req.m3_cache_support = 1;
+	} else {
+		req.m3_support_valid = 0;
+		req.m3_support = 0;
+		req.m3_cache_support_valid = 0;
+		req.m3_cache_support = 0;
+	}
 
 	req.cal_done_valid = 1;
 	req.cal_done = sc->qmi_cal_done;
-
-	if (sc->hw_params.qmi_cnss_feature_bitmap) {
-		req.feature_list_valid = 1;
-		req.feature_list = sc->hw_params.qmi_cnss_feature_bitmap;
-	}
 
 	if (sc->hw_params.internal_sleep_clock) {
 		req.nm_modem_valid = 1;
@@ -6978,27 +8429,12 @@ qwz_qmi_host_cap_send(struct qwz_softc *sc)
 		 * clock.
 		 */
 		req.nm_modem |= QWZ_SLEEP_CLOCK_SELECT_INTERNAL_BIT;
-		req.nm_modem |= QWZ_PLATFORM_CAP_PCIE_GLOBAL_RESET;
 	}
 
-	/*
-	 * MLO advertisement is intentionally NOT emitted here.
-	 *
-	 * The QMI encoder now handles STATIC_ARRAY correctly so the wire
-	 * format would be valid (FW accepts the request -- verified in
-	 * 2026-05-01 testing with the MLO block enabled), BUT advertising
-	 * MLO capability triggers FW to expect additional MLO-specific
-	 * WMI/HTT initialization that qwz does not currently perform.
-	 * The result is an earlier post-AUTHORIZE FW fault than in the
-	 * non-MLO baseline -- worse, not better.
-	 *
-	 * The PHY_CAP capture (sc->single_chip_mlo_support,
-	 * sc->qmi_phy_cap_num_phy) and the diagnostic printf in
-	 * qwz_qmi_recv_wlanfw_phy_cap_req_v1 stay in place.  When MLO
-	 * support is fully ported (post-association MLO link setup,
-	 * MLO peer state machine, etc.), restore the emission block
-	 * here -- the encoder is ready for it.
-	 */
+	if (sc->hw_params.global_reset)
+		req.nm_modem |= QWZ_PLATFORM_CAP_PCIE_GLOBAL_RESET;
+
+	req.nm_modem |= QWZ_PLATFORM_CAP_PCIE_PME_D3COLD;
 
 	DNPRINTF(QWZ_D_QMI, "%s: qmi host cap request\n", __func__);
 
@@ -7012,7 +8448,7 @@ qwz_qmi_host_cap_send(struct qwz_softc *sc)
 		return -1;
 	}
 
-	sc->qmi_resp.result = QMI_RESULT_FAILURE_V01;
+	sc->qmi_resp.result = QMI_RESULT_FAILURE_V01; 
 	while (sc->qmi_resp.result != QMI_RESULT_SUCCESS_V01) {
 		ret = tsleep_nsec(&sc->qmi_resp, 0, "qwzfwhcap",
 		    SEC_TO_NSEC(1));
@@ -7025,143 +8461,6 @@ qwz_qmi_host_cap_send(struct qwz_softc *sc)
 
 	return 0;
 }
-
-#ifdef __APPLE__
-/*
- * K5 (OBSD-3): debug.qwz.fwsegs, a hand port of OpenBSD e1004a864b: one DMA block per firmware memory
- * segment, each aligned to the next power of two of its size (as Linux does), instead of every segment
- * packed into one 64 KB-aligned block. Mode 0 (default) leaves the legacy single block alone.
- */
-static void
-qwz_fwsegs_release(struct qwz_softc *sc)
-{
-	uint32_t i;
-
-	for (i = 0; i < nitems(sc->fwseg); i++) {
-		if (sc->fwseg[i] != NULL) {
-			qwz_dmamem_free(sc->sc_dmat, sc->fwseg[i]);
-			sc->fwseg[i] = NULL;
-		}
-	}
-	sc->fwseg_n = 0;
-}
-
-/* Returns 1 only when req is completely filled from per-segment blocks; 0 = run the legacy single-block code. */
-static int
-qwz_fwsegs_try(struct qwz_softc *sc, struct qmi_wlanfw_request_mem_ind_msg_v01 *ind,
-    uint32_t n, struct qmi_wlanfw_respond_mem_req_msg_v01 *req)
-{
-	struct qwz_dmamem *blk[ATH12K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01];
-	uint8_t reused[ATH12K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01];
-	int mode = qwz_fwsegs;
-	uint32_t i, nreused = 0;
-	uint64_t bytes = 0;
-	int failed = 0;
-
-	if (mode != 1 && mode != 2) {
-		if (sc->fwseg_n != 0) {
-			qwz_log("qwz: fwsegs: mode 0, releasing %u per-segment blocks\n", sc->fwseg_n);
-			qwz_fwsegs_release(sc);
-		}
-		return 0;
-	}
-	if (n == 0 || n > nitems(blk)) {
-		qwz_log("qwz: fwsegs: %u segments requested, not handled, single block\n", n);
-		qwz_fwsegs_release(sc);
-		return 0;
-	}
-	if (mode == 2 && sc->fwseg_n != 0) {
-		qwz_log("qwz: fwsegs: dry run, releasing %u stored per-segment blocks first\n", sc->fwseg_n);
-		qwz_fwsegs_release(sc);
-	}
-
-	memset(blk, 0, sizeof(blk));
-	memset(reused, 0, sizeof(reused));
-
-	for (i = 0; i < n; i++) {
-		uint32_t size = le32toh(ind->mem_seg[i].size);
-		uint64_t want = PAGE_SIZE;
-
-		blk[i] = NULL;
-		reused[i] = 0;
-		while (want < size)
-			want <<= 1;
-		if (mode == 1 && sc->fwseg[i] != NULL && QWZ_DMA_LEN(sc->fwseg[i]) == size) {
-			blk[i] = sc->fwseg[i];
-			reused[i] = 1;
-			nreused++;
-			bytes += size;
-			continue;
-		}
-		blk[i] = qwz_dmamem_alloc(sc->sc_dmat, size, want);
-		if (blk[i] == NULL) {
-			qwz_log("qwz: fwsegs: seg %u type %u size %u want 0x%llx: allocation FAILED, falling back to the single 64 KB-aligned block\n",
-			    i, le32toh(ind->mem_seg[i].type), size, (unsigned long long)want);
-			failed = 1;
-			break;
-		}
-		{
-			uint64_t pa = QWZ_DMA_DVA(blk[i]);
-			uint64_t got = pa & (~pa + 1);
-			int ok = (pa % want) == 0 && pa + size <= 0x100000000ULL;
-
-			qwz_log("qwz: fwsegs: seg %u type %u size %u pa 0x%llx want 0x%llx got 0x%llx %s [%s]\n",
-			    i, le32toh(ind->mem_seg[i].type), size, (unsigned long long)pa,
-			    (unsigned long long)want, (unsigned long long)got,
-			    mode == 2 ? "dry-run" : "block", ok ? "ok" : "BAD");
-		}
-		bytes += size;
-	}
-
-	if (failed) {
-		for (i = 0; i < n; i++) {
-			if (blk[i] != NULL && !reused[i])
-				qwz_dmamem_free(sc->sc_dmat, blk[i]);
-		}
-		qwz_fwsegs_release(sc);
-		return 0;
-	}
-
-	if (mode == 2) {
-		for (i = 0; i < n; i++)
-			qwz_dmamem_free(sc->sc_dmat, blk[i]);
-		qwz_log("qwz: fwsegs: dry run: %u segments, %llu bytes, all allocated\n", n, (unsigned long long)bytes);
-		return 0;
-	}
-
-	/* Mode 1 success: keep the new set, drop stored blocks that were not reused. */
-	for (i = 0; i < nitems(sc->fwseg); i++) {
-		if (i < n && reused[i]) {
-			memset(QWZ_DMA_KVA(blk[i]), 0, QWZ_DMA_LEN(blk[i]));
-			continue;
-		}
-		if (sc->fwseg[i] != NULL) {
-			qwz_dmamem_free(sc->sc_dmat, sc->fwseg[i]);
-			sc->fwseg[i] = NULL;
-		}
-		if (i < n)
-			sc->fwseg[i] = blk[i];
-	}
-	sc->fwseg_n = n;
-	if (nreused != 0)
-		qwz_log("qwz: fwsegs: %u reused blocks zeroed for the restart\n", nreused);
-	if (sc->fwmem != NULL) {
-		qwz_dmamem_free(sc->sc_dmat, sc->fwmem);
-		sc->fwmem = NULL;
-		qwz_log("qwz: fwsegs: single block released\n");
-	}
-
-	req->mem_seg_len = htole32(n);
-	for (i = 0; i < n; i++) {
-		req->mem_seg[i].addr = htole64(QWZ_DMA_DVA(blk[i]));
-		req->mem_seg[i].size = ind->mem_seg[i].size;
-		req->mem_seg[i].type = ind->mem_seg[i].type;
-	}
-	qwz_log("qwz: fwsegs: per-segment memory: %u segments, %llu bytes, %u reused\n", n,
-	    (unsigned long long)bytes, nreused);
-	return 1;
-}
-#endif
 
 int
 qwz_qmi_mem_seg_send(struct qwz_softc *sc)
@@ -7219,18 +8518,13 @@ qwz_qmi_mem_seg_send(struct qwz_softc *sc)
 		return -1;
 	}
 
-#ifdef __APPLE__
-	/* K5 (OBSD-4): debug.qwz.fwsegs 1 hands over one block per segment */
-	if (total_size != 0 && qwz_fwsegs_try(sc, ind, mem_seg_len, req))
-		goto fwsegs_filled;
-#endif
 	if (total_size == 0) {
 		/* Should not happen. Send back an empty allocation. */
 		printf("%s: firmware has requested no memory\n",
 		    sc->sc_dev.dv_xname);
 		mem_seg_len = 0;
 	} else if (sc->fwmem == NULL || QWZ_DMA_LEN(sc->fwmem) < total_size) {
-		if (sc->fwmem != NULL)
+		if (sc->fwmem != NULL) 
 			qwz_dmamem_free(sc->sc_dmat, sc->fwmem);
 		sc->fwmem = qwz_dmamem_alloc(sc->sc_dmat, total_size, 65536);
 		if (sc->fwmem == NULL) {
@@ -7243,14 +8537,6 @@ qwz_qmi_mem_seg_send(struct qwz_softc *sc)
 			DPRINTF("%s: allocated %zu bytes of DMA memory for "
 			    "firmware\n", sc->sc_dev.dv_xname, total_size);
 	}
-#ifdef __APPLE__
-	else {
-		/* A restart reuses the block: hand it over zeroed, as at the first boot. */
-		memset(QWZ_DMA_KVA(sc->fwmem), 0, QWZ_DMA_LEN(sc->fwmem));
-		qwz_log("qwz: pm: firmware host memory (%zu bytes) zeroed for the restart\n",
-		    (size_t)QWZ_DMA_LEN(sc->fwmem));
-	}
-#endif
 
 	/* Chunk DMA memory block into segments as requested by firmware. */
 	req->mem_seg_len = htole32(mem_seg_len);
@@ -7269,9 +8555,6 @@ qwz_qmi_mem_seg_send(struct qwz_softc *sc)
 			req->mem_seg[i].type = ind->mem_seg[i].type;
 		}
 	}
-#ifdef __APPLE__
-fwsegs_filled: ;
-#endif
 
 	free(ind, M_DEVBUF, sizeof(*ind));
 	sc->sc_req_mem_ind = NULL;
@@ -7292,7 +8575,7 @@ fwsegs_filled: ;
 		sc->qmi_resp.result = QMI_RESULT_SUCCESS_V01;
 	} else {
 		expected_result = QMI_RESULT_SUCCESS_V01;
-		sc->qmi_resp.result = QMI_RESULT_FAILURE_V01;
+		sc->qmi_resp.result = QMI_RESULT_FAILURE_V01; 
 	}
 	while (sc->qmi_resp.result != expected_result) {
 		ret = tsleep_nsec(&sc->qmi_resp, 0, "qwzfwrespmem",
@@ -7309,13 +8592,15 @@ fwsegs_filled: ;
 		return EBUSY; /* retry */
 	}
 
-	while (!sc->fwmem_ready) {
-		ret = tsleep_nsec(&sc->fwmem_ready, 0, "qwzfwrdy",
-		    SEC_TO_NSEC(10));
-		if (ret) {
-			printf("%s: fw memory ready timeout\n",
-			    sc->sc_dev.dv_xname);
-			return -1;
+	if (!sc->hw_params.fixed_fw_mem) {
+		while (!sc->fwmem_ready) {
+			ret = tsleep_nsec(&sc->fwmem_ready, 0, "qwzfwrdy",
+			    SEC_TO_NSEC(10));
+			if (ret) {
+				printf("%s: fw memory ready timeout\n",
+				    sc->sc_dev.dv_xname);
+				return -1;
+			}
 		}
 	}
 
@@ -7331,7 +8616,7 @@ qwz_loadfirmware(struct qwz_softc *sc, int type, const char *filename,
 
 	if (!sc->fw_img[type].data) {
 		ret = snprintf(path, sizeof(path), "%s-%s-%s",
-		    ATH12K_FW_DIR, sc->hw_params.fw.dir, filename);
+		    ATH11K_FW_DIR, sc->hw_params.fw.dir, filename);
 		if (ret < 0 || ret >= sizeof(path))
 			return ENOSPC;
 
@@ -7362,7 +8647,12 @@ qwz_core_check_dt(struct qwz_softc *sc)
 	if (sc->sc_node == 0)
 		return 0;
 
-	OF_getprop(sc->sc_node, "qcom,ath12k-calibration-variant",
+	/* XXX deprecated; remove after OpenBSD 7.9 has been released */
+	if (OF_getprop(sc->sc_node, "qcom,ath11k-calibration-variant",
+	    sc->qmi_target.bdf_ext, sizeof(sc->qmi_target.bdf_ext) - 1) > 0)
+		return 0;
+
+	OF_getprop(sc->sc_node, "qcom,calibration-variant",
 	    sc->qmi_target.bdf_ext, sizeof(sc->qmi_target.bdf_ext) - 1);
 #endif
 
@@ -7389,7 +8679,7 @@ qwz_qmi_request_target_cap(struct qwz_softc *sc)
 		goto out;
 	}
 
-	sc->qmi_resp.result = QMI_RESULT_FAILURE_V01;
+	sc->qmi_resp.result = QMI_RESULT_FAILURE_V01; 
 	while (sc->qmi_resp.result != QMI_RESULT_SUCCESS_V01) {
 		ret = tsleep_nsec(&sc->qmi_resp, 0, "qwzfwcap",
 		    SEC_TO_NSEC(1));
@@ -7427,21 +8717,37 @@ out:
 }
 
 int
+qwz_qmi_request_device_info(struct qwz_softc *sc)
+{
+	/* device info message req is only sent for hybrid bus devices */
+	if (!sc->hw_params.hybrid_bus_type)
+		return 0;
+
+	/* TODO */
+	return -1;
+}
+
+enum ath11k_bdf_name_type {
+	ATH11K_BDF_NAME_FULL,
+	ATH11K_BDF_NAME_BUS_NAME,
+	ATH11K_BDF_NAME_CHIP_ID
+};
+
+int
 _qwz_core_create_board_name(struct qwz_softc *sc, char *name,
-    size_t name_len, int with_variant, int bus_type_mode)
+    size_t name_len, int with_variant, enum ath11k_bdf_name_type name_type)
 {
 	/* strlen(',variant=') + strlen(ab->qmi.target.bdf_ext) */
-	char variant[9 + ATH12K_QMI_BDF_EXT_STR_LENGTH] = { 0 };
+	char variant[9 + ATH11K_QMI_BDF_EXT_STR_LENGTH] = { 0 };
 
 	if (with_variant && sc->qmi_target.bdf_ext[0] != '\0')
 		snprintf(variant, sizeof(variant), ",variant=%s",
 		    sc->qmi_target.bdf_ext);
 
 	switch (sc->id.bdf_search) {
-	case ATH12K_BDF_SEARCH_BUS_AND_BOARD:
-		if (bus_type_mode)
-			snprintf(name, name_len, "bus=%s", sc->sc_bus_str);
-		else
+	case ATH11K_BDF_SEARCH_BUS_AND_BOARD:
+		switch (name_type) {
+		case ATH11K_BDF_NAME_FULL:
 			snprintf(name, name_len,
 			    "bus=%s,vendor=%04x,device=%04x,"
 			    "subsystem-vendor=%04x,subsystem-device=%04x,"
@@ -7450,6 +8756,15 @@ _qwz_core_create_board_name(struct qwz_softc *sc, char *name,
 			    sc->id.subsystem_vendor, sc->id.subsystem_device,
 			    sc->qmi_target.chip_id, sc->qmi_target.board_id,
 			    variant);
+			break;
+		case ATH11K_BDF_NAME_BUS_NAME:
+			snprintf(name, name_len, "bus=%s", sc->sc_bus_str);
+			break;
+		case ATH11K_BDF_NAME_CHIP_ID:
+			snprintf(name, name_len, "bus=%s,qmi-chip-id=%d",
+			    sc->sc_bus_str, sc->qmi_target.chip_id);
+			break;
+		}
 		break;
 	default:
 		snprintf(name, name_len,
@@ -7467,53 +8782,64 @@ _qwz_core_create_board_name(struct qwz_softc *sc, char *name,
 int
 qwz_core_create_board_name(struct qwz_softc *sc, char *name, size_t name_len)
 {
-	return _qwz_core_create_board_name(sc, name, name_len, 1, 0);
+	return _qwz_core_create_board_name(sc, name, name_len, 1,
+	    ATH11K_BDF_NAME_FULL);
 }
 
 int
 qwz_core_create_fallback_board_name(struct qwz_softc *sc, char *name,
     size_t name_len)
 {
-	return _qwz_core_create_board_name(sc, name, name_len, 0, 0);
+	return _qwz_core_create_board_name(sc, name, name_len, 0,
+	    ATH11K_BDF_NAME_FULL);
 }
 
 int
 qwz_core_create_bus_type_board_name(struct qwz_softc *sc, char *name,
     size_t name_len)
 {
-	return _qwz_core_create_board_name(sc, name, name_len, 0, 1);
+	return _qwz_core_create_board_name(sc, name, name_len, 0,
+	    ATH11K_BDF_NAME_BUS_NAME);
 }
 
-struct ath12k_fw_ie {
+int
+qwz_core_create_chip_id_board_name(struct qwz_softc *sc, char *name,
+    size_t name_len)
+{
+	return _qwz_core_create_board_name(sc, name, name_len, 0,
+	    ATH11K_BDF_NAME_CHIP_ID);
+}
+
+struct ath11k_fw_ie {
 	uint32_t id;
 	uint32_t len;
 	uint8_t data[];
 };
 
-enum ath12k_bd_ie_board_type {
-	ATH12K_BD_IE_BOARD_NAME = 0,
-	ATH12K_BD_IE_BOARD_DATA = 1,
+enum ath11k_bd_ie_board_type {
+	ATH11K_BD_IE_BOARD_NAME = 0,
+	ATH11K_BD_IE_BOARD_DATA = 1,
 };
 
-enum ath12k_bd_ie_regdb_type {
-	ATH12K_BD_IE_REGDB_NAME = 0,
-	ATH12K_BD_IE_REGDB_DATA = 1,
+enum ath11k_bd_ie_regdb_type {
+	ATH11K_BD_IE_REGDB_NAME = 0,
+	ATH11K_BD_IE_REGDB_DATA = 1,
 };
 
-enum ath12k_bd_ie_type {
-	/* contains sub IEs of enum ath12k_bd_ie_board_type */
-	ATH12K_BD_IE_BOARD = 0,
-	/* contains sub IEs of enum ath12k_bd_ie_regdb_type */
-	ATH12K_BD_IE_REGDB = 1,
+enum ath11k_bd_ie_type {
+	/* contains sub IEs of enum ath11k_bd_ie_board_type */
+	ATH11K_BD_IE_BOARD = 0,
+	/* contains sub IEs of enum ath11k_bd_ie_regdb_type */
+	ATH11K_BD_IE_REGDB = 1,
 };
 
 static inline const char *
-qwz_bd_ie_type_str(enum ath12k_bd_ie_type type)
+qwz_bd_ie_type_str(enum ath11k_bd_ie_type type)
 {
 	switch (type) {
-	case ATH12K_BD_IE_BOARD:
+	case ATH11K_BD_IE_BOARD:
 		return "board data";
-	case ATH12K_BD_IE_REGDB:
+	case ATH11K_BD_IE_REGDB:
 		return "regdb data";
 	}
 
@@ -7526,7 +8852,7 @@ qwz_core_parse_bd_ie_board(struct qwz_softc *sc,
     const void *buf, size_t buf_len,
     const char *boardname, int ie_id, int name_id, int data_id)
 {
-	const struct ath12k_fw_ie *hdr;
+	const struct ath11k_fw_ie *hdr;
 	int name_match_found = 0;
 	int ret, board_ie_id;
 	size_t board_ie_len;
@@ -7535,19 +8861,19 @@ qwz_core_parse_bd_ie_board(struct qwz_softc *sc,
 	*boardfw = NULL;
 	*boardfw_len = 0;
 
-	/* go through ATH12K_BD_IE_BOARD_/ATH12K_BD_IE_REGDB_ elements */
-	while (buf_len > sizeof(struct ath12k_fw_ie)) {
-		hdr = (const struct ath12k_fw_ie *)(buf);
+	/* go through ATH11K_BD_IE_BOARD_/ATH11K_BD_IE_REGDB_ elements */
+	while (buf_len > sizeof(struct ath11k_fw_ie)) {
+		hdr = buf;
 		board_ie_id = le32toh(hdr->id);
 		board_ie_len = le32toh(hdr->len);
 		board_ie_data = hdr->data;
 
 		buf_len -= sizeof(*hdr);
-		buf = (uint8_t *)buf + sizeof(*hdr);
+		buf += sizeof(*hdr);
 
 		if (buf_len < roundup(board_ie_len, 4)) {
 			printf("%s: invalid %s length: %zu < %zu\n",
-			    sc->sc_dev.dv_xname, qwz_bd_ie_type_str((enum ath12k_bd_ie_type)ie_id),
+			    sc->sc_dev.dv_xname, qwz_bd_ie_type_str(ie_id),
 			    buf_len, roundup(board_ie_len, 4));
 			return EINVAL;
 		}
@@ -7562,28 +8888,28 @@ qwz_core_parse_bd_ie_board(struct qwz_softc *sc,
 
 			name_match_found = 1;
 			   DPRINTF("%s: found match %s for name '%s'", __func__,
-			       qwz_bd_ie_type_str((enum ath12k_bd_ie_type)ie_id), boardname);
+			       qwz_bd_ie_type_str(ie_id), boardname);
 		} else if (board_ie_id == data_id) {
 			if (!name_match_found)
 				/* no match found */
 				goto next;
 
 			DPRINTF("%s: found %s for '%s'", __func__,
-			    qwz_bd_ie_type_str((enum ath12k_bd_ie_type)ie_id), boardname);
+			    qwz_bd_ie_type_str(ie_id), boardname);
 
-			*boardfw = (const u_char *)(board_ie_data);
+			*boardfw = board_ie_data;
 			*boardfw_len = board_ie_len;
 			return 0;
 		} else {
 			printf("%s: unknown %s id found: %d\n", __func__,
-			    qwz_bd_ie_type_str((enum ath12k_bd_ie_type)ie_id), board_ie_id);
+			    qwz_bd_ie_type_str(ie_id), board_ie_id);
 		}
 next:
 		/* jump over the padding */
 		board_ie_len = roundup(board_ie_len, 4);
 
 		buf_len -= board_ie_len;
-		buf = (uint8_t *)buf + board_ie_len;
+		buf += board_ie_len;
 	}
 
 	/* no match found */
@@ -7600,10 +8926,10 @@ qwz_core_fetch_board_data_api_n(struct qwz_softc *sc,
 	const uint8_t *data;
 	char *filename;
 	size_t ie_len;
-	struct ath12k_fw_ie *hdr;
+	struct ath11k_fw_ie *hdr;
 	int ret, ie_id;
 
-	filename = ATH12K_BOARD_API2_FILE;
+	filename = ATH11K_BOARD_API2_FILE;
 
 	*boardfw = NULL;
 	*boardfw_len = 0;
@@ -7612,7 +8938,7 @@ qwz_core_fetch_board_data_api_n(struct qwz_softc *sc,
 	len = fwdata_len;
 
 	/* magic has extra null byte padded */
-	magic_len = strlen(ATH12K_BOARD_MAGIC) + 1;
+	magic_len = strlen(ATH11K_BOARD_MAGIC) + 1;
 	if (len < magic_len) {
 		printf("%s: failed to find magic value in %s, "
 		    "file too short: %zu\n",
@@ -7620,7 +8946,7 @@ qwz_core_fetch_board_data_api_n(struct qwz_softc *sc,
 		return EINVAL;
 	}
 
-	if (memcmp(data, ATH12K_BOARD_MAGIC, magic_len)) {
+	if (memcmp(data, ATH11K_BOARD_MAGIC, magic_len)) {
 		DPRINTF("%s: found invalid board magic\n", sc->sc_dev.dv_xname);
 		return EINVAL;
 	}
@@ -7636,8 +8962,8 @@ qwz_core_fetch_board_data_api_n(struct qwz_softc *sc,
 	data += magic_len;
 	len -= magic_len;
 
-	while (len > sizeof(struct ath12k_fw_ie)) {
-		hdr = (struct ath12k_fw_ie *)data;
+	while (len > sizeof(struct ath11k_fw_ie)) {
+		hdr = (struct ath11k_fw_ie *)data;
 		ie_id = le32toh(hdr->id);
 		ie_len = le32toh(hdr->len);
 
@@ -7673,8 +8999,12 @@ next:
 	}
 
 out:
-	if (!*boardfw || !*boardfw_len)
+	if (!*boardfw || !*boardfw_len) {
+		DPRINTF("%s: failed to fetch %s for %s from %s\n",
+		    __func__, qwz_bd_ie_type_str(ie_id_match),
+		    boardname, filename);
 		return ENOENT;
+	}
 
 	return 0;
 }
@@ -7683,54 +9013,62 @@ int
 qwz_core_fetch_bdf(struct qwz_softc *sc, const u_char **boardfw,
     size_t *boardfw_len)
 {
-	char boardname[200], fallback_boardname[200];
+	char boardname[200], fallback_boardname[200], chip_id_boardname[200];
 	u_char *data;
 	size_t len;
 	int ret;
 
-	ret = qwz_loadfirmware(sc, QWZ_FW_BOARD, ATH12K_BOARD_API2_FILE,
+	ret = qwz_loadfirmware(sc, QWZ_FW_BOARD, ATH11K_BOARD_API2_FILE,
 	    &data, &len);
 	if (ret) {
 		printf("%s: could not read %s (error %d)\n",
-		    sc->sc_dev.dv_xname, ATH12K_BOARD_API2_FILE, ret);
+		    sc->sc_dev.dv_xname, ATH11K_BOARD_API2_FILE, ret);
 		return ret;
 	}
 
 	ret = qwz_core_create_board_name(sc, boardname, sizeof(boardname));
 	if (ret) {
-		DPRINTF("%s: failed to create board name: %d",
+		printf("%s: ailed to create board name: %d\n",
 		    sc->sc_dev.dv_xname, ret);
 		return ret;
 	}
 
-	ret = qwz_core_fetch_board_data_api_n(sc, boardfw, boardfw_len,
-	    data, len, boardname, ATH12K_BD_IE_BOARD,
-	    ATH12K_BD_IE_BOARD_NAME, ATH12K_BD_IE_BOARD_DATA);
-	if (!ret) {
-		/* M0 (C29): which board-2.bin entry this firmware was given (the DPRINTF failure paths below leave no trace today) */
-		qwz_log("qwz: dossier: board '%s' -> exact, %zu bytes\n", boardname, *boardfw_len);
+	ret = qwz_core_fetch_board_data_api_n(sc, boardfw, boardfw_len, data,
+	    len, boardname, ATH11K_BD_IE_BOARD, ATH11K_BD_IE_BOARD_NAME,
+	    ATH11K_BD_IE_BOARD_DATA);
+	if (!ret)
 		return 0;
-	}
 
 	ret = qwz_core_create_fallback_board_name(sc, fallback_boardname,
 	    sizeof(fallback_boardname));
 	if (ret) {
-		DPRINTF("%s: failed to create board name: %d",
+		printf("%s: failed to create fallback board name: %d\n",
 		    sc->sc_dev.dv_xname, ret);
 		return ret;
 	}
 
-	ret = qwz_core_fetch_board_data_api_n(sc, boardfw, boardfw_len,
-	    data, len, fallback_boardname, ATH12K_BD_IE_BOARD,
-	    ATH12K_BD_IE_BOARD_NAME, ATH12K_BD_IE_BOARD_DATA);
-	if (!ret) {
-		qwz_log("qwz: dossier: board '%s' -> fallback, %zu bytes (exact name '%s' not found)\n", fallback_boardname, *boardfw_len, boardname);
+	ret = qwz_core_fetch_board_data_api_n(sc, boardfw, boardfw_len, data,
+	    len, fallback_boardname, ATH11K_BD_IE_BOARD,
+	    ATH11K_BD_IE_BOARD_NAME, ATH11K_BD_IE_BOARD_DATA);
+	if (!ret)
 		return 0;
+
+	ret = qwz_core_create_chip_id_board_name(sc, chip_id_boardname,
+	    sizeof(chip_id_boardname));
+	if (ret) {
+		printf("%s: failed to create chip id board name: %d\n",
+		    sc->sc_dev.dv_xname, ret);
+		return ret;
 	}
 
+	ret = qwz_core_fetch_board_data_api_n(sc, boardfw, boardfw_len, data,
+	    len, chip_id_boardname, ATH11K_BD_IE_BOARD,
+	    ATH11K_BD_IE_BOARD_NAME, ATH11K_BD_IE_BOARD_DATA);
+	if (!ret)
+		return 0;
+
 	DPRINTF("%s: failed to fetch board data for %s from %s\n",
-	    sc->sc_dev.dv_xname, boardname, ATH12K_BOARD_API2_FILE);
-	qwz_log("qwz: dossier: board '%s' -> none, 0 bytes (fallback '%s' not found either)\n", boardname, fallback_boardname);
+	    sc->sc_dev.dv_xname, boardname, ATH11K_BOARD_API2_FILE);
 	return ret;
 }
 
@@ -7743,7 +9081,7 @@ qwz_core_fetch_regdb(struct qwz_softc *sc, const u_char **boardfw,
 	size_t len;
 	int ret;
 
-	ret = qwz_loadfirmware(sc, QWZ_FW_BOARD, ATH12K_BOARD_API2_FILE,
+	ret = qwz_loadfirmware(sc, QWZ_FW_BOARD, ATH11K_BOARD_API2_FILE,
 	    &data, &len);
 	if (ret)
 		return ret;
@@ -7755,9 +9093,9 @@ qwz_core_fetch_regdb(struct qwz_softc *sc, const u_char **boardfw,
 		return ret;
 	}
 
-	ret = qwz_core_fetch_board_data_api_n(sc, boardfw, boardfw_len,
-	    data, len, boardname, ATH12K_BD_IE_REGDB,
-	    ATH12K_BD_IE_REGDB_NAME, ATH12K_BD_IE_REGDB_DATA);
+	ret = qwz_core_fetch_board_data_api_n(sc, boardfw, boardfw_len, data,
+	    len, boardname, ATH11K_BD_IE_REGDB, ATH11K_BD_IE_REGDB_NAME,
+	    ATH11K_BD_IE_REGDB_DATA);
 	if (!ret)
 		return 0;
 
@@ -7770,13 +9108,13 @@ qwz_core_fetch_regdb(struct qwz_softc *sc, const u_char **boardfw,
 	}
 
 	ret = qwz_core_fetch_board_data_api_n(sc, boardfw, boardfw_len,
-	    data, len, default_boardname, ATH12K_BD_IE_REGDB,
-	    ATH12K_BD_IE_REGDB_NAME, ATH12K_BD_IE_REGDB_DATA);
+	    data, len, default_boardname, ATH11K_BD_IE_REGDB,
+	    ATH11K_BD_IE_REGDB_NAME, ATH11K_BD_IE_REGDB_DATA);
 	if (!ret)
 		return 0;
 
 	DPRINTF("%s: failed to fetch regdb data for %s from %s\n",
-	    sc->sc_dev.dv_xname, boardname, ATH12K_BOARD_API2_FILE);
+	    sc->sc_dev.dv_xname, boardname, ATH11K_BOARD_API2_FILE);
 	return ret;
 }
 
@@ -7799,10 +9137,26 @@ qwz_qmi_load_file_target_mem(struct qwz_softc *sc, const u_char *data,
 		return ENOMEM;
 	}
 
+	if (sc->hw_params.fixed_bdf_addr) {
+#ifdef notyet
+		bdf_addr = ioremap(ab->hw_params.bdf_addr, ab->hw_params.fw.board_size);
+		if (!bdf_addr) {
+			ath11k_warn(ab, "qmi ioremap error for bdf_addr\n");
+			ret = -EIO;
+			goto err_free_req;
+		}
+#else
+		printf("%s: fixed bdf address not yet supported\n",
+		    sc->sc_dev.dv_xname);
+		ret = EIO;
+		goto err_free_req;
+#endif
+	}
+
 	while (remaining) {
 		req->valid = 1;
 		req->file_id_valid = 1;
-		req->file_id = (enum qmi_wlanfw_cal_temp_id_enum_v01)(sc->qmi_target.board_id);
+		req->file_id = sc->qmi_target.board_id;
 		req->total_size_valid = 1;
 		req->total_size = remaining;
 		req->seg_id_valid = 1;
@@ -7819,13 +9173,22 @@ qwz_qmi_load_file_target_mem(struct qwz_softc *sc, const u_char *data,
 			req->end = 1;
 		}
 
-		if (type == ATH12K_QMI_FILE_TYPE_EEPROM) {
+		if (sc->hw_params.fixed_bdf_addr ||
+		    type == ATH11K_QMI_FILE_TYPE_EEPROM) {
 			req->data_valid = 0;
 			req->end = 1;
-			req->data_len = ATH12K_QMI_MAX_BDF_FILE_NAME_SIZE;
+			req->data_len = ATH11K_QMI_MAX_BDF_FILE_NAME_SIZE;
 		} else {
 			memcpy(req->data, p, req->data_len);
 		}
+#ifdef notyet
+		if (ab->hw_params.fixed_bdf_addr) {
+			if (type == ATH11K_QMI_FILE_TYPE_CALDATA)
+				bdf_addr += ab->hw_params.fw.cal_offset;
+
+			memcpy_toio(bdf_addr, p, len);
+		}
+#endif
 		DPRINTF("%s: bdf download req fixed addr type %d\n",
 		    __func__, type);
 
@@ -7837,21 +9200,22 @@ qwz_qmi_load_file_target_mem(struct qwz_softc *sc, const u_char *data,
 		if (ret) {
 			printf("%s: failed to send bdf download request\n",
 			    sc->sc_dev.dv_xname);
-			goto err_free_req;
+			goto err_iounmap;
 		}
 
-		sc->qmi_resp.result = QMI_RESULT_FAILURE_V01;
+		sc->qmi_resp.result = QMI_RESULT_FAILURE_V01; 
 		while (sc->qmi_resp.result != QMI_RESULT_SUCCESS_V01) {
 			ret = tsleep_nsec(&sc->qmi_resp, 0, "qwzbdf",
 			    SEC_TO_NSEC(1));
 			if (ret) {
 				printf("%s: bdf download request timeout\n",
 				    sc->sc_dev.dv_xname);
-				goto err_free_req;
+				goto err_iounmap;
 			}
 		}
 
-		if (type == ATH12K_QMI_FILE_TYPE_EEPROM) {
+		if (sc->hw_params.fixed_bdf_addr ||
+		    type == ATH11K_QMI_FILE_TYPE_EEPROM) {
 			remaining = 0;
 		} else {
 			remaining -= req->data_len;
@@ -7862,6 +9226,11 @@ qwz_qmi_load_file_target_mem(struct qwz_softc *sc, const u_char *data,
 		}
 	}
 
+err_iounmap:
+#ifdef notyet
+	if (ab->hw_params.fixed_bdf_addr)
+		iounmap(bdf_addr);
+#endif
 err_free_req:
 	free(req, M_DEVBUF, sizeof(*req));
 
@@ -7872,44 +9241,94 @@ err_free_req:
 #define QWZ_SELFMAG	4
 
 int
-qwz_qmi_load_bdf_qmi(struct qwz_softc *sc, enum ath12k_qmi_bdf_type type)
+qwz_qmi_load_bdf_qmi(struct qwz_softc *sc, int regdb)
 {
 	const u_char *boardfw;
 	size_t boardfw_len;
 	uint32_t fw_size;
-	int ret = 0;
+	int ret = 0, bdf_type;
 
-	switch (type) {
-	case ATH12K_QMI_BDF_TYPE_ELF:
+	if (regdb) {
+		ret = qwz_core_fetch_regdb(sc, &boardfw, &boardfw_len);
+	} else {
 		ret = qwz_core_fetch_bdf(sc, &boardfw, &boardfw_len);
 		if (ret)
-			return ret;
-		if (boardfw_len >= QWZ_SELFMAG &&
-		    memcmp(boardfw, QWZ_ELFMAG, QWZ_SELFMAG) == 0)
-			type = ATH12K_QMI_BDF_TYPE_ELF;
-		else
-			type = ATH12K_QMI_BDF_TYPE_BIN;
-		break;
-	case ATH12K_QMI_BDF_TYPE_REGDB:
-		ret = qwz_core_fetch_regdb(sc, &boardfw, &boardfw_len);
-		if (ret)
-			return ret;
-		break;
-	default:
-		printf("%s: invalid type %d\n", __func__, type);
-		return EINVAL;
+			printf("%s: qmi failed to fetch board file: %d\n",
+			    sc->sc_dev.dv_xname, ret);
 	}
 
-	DPRINTF("%s: type %d\n", __func__, type);
+	if (ret)
+		goto out;
+		
+	if (regdb)
+		bdf_type = ATH11K_QMI_BDF_TYPE_REGDB;
+	else if (boardfw_len >= QWZ_SELFMAG &&
+	    memcmp(boardfw, QWZ_ELFMAG, QWZ_SELFMAG) == 0)
+		bdf_type = ATH11K_QMI_BDF_TYPE_ELF;
+	else
+		bdf_type = ATH11K_QMI_BDF_TYPE_BIN;
+
+	DPRINTF("%s: bdf_type %d\n", __func__, bdf_type);
 
 	fw_size = MIN(sc->hw_params.fw.board_size, boardfw_len);
 
-	ret = qwz_qmi_load_file_target_mem(sc, boardfw, fw_size, type);
+	ret = qwz_qmi_load_file_target_mem(sc, boardfw, fw_size, bdf_type);
 	if (ret) {
 		printf("%s: failed to load bdf file\n", __func__);
 		goto out;
 	}
 
+	/* QCA6390/WCN6855 does not support cal data, skip it */
+	if (bdf_type == ATH11K_QMI_BDF_TYPE_ELF || bdf_type == ATH11K_QMI_BDF_TYPE_REGDB)
+		goto out;
+#ifdef notyet
+	if (ab->qmi.target.eeprom_caldata) {
+		file_type = ATH11K_QMI_FILE_TYPE_EEPROM;
+		tmp = filename;
+		fw_size = ATH11K_QMI_MAX_BDF_FILE_NAME_SIZE;
+	} else {
+		file_type = ATH11K_QMI_FILE_TYPE_CALDATA;
+
+		/* cal-<bus>-<id>.bin */
+		snprintf(filename, sizeof(filename), "cal-%s-%s.bin",
+			 ath11k_bus_str(ab->hif.bus), dev_name(dev));
+		fw_entry = ath11k_core_firmware_request(ab, filename);
+		if (!IS_ERR(fw_entry))
+			goto success;
+
+		fw_entry = ath11k_core_firmware_request(ab, ATH11K_DEFAULT_CAL_FILE);
+		if (IS_ERR(fw_entry)) {
+			/* Caldata may not be present during first time calibration in
+			 * factory hence allow to boot without loading caldata in ftm mode
+			 */
+			if (ath11k_ftm_mode) {
+				ath11k_info(ab,
+					    "Booting without cal data file in factory test mode\n");
+				return 0;
+			}
+			ret = PTR_ERR(fw_entry);
+			ath11k_warn(ab,
+				    "qmi failed to load CAL data file:%s\n",
+				    filename);
+			goto out;
+		}
+success:
+		fw_size = MIN(ab->hw_params.fw.board_size, fw_entry->size);
+		tmp = fw_entry->data;
+	}
+
+	ret = ath11k_qmi_load_file_target_mem(ab, tmp, fw_size, file_type);
+	if (ret < 0) {
+		ath11k_warn(ab, "qmi failed to load caldata\n");
+		goto out_qmi_cal;
+	}
+
+	ath11k_dbg(ab, ATH11K_DBG_QMI, "caldata type: %u\n", file_type);
+
+out_qmi_cal:
+	if (!ab->qmi.target.eeprom_caldata)
+		release_firmware(fw_entry);
+#endif
 out:
 	if (ret == 0)
 		DPRINTF("%s: BDF download sequence completed\n", __func__);
@@ -7929,15 +9348,18 @@ qwz_qmi_event_load_bdf(struct qwz_softc *sc)
 		return ret;
 	}
 
-	ret = qwz_qmi_load_bdf_qmi(sc, ATH12K_QMI_BDF_TYPE_REGDB);
-	if (ret) {
-		printf("%s: failed to load regdb file: %d\n",
+	ret = qwz_qmi_request_device_info(sc);
+	if (ret < 0) {
+		printf("%s: failed to request qmi device info: %d\n",
 		    sc->sc_dev.dv_xname, ret);
 		return ret;
 	}
 
-	ret = qwz_qmi_load_bdf_qmi(sc, ATH12K_QMI_BDF_TYPE_ELF);
-	if (ret) {
+	if (sc->hw_params.supports_regdb)
+		qwz_qmi_load_bdf_qmi(sc, 1);
+
+	ret = qwz_qmi_load_bdf_qmi(sc, 0);
+	if (ret < 0) {
 		printf("%s: failed to load board data file: %d\n",
 		    sc->sc_dev.dv_xname, ret);
 		return ret;
@@ -7953,7 +9375,7 @@ qwz_qmi_m3_load(struct qwz_softc *sc)
 	size_t len;
 	int ret;
 
-	ret = qwz_loadfirmware(sc, QWZ_FW_M3, ATH12K_M3_FILE, &data, &len);
+	ret = qwz_loadfirmware(sc, QWZ_FW_M3, ATH11K_M3_FILE, &data, &len);
 	if (ret)
 		return ret;
 
@@ -7983,17 +9405,22 @@ qwz_qmi_wlanfw_m3_info_send(struct qwz_softc *sc)
 
 	memset(&req, 0, sizeof(req));
 
-	ret = qwz_qmi_m3_load(sc);
-	if (ret) {
-		printf("%s: failed to load m3 firmware: %d",
-		    sc->sc_dev.dv_xname, ret);
-		return ret;
-	}
+	if (sc->hw_params.m3_fw_support) {
+		ret = qwz_qmi_m3_load(sc);
+		if (ret) {
+			printf("%s: failed to load m3 firmware: %d",
+			    sc->sc_dev.dv_xname, ret);
+			return ret;
+		}
 
-	paddr = QWZ_DMA_DVA(sc->m3_mem);
-	size = QWZ_DMA_LEN(sc->m3_mem);
-	req.addr = htole64(paddr);
-	req.size = htole32(size);
+		paddr = QWZ_DMA_DVA(sc->m3_mem);
+		size = QWZ_DMA_LEN(sc->m3_mem);
+		req.addr = htole64(paddr);
+		req.size = htole32(size);
+	} else {
+		req.addr = 0;
+		req.size = 0;
+	}
 
 	ret = qwz_qmi_send_request(sc, QMI_WLANFW_M3_INFO_REQ_V01,
 	    QMI_WLANFW_M3_INFO_REQ_MSG_V01_MAX_MSG_LEN,
@@ -8004,7 +9431,7 @@ qwz_qmi_wlanfw_m3_info_send(struct qwz_softc *sc)
 		return ret;
 	}
 
-	sc->qmi_resp.result = QMI_RESULT_FAILURE_V01;
+	sc->qmi_resp.result = QMI_RESULT_FAILURE_V01; 
 	while (sc->qmi_resp.result != QMI_RESULT_SUCCESS_V01) {
 		ret = tsleep_nsec(&sc->qmi_resp, 0, "qwzfwm3",
 		    SEC_TO_NSEC(1));
@@ -8060,9 +9487,14 @@ qwz_hal_srng_dst_get_next_entry(struct qwz_softc *sc, struct hal_srng *srng)
 
 	srng->u.dst_ring.tp += srng->entry_size;
 
-	/* wrap around to start of ring */
+	/* wrap around to start of ring*/
 	if (srng->u.dst_ring.tp == srng->ring_size)
 		srng->u.dst_ring.tp = 0;
+#ifdef notyet
+	/* Try to prefetch the next descriptor in the ring */
+	if (srng->flags & HAL_SRNG_FLAGS_CACHED)
+		ath11k_hal_srng_prefetch_desc(ab, srng);
+#endif
 	return desc;
 }
 
@@ -8133,7 +9565,7 @@ qwz_dp_srng_find_ring_in_mask(int ring_num, const uint8_t *grp_mask)
 	int ext_group_num;
 	uint8_t mask = 1 << ring_num;
 
-	for (ext_group_num = 0; ext_group_num < ATH12K_EXT_IRQ_GRP_NUM_MAX;
+	for (ext_group_num = 0; ext_group_num < ATH11K_EXT_IRQ_GRP_NUM_MAX;
 	     ext_group_num++) {
 		if (mask & grp_mask[ext_group_num])
 			return ext_group_num;
@@ -8146,24 +9578,14 @@ int
 qwz_dp_srng_calculate_msi_group(struct qwz_softc *sc, enum hal_ring_type type,
     int ring_num)
 {
-	const struct ath12k_hal_tcl_to_wbm_rbm_map *map;
 	const uint8_t *grp_mask;
-	int i;
 
 	switch (type) {
 	case HAL_WBM2SW_RELEASE:
-		if (ring_num == HAL_WBM2SW_REL_ERR_RING_NUM) {
+		if (ring_num == DP_RX_RELEASE_RING_NUM) {
 			grp_mask = &sc->hw_params.ring_mask->rx_wbm_rel[0];
 			ring_num = 0;
 		} else {
-			map = sc->hw_params.hal_ops->tcl_to_wbm_rbm_map;
-			for (i = 0; i < sc->hw_params.max_tx_ring; i++) {
-				if (ring_num == map[i].wbm_ring_num) {
-					ring_num = i;
-					break;
-				}
-			}
-
 			grp_mask = &sc->hw_params.ring_mask->tx[0];
 		}
 		break;
@@ -8178,10 +9600,10 @@ qwz_dp_srng_calculate_msi_group(struct qwz_softc *sc, enum hal_ring_type type,
 		break;
 	case HAL_RXDMA_MONITOR_STATUS:
 	case HAL_RXDMA_MONITOR_DST:
-		grp_mask = &sc->hw_params.ring_mask->rx_mon_dest[0];
+		grp_mask = &sc->hw_params.ring_mask->rx_mon_status[0];
 		break;
-	case HAL_TX_MONITOR_DST:
-		grp_mask = &sc->hw_params.ring_mask->tx_mon_dest[0];
+	case HAL_RXDMA_DST:
+		grp_mask = &sc->hw_params.ring_mask->rxdma2host[0];
 		break;
 	case HAL_RXDMA_BUF:
 		grp_mask = &sc->hw_params.ring_mask->host2rxdma[0];
@@ -8217,7 +9639,7 @@ qwz_dp_srng_msi_setup(struct qwz_softc *sc, struct hal_srng_params *ring_params,
 	int ret;
 
 	ret = sc->ops.get_user_msi_vector(sc, "DP",
-	    (int *)(&msi_data_count), &msi_data_start, &msi_irq_start);
+	    &msi_data_count, &msi_data_start, &msi_irq_start);
 	if (ret)
 		return;
 
@@ -8248,19 +9670,45 @@ qwz_dp_srng_setup(struct qwz_softc *sc, struct dp_srng *ring,
 	uint16_t entry_sz = qwz_hal_srng_get_entrysize(sc, type);
 	uint32_t max_entries = qwz_hal_srng_get_max_entries(sc, type);
 	int ret;
+	int cached = 0;
 
 	if (num_entries > max_entries)
 		num_entries = max_entries;
 
 	ring->size = (num_entries * entry_sz) + HAL_RING_BASE_ALIGN - 1;
-	ring->mem = qwz_dmamem_alloc(sc->sc_dmat, ring->size, PAGE_SIZE);
-	if (ring->mem == NULL) {
-		printf("%s: could not allocate DP SRNG DMA memory\n",
-		    sc->sc_dev.dv_xname);
-		return ENOMEM;
+
+#ifdef notyet
+	if (sc->hw_params.alloc_cacheable_memory) {
+		/* Allocate the reo dst and tx completion rings from cacheable memory */
+		switch (type) {
+		case HAL_REO_DST:
+		case HAL_WBM2SW_RELEASE:
+			cached = true;
+			break;
+		default:
+			cached = false;
+		}
+
+		if (cached) {
+			ring->vaddr_unaligned = kzalloc(ring->size, GFP_KERNEL);
+			ring->paddr_unaligned = virt_to_phys(ring->vaddr_unaligned);
+		}
+		if (!ring->vaddr_unaligned)
+			return -ENOMEM;
+	}
+#endif
+	if (!cached) {
+		ring->mem = qwz_dmamem_alloc(sc->sc_dmat, ring->size,
+		    PAGE_SIZE);
+		if (ring->mem == NULL) {
+			printf("%s: could not allocate DP SRNG DMA memory\n",
+			    sc->sc_dev.dv_xname);
+			return ENOMEM;
+
+		}
 	}
 
-	ring->vaddr = (uint32_t *)(QWZ_DMA_KVA(ring->mem));
+	ring->vaddr = QWZ_DMA_KVA(ring->mem);
 	ring->paddr = QWZ_DMA_DVA(ring->mem);
 
 	params.ring_base_vaddr = ring->vaddr;
@@ -8282,21 +9730,15 @@ qwz_dp_srng_setup(struct qwz_softc *sc, struct dp_srng *ring,
 		params.intr_batch_cntr_thres_entries = 0;
 		params.intr_timer_thres_us = HAL_SRNG_INT_TIMER_THRESHOLD_RX;
 		break;
-	case HAL_TX_MONITOR_DST:
-		params.low_threshold = DP_TX_MONITOR_BUF_SIZE_MAX >> 3;
-		params.flags |= HAL_SRNG_FLAGS_LOW_THRESH_INTR_EN;
-		params.intr_batch_cntr_thres_entries = 0;
-		params.intr_timer_thres_us = HAL_SRNG_INT_TIMER_THRESHOLD_RX;
-		break;
 	case HAL_WBM2SW_RELEASE:
-		if (sc->hw_params.hw_ops->dp_srng_is_tx_comp_ring(ring_num)) {
+		if (ring_num < 3) {
 			params.intr_batch_cntr_thres_entries =
 			    HAL_SRNG_INT_BATCH_THRESHOLD_TX;
 			params.intr_timer_thres_us =
 			    HAL_SRNG_INT_TIMER_THRESHOLD_TX;
 			break;
 		}
-		/* follow through when ring_num != HAL_WBM2SW_REL_ERR_RING_NUM */
+		/* follow through when ring_num >= 3 */
 		/* FALLTHROUGH */
 	case HAL_REO_EXCEPTION:
 	case HAL_REO_REINJECT:
@@ -8322,6 +9764,11 @@ qwz_dp_srng_setup(struct qwz_softc *sc, struct dp_srng *ring,
 		return EINVAL;
 	}
 
+	if (cached) {
+		params.flags |= HAL_SRNG_FLAGS_CACHED;
+		ring->cached = 1;
+	}
+
 	ret = qwz_hal_srng_setup(sc, type, ring_num, mac_id, &params);
 	if (ret < 0) {
 		printf("%s: failed to setup srng: %d ring_id %d\n",
@@ -8343,15 +9790,6 @@ qwz_hal_srng_access_begin(struct qwz_softc *sc, struct hal_srng *srng)
 		srng->u.src_ring.cached_tp =
 			*(volatile uint32_t *)srng->u.src_ring.tp_addr;
 	} else {
-		/*
-		 * Volatile load: hp_addr lives in the rdp DMA-shared
-		 * region the device writes to.  Without volatile the
-		 * compiler hoisted the load and we always read a stale
-		 * cached_hp, so TX completion entries the FW wrote
-		 * accumulated indefinitely (4 entries written, only 2
-		 * drained) until the FW's TX desc pool exhausted and
-		 * QURT asserted.
-		 */
 		srng->u.dst_ring.cached_hp =
 			*(volatile uint32_t *)srng->u.dst_ring.hp_addr;
 
@@ -8477,7 +9915,7 @@ qwz_dp_link_desc_bank_alloc(struct qwz_softc *sc,
 			goto err;
 		}
 
-		desc_bank[i].vaddr = (caddr_t *)(QWZ_DMA_KVA(desc_bank[i].mem));
+		desc_bank[i].vaddr = QWZ_DMA_KVA(desc_bank[i].mem);
 		desc_bank[i].paddr = QWZ_DMA_DVA(desc_bank[i].mem);
 		desc_bank[i].size = desc_sz;
 	}
@@ -8495,12 +9933,11 @@ qwz_hal_setup_link_idle_list(struct qwz_softc *sc,
     struct hal_wbm_idle_scatter_list *sbuf,
     uint32_t nsbufs, uint32_t tot_link_desc, uint32_t end_offset)
 {
-	struct ath12k_buffer_addr *link_addr;
+	struct ath11k_buffer_addr *link_addr;
 	int i;
 	uint32_t reg_scatter_buf_sz = HAL_WBM_IDLE_SCATTER_BUF_SIZE / 64;
-	uint32_t val;
 
-	link_addr = (struct ath12k_buffer_addr *)((void *)(((uint8_t *)sbuf[0].vaddr) + HAL_WBM_IDLE_SCATTER_BUF_SIZE));
+	link_addr = (void *)sbuf[0].vaddr + HAL_WBM_IDLE_SCATTER_BUF_SIZE;
 
 	for (i = 1; i < nsbufs; i++) {
 		link_addr->info0 = sbuf[i].paddr & HAL_ADDR_LSB_REG_MASK;
@@ -8510,24 +9947,24 @@ qwz_hal_setup_link_idle_list(struct qwz_softc *sc,
 		    FIELD_PREP(HAL_WBM_SCATTERED_DESC_MSB_BASE_ADDR_MATCH_TAG,
 		    BASE_ADDR_MATCH_TAG_VAL);
 
-		link_addr = (struct ath12k_buffer_addr *)((void *)(((uint8_t *)sbuf[i].vaddr) +
-		    HAL_WBM_IDLE_SCATTER_BUF_SIZE));
+		link_addr = (void *)sbuf[i].vaddr +
+		    HAL_WBM_IDLE_SCATTER_BUF_SIZE;
 	}
 
 	sc->ops.write32(sc,
-	    HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_R0_IDLE_LIST_CONTROL_ADDR(sc),
+	    HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_R0_IDLE_LIST_CONTROL_ADDR,
 	    FIELD_PREP(HAL_WBM_SCATTER_BUFFER_SIZE, reg_scatter_buf_sz) |
 	    FIELD_PREP(HAL_WBM_LINK_DESC_IDLE_LIST_MODE, 0x1));
 	sc->ops.write32(sc,
-	    HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_R0_IDLE_LIST_SIZE_ADDR(sc),
+	    HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_R0_IDLE_LIST_SIZE_ADDR,
 	    FIELD_PREP(HAL_WBM_SCATTER_RING_SIZE_OF_IDLE_LINK_DESC_LIST,
 	    reg_scatter_buf_sz * nsbufs));
 	sc->ops.write32(sc,
-	    HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_SCATTERED_RING_BASE_LSB(sc),
+	    HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_SCATTERED_RING_BASE_LSB,
 	    FIELD_PREP(BUFFER_ADDR_INFO0_ADDR,
 	    sbuf[0].paddr & HAL_ADDR_LSB_REG_MASK));
 	sc->ops.write32(sc, HAL_SEQ_WCSS_UMAC_WBM_REG +
-	    HAL_WBM_SCATTERED_RING_BASE_MSB(sc),
+	    HAL_WBM_SCATTERED_RING_BASE_MSB,
 	    FIELD_PREP(HAL_WBM_SCATTERED_DESC_MSB_BASE_ADDR_39_32,
 	    (uint64_t)sbuf[0].paddr >> HAL_ADDR_MSB_REG_SHIFT) |
 	    FIELD_PREP(HAL_WBM_SCATTERED_DESC_MSB_BASE_ADDR_MATCH_TAG,
@@ -8536,48 +9973,46 @@ qwz_hal_setup_link_idle_list(struct qwz_softc *sc,
 	/* Setup head and tail pointers for the idle list */
 	sc->ops.write32(sc,
 	    HAL_SEQ_WCSS_UMAC_WBM_REG +
-	    HAL_WBM_SCATTERED_DESC_PTR_HEAD_INFO_IX0(sc),
+	    HAL_WBM_SCATTERED_DESC_PTR_HEAD_INFO_IX0,
 	    FIELD_PREP(BUFFER_ADDR_INFO0_ADDR, sbuf[nsbufs - 1].paddr));
 	sc->ops.write32(sc,
-	    HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_SCATTERED_DESC_PTR_HEAD_INFO_IX1(sc),
+	    HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_SCATTERED_DESC_PTR_HEAD_INFO_IX1,
 	    FIELD_PREP(HAL_WBM_SCATTERED_DESC_MSB_BASE_ADDR_39_32,
 	    ((uint64_t)sbuf[nsbufs - 1].paddr >> HAL_ADDR_MSB_REG_SHIFT)) |
 	    FIELD_PREP(HAL_WBM_SCATTERED_DESC_HEAD_P_OFFSET_IX1,
 	    (end_offset >> 2)));
 	sc->ops.write32(sc,
 	    HAL_SEQ_WCSS_UMAC_WBM_REG +
-	    HAL_WBM_SCATTERED_DESC_PTR_HEAD_INFO_IX0(sc),
+	    HAL_WBM_SCATTERED_DESC_PTR_HEAD_INFO_IX0,
 	    FIELD_PREP(BUFFER_ADDR_INFO0_ADDR, sbuf[0].paddr));
 
 	sc->ops.write32(sc,
-	    HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_SCATTERED_DESC_PTR_TAIL_INFO_IX0(sc),
+	    HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_SCATTERED_DESC_PTR_TAIL_INFO_IX0,
 	    FIELD_PREP(BUFFER_ADDR_INFO0_ADDR, sbuf[0].paddr));
 	sc->ops.write32(sc,
-	    HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_SCATTERED_DESC_PTR_TAIL_INFO_IX1(sc),
+	    HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_SCATTERED_DESC_PTR_TAIL_INFO_IX1,
 	    FIELD_PREP(HAL_WBM_SCATTERED_DESC_MSB_BASE_ADDR_39_32,
 	    ((uint64_t)sbuf[0].paddr >> HAL_ADDR_MSB_REG_SHIFT)) |
 	    FIELD_PREP(HAL_WBM_SCATTERED_DESC_TAIL_P_OFFSET_IX1, 0));
 	sc->ops.write32(sc,
-	    HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_SCATTERED_DESC_PTR_HP_ADDR(sc),
+	    HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_SCATTERED_DESC_PTR_HP_ADDR,
 	    2 * tot_link_desc);
 
 	/* Enable the SRNG */
-	val = HAL_WBM_IDLE_LINK_RING_MISC_SRNG_ENABLE;
-	val |= HAL_WBM_IDLE_LINK_RING_MISC_RIND_ID_DISABLE;
 	sc->ops.write32(sc,
 	    HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_IDLE_LINK_RING_MISC_ADDR(sc),
-	    val);
+	    0x40);
 }
 
 void
 qwz_hal_set_link_desc_addr(struct hal_wbm_link_desc *desc, uint32_t cookie,
-    bus_addr_t paddr, enum hal_rx_buf_return_buf_manager rbm)
+    bus_addr_t paddr)
 {
 	desc->buf_addr_info.info0 = FIELD_PREP(BUFFER_ADDR_INFO0_ADDR,
 	    (paddr & HAL_ADDR_LSB_REG_MASK));
 	desc->buf_addr_info.info1 = FIELD_PREP(BUFFER_ADDR_INFO1_ADDR,
 	    ((uint64_t)paddr >> HAL_ADDR_MSB_REG_SHIFT)) |
-	    FIELD_PREP(BUFFER_ADDR_INFO1_RET_BUF_MGR, rbm) |
+	    FIELD_PREP(BUFFER_ADDR_INFO1_RET_BUF_MGR, 1) |
 	    FIELD_PREP(BUFFER_ADDR_INFO1_SW_COOKIE, cookie);
 }
 
@@ -8615,8 +10050,6 @@ qwz_dp_scatter_idle_link_desc_setup(struct qwz_softc *sc, int size,
 	int i;
 	int ret = 0;
 	uint32_t end_offset;
-	uint32_t cookie;
-	enum hal_rx_buf_return_buf_manager rbm = dp->idle_link_rbm;
 
 	n_entries_per_buf = HAL_WBM_IDLE_SCATTER_BUF_SIZE /
 	    qwz_hal_srng_get_entrysize(sc, HAL_WBM_IDLE_LINK);
@@ -8633,7 +10066,7 @@ qwz_dp_scatter_idle_link_desc_setup(struct qwz_softc *sc, int size,
 			goto err;
 		}
 
-		slist[i].vaddr = (struct hal_wbm_link_desc *)(QWZ_DMA_KVA(slist[i].mem));
+		slist[i].vaddr = QWZ_DMA_KVA(slist[i].mem);
 		slist[i].paddr = QWZ_DMA_DVA(slist[i].mem);
 	}
 
@@ -8645,9 +10078,7 @@ qwz_dp_scatter_idle_link_desc_setup(struct qwz_softc *sc, int size,
 		n_entries = DP_LINK_DESC_ALLOC_SIZE_THRESH / HAL_LINK_DESC_SIZE;
 		paddr = link_desc_banks[i].paddr;
 		while (n_entries) {
-			cookie = DP_LINK_DESC_COOKIE_SET(n_entries, i);
-			qwz_hal_set_link_desc_addr(scatter_buf, cookie, paddr,
-			    rbm);
+			qwz_hal_set_link_desc_addr(scatter_buf, i, paddr);
 			n_entries--;
 			paddr += HAL_LINK_DESC_SIZE;
 			if (rem_entries) {
@@ -8675,10 +10106,10 @@ err:
 	return ret;
 }
 
-void *
+uint32_t *
 qwz_hal_srng_src_get_next_entry(struct qwz_softc *sc, struct hal_srng *srng)
 {
-	void *desc;
+	uint32_t *desc;
 	uint32_t next_hp;
 #ifdef notyet
 	lockdep_assert_held(&srng->lock);
@@ -8740,8 +10171,6 @@ qwz_dp_link_desc_setup(struct qwz_softc *sc,
 	uint64_t paddr;
 	uint32_t *desc;
 	int i, ret;
-	uint32_t cookie;
-	enum hal_rx_buf_return_buf_manager rbm = sc->dp.idle_link_rbm;
 
 	tot_mem_sz = n_link_desc * HAL_LINK_DESC_SIZE;
 	tot_mem_sz += HAL_LINK_DESC_ALIGN;
@@ -8794,11 +10223,9 @@ qwz_dp_link_desc_setup(struct qwz_softc *sc,
 		n_entries = (link_desc_banks[i].size) / HAL_LINK_DESC_SIZE;
 		paddr = link_desc_banks[i].paddr;
 		while (n_entries &&
-		    (desc = (uint32_t *)(qwz_hal_srng_src_get_next_entry(sc, srng)))) {
-			cookie = DP_LINK_DESC_COOKIE_SET(n_entries, i);
+		    (desc = qwz_hal_srng_src_get_next_entry(sc, srng))) {
 			qwz_hal_set_link_desc_addr(
-			    (struct hal_wbm_link_desc *)desc, cookie, paddr,
-			    rbm);
+			    (struct hal_wbm_link_desc *) desc, i, paddr);
 			n_entries--;
 			paddr += HAL_LINK_DESC_SIZE;
 		}
@@ -8812,7 +10239,6 @@ qwz_dp_link_desc_setup(struct qwz_softc *sc,
 	return 0;
 
 fail_desc_bank_free:
-	qwz_power_down(sc);
 	qwz_dp_link_desc_bank_free(sc, link_desc_banks);
 
 	return ret;
@@ -8824,11 +10250,87 @@ qwz_dp_srng_cleanup(struct qwz_softc *sc, struct dp_srng *ring)
 	if (ring->mem == NULL)
 		return;
 
-	qwz_dmamem_free(sc->sc_dmat, ring->mem);
+#if 0
+	if (ring->cached)
+		kfree(ring->vaddr_unaligned);
+	else
+#endif
+		qwz_dmamem_free(sc->sc_dmat, ring->mem);
 
 	ring->mem = NULL;
 	ring->vaddr = NULL;
 	ring->paddr = 0;
+}
+
+void
+qwz_dp_shadow_stop_timer(struct qwz_softc *sc,
+    struct qwz_hp_update_timer *update_timer)
+{
+	if (!sc->hw_params.supports_shadow_regs)
+		return;
+
+	timeout_del(&update_timer->timer);
+}
+
+void
+qwz_dp_shadow_start_timer(struct qwz_softc *sc, struct hal_srng *srng,
+    struct qwz_hp_update_timer *update_timer)
+{
+#ifdef notyet
+	lockdep_assert_held(&srng->lock);
+#endif
+	if (!sc->hw_params.supports_shadow_regs)
+		return;
+
+	update_timer->tx_num++;
+	if (update_timer->started)
+		return;
+
+	update_timer->started = 1;
+	update_timer->timer_tx_num = update_timer->tx_num;
+
+	timeout_add_msec(&update_timer->timer, update_timer->interval);
+}
+
+void
+qwz_dp_shadow_timer_handler(void *arg)
+{
+	struct qwz_hp_update_timer *update_timer = arg;
+	struct qwz_softc *sc = update_timer->sc;
+	struct hal_srng	*srng = &sc->hal.srng_list[update_timer->ring_id];
+	int s;
+
+#ifdef notyet
+	spin_lock_bh(&srng->lock);
+#endif
+	s = splnet();
+
+	/* 
+	 * Update HP if there were no TX operations during the timeout interval,
+	 * and stop the timer. Timer will be restarted if more TX happens.
+	 */
+	if (update_timer->timer_tx_num != update_timer->tx_num) {
+		update_timer->timer_tx_num = update_timer->tx_num;
+		timeout_add_msec(&update_timer->timer, update_timer->interval);
+	} else {
+		update_timer->started = 0;
+		qwz_hal_srng_shadow_update_hp_tp(sc, srng);
+	}
+#ifdef notyet
+	spin_unlock_bh(&srng->lock);
+#endif
+	splx(s);
+}
+
+void
+qwz_dp_stop_shadow_timers(struct qwz_softc *sc)
+{
+	int i;
+
+	for (i = 0; i < sc->hw_params.max_tx_ring; i++)
+		qwz_dp_shadow_stop_timer(sc, &sc->dp.tx_ring_timer[i]);
+
+	qwz_dp_shadow_stop_timer(sc, &sc->dp.reo_cmd_timer);
 }
 
 void
@@ -8837,7 +10339,10 @@ qwz_dp_srng_common_cleanup(struct qwz_softc *sc)
 	struct qwz_dp *dp = &sc->dp;
 	int i;
 
+	qwz_dp_stop_shadow_timers(sc);
 	qwz_dp_srng_cleanup(sc, &dp->wbm_desc_rel_ring);
+	qwz_dp_srng_cleanup(sc, &dp->tcl_cmd_ring);
+	qwz_dp_srng_cleanup(sc, &dp->tcl_status_ring);
 	for (i = 0; i < sc->hw_params.max_tx_ring; i++) {
 		qwz_dp_srng_cleanup(sc, &dp->tx_ring[i].tcl_data_ring);
 		qwz_dp_srng_cleanup(sc, &dp->tx_ring[i].tcl_comp_ring);
@@ -8863,6 +10368,29 @@ qwz_hal_srng_get_params(struct qwz_softc *sc, struct hal_srng *srng,
 	params->msi_addr = srng->msi_addr;
 	params->msi_data = srng->msi_data;
 	params->flags = srng->flags;
+}
+
+void
+qwz_hal_tx_init_data_ring(struct qwz_softc *sc, struct hal_srng *srng)
+{
+	struct hal_srng_params params;
+	struct hal_tlv_hdr *tlv;
+	int i, entry_size;
+	uint8_t *desc;
+
+	memset(&params, 0, sizeof(params));
+
+	entry_size = qwz_hal_srng_get_entrysize(sc, HAL_TCL_DATA);
+	qwz_hal_srng_get_params(sc, srng, &params);
+	desc = (uint8_t *)params.ring_base_vaddr;
+
+	for (i = 0; i < params.num_entries; i++) {
+		tlv = (struct hal_tlv_hdr *)desc;
+		tlv->tl = FIELD_PREP(HAL_TLV_HDR_TAG, HAL_TCL_DATA_CMD) |
+		    FIELD_PREP(HAL_TLV_HDR_LEN,
+		    sizeof(struct hal_tcl_data_cmd));
+		desc += entry_size;
+	}
 }
 
 #define DSCP_TID_MAP_TBL_ENTRY_SIZE 64
@@ -8949,10 +10477,28 @@ qwz_hal_tx_set_dscp_tid_map(struct qwz_softc *sc, int id)
 }
 
 void
+qwz_dp_shadow_init_timer(struct qwz_softc *sc,
+    struct qwz_hp_update_timer *update_timer,
+    uint32_t interval, uint32_t ring_id)
+{
+	if (!sc->hw_params.supports_shadow_regs)
+		return;
+
+	update_timer->tx_num = 0;
+	update_timer->timer_tx_num = 0;
+	update_timer->sc = sc;
+	update_timer->ring_id = ring_id;
+	update_timer->interval = interval;
+	update_timer->init = 1;
+	timeout_set(&update_timer->timer, qwz_dp_shadow_timer_handler,
+	    update_timer);
+}
+
+void
 qwz_hal_reo_init_cmd_ring(struct qwz_softc *sc, struct hal_srng *srng)
 {
 	struct hal_srng_params params;
-	struct hal_tlv_64_hdr *tlv;
+	struct hal_tlv_hdr *tlv;
 	struct hal_reo_get_queue_stats *desc;
 	int i, cmd_num = 1;
 	int entry_size;
@@ -8965,45 +10511,40 @@ qwz_hal_reo_init_cmd_ring(struct qwz_softc *sc, struct hal_srng *srng)
 	entry = (uint8_t *)params.ring_base_vaddr;
 
 	for (i = 0; i < params.num_entries; i++) {
-		tlv = (struct hal_tlv_64_hdr *)entry;
+		tlv = (struct hal_tlv_hdr *)entry;
 		desc = (struct hal_reo_get_queue_stats *)tlv->value;
-		desc->cmd.info0 = htole32(FIELD_PREP(HAL_REO_CMD_HDR_INFO0_CMD_NUMBER,
-		    cmd_num++));
+		desc->cmd.info0 = FIELD_PREP(HAL_REO_CMD_HDR_INFO0_CMD_NUMBER,
+		    cmd_num++);
 		entry += entry_size;
 	}
 }
 
 int
-qwz_hal_reo_cmd_queue_stats(struct hal_tlv_64_hdr *tlv,
-    struct ath12k_hal_reo_cmd *cmd)
+qwz_hal_reo_cmd_queue_stats(struct hal_tlv_hdr *tlv, struct ath11k_hal_reo_cmd *cmd)
 {
 	struct hal_reo_get_queue_stats *desc;
 
-	tlv->tl = htole64(FIELD_PREP(HAL_TLV_HDR_TAG, HAL_REO_GET_QUEUE_STATS) |
-	    FIELD_PREP(HAL_TLV_HDR_LEN, sizeof(*desc)));
+	tlv->tl = FIELD_PREP(HAL_TLV_HDR_TAG, HAL_REO_GET_QUEUE_STATS) |
+	    FIELD_PREP(HAL_TLV_HDR_LEN, sizeof(*desc));
 
 	desc = (struct hal_reo_get_queue_stats *)tlv->value;
-	memset(&desc->queue_addr_lo, 0,
-	    sizeof(*desc) - offsetof(struct hal_reo_get_queue_stats, queue_addr_lo));
 
-	desc->cmd.info0 &= ~htole32(HAL_REO_CMD_HDR_INFO0_STATUS_REQUIRED);
+	desc->cmd.info0 &= ~HAL_REO_CMD_HDR_INFO0_STATUS_REQUIRED;
 	if (cmd->flag & HAL_REO_CMD_FLG_NEED_STATUS)
-		desc->cmd.info0 |= htole32(HAL_REO_CMD_HDR_INFO0_STATUS_REQUIRED);
+		desc->cmd.info0 |= HAL_REO_CMD_HDR_INFO0_STATUS_REQUIRED;
 
-	desc->queue_addr_lo = htole32(cmd->addr_lo);
+	desc->queue_addr_lo = cmd->addr_lo;
 	desc->info0 = FIELD_PREP(HAL_REO_GET_QUEUE_STATS_INFO0_QUEUE_ADDR_HI,
 	    cmd->addr_hi);
 	if (cmd->flag & HAL_REO_CMD_FLG_STATS_CLEAR)
 		desc->info0 |= HAL_REO_GET_QUEUE_STATS_INFO0_CLEAR_STATS;
 
-	desc->info0 = htole32(desc->info0);
-	return FIELD_GET(HAL_REO_CMD_HDR_INFO0_CMD_NUMBER,
-	    le32toh(desc->cmd.info0));
+	return FIELD_GET(HAL_REO_CMD_HDR_INFO0_CMD_NUMBER, desc->cmd.info0);
 }
 
 int
-qwz_hal_reo_cmd_flush_cache(struct ath12k_hal *hal, struct hal_tlv_64_hdr *tlv,
-    struct ath12k_hal_reo_cmd *cmd)
+qwz_hal_reo_cmd_flush_cache(struct ath11k_hal *hal, struct hal_tlv_hdr *tlv,
+    struct ath11k_hal_reo_cmd *cmd)
 {
 	struct hal_reo_flush_cache *desc;
 	uint8_t avail_slot = ffz(hal->avail_blk_resource);
@@ -9015,18 +10556,16 @@ qwz_hal_reo_cmd_flush_cache(struct ath12k_hal *hal, struct hal_tlv_64_hdr *tlv,
 		hal->current_blk_index = avail_slot;
 	}
 
-	tlv->tl = htole64(FIELD_PREP(HAL_TLV_HDR_TAG, HAL_REO_FLUSH_CACHE) |
-	    FIELD_PREP(HAL_TLV_HDR_LEN, sizeof(*desc)));
+	tlv->tl = FIELD_PREP(HAL_TLV_HDR_TAG, HAL_REO_FLUSH_CACHE) |
+	    FIELD_PREP(HAL_TLV_HDR_LEN, sizeof(*desc));
 
 	desc = (struct hal_reo_flush_cache *)tlv->value;
-	memset(&desc->cache_addr_lo, 0,
-	    sizeof(*desc) - offsetof(struct hal_reo_flush_cache, cache_addr_lo));
 
-	desc->cmd.info0 &= ~htole32(HAL_REO_CMD_HDR_INFO0_STATUS_REQUIRED);
+	desc->cmd.info0 &= ~HAL_REO_CMD_HDR_INFO0_STATUS_REQUIRED;
 	if (cmd->flag & HAL_REO_CMD_FLG_NEED_STATUS)
-		desc->cmd.info0 |= htole32(HAL_REO_CMD_HDR_INFO0_STATUS_REQUIRED);
+		desc->cmd.info0 |= HAL_REO_CMD_HDR_INFO0_STATUS_REQUIRED;
 
-	desc->cache_addr_lo = htole32(cmd->addr_lo);
+	desc->cache_addr_lo = cmd->addr_lo;
 	desc->info0 = FIELD_PREP(HAL_REO_FLUSH_CACHE_INFO0_CACHE_ADDR_HI,
 	    cmd->addr_hi);
 
@@ -9046,29 +10585,25 @@ qwz_hal_reo_cmd_flush_cache(struct ath12k_hal *hal, struct hal_tlv_64_hdr *tlv,
 	if (cmd->flag & HAL_REO_CMD_FLG_FLUSH_ALL)
 		desc->info0 |= HAL_REO_FLUSH_CACHE_INFO0_FLUSH_ALL;
 
-	desc->info0 = htole32(desc->info0);
-	return FIELD_GET(HAL_REO_CMD_HDR_INFO0_CMD_NUMBER,
-	    le32toh(desc->cmd.info0));
+	return FIELD_GET(HAL_REO_CMD_HDR_INFO0_CMD_NUMBER, desc->cmd.info0);
 }
 
 int
-qwz_hal_reo_cmd_update_rx_queue(struct hal_tlv_64_hdr *tlv,
-    struct ath12k_hal_reo_cmd *cmd)
+qwz_hal_reo_cmd_update_rx_queue(struct hal_tlv_hdr *tlv,
+    struct ath11k_hal_reo_cmd *cmd)
 {
 	struct hal_reo_update_rx_queue *desc;
 
-	tlv->tl = htole64(FIELD_PREP(HAL_TLV_HDR_TAG, HAL_REO_UPDATE_RX_REO_QUEUE) |
-	    FIELD_PREP(HAL_TLV_HDR_LEN, sizeof(*desc)));
+	tlv->tl = FIELD_PREP(HAL_TLV_HDR_TAG, HAL_REO_UPDATE_RX_REO_QUEUE) |
+	    FIELD_PREP(HAL_TLV_HDR_LEN, sizeof(*desc));
 
 	desc = (struct hal_reo_update_rx_queue *)tlv->value;
-	memset(&desc->queue_addr_lo, 0,
-	    sizeof(*desc) - offsetof(struct hal_reo_update_rx_queue, queue_addr_lo));
 
-	desc->cmd.info0 &= ~htole32(HAL_REO_CMD_HDR_INFO0_STATUS_REQUIRED);
+	desc->cmd.info0 &= ~HAL_REO_CMD_HDR_INFO0_STATUS_REQUIRED;
 	if (cmd->flag & HAL_REO_CMD_FLG_NEED_STATUS)
-		desc->cmd.info0 |= htole32(HAL_REO_CMD_HDR_INFO0_STATUS_REQUIRED);
+		desc->cmd.info0 |= HAL_REO_CMD_HDR_INFO0_STATUS_REQUIRED;
 
-	desc->queue_addr_lo = htole32(cmd->addr_lo);
+	desc->queue_addr_lo = cmd->addr_lo;
 	desc->info0 =
 		FIELD_PREP(HAL_REO_UPD_RX_QUEUE_INFO0_QUEUE_ADDR_HI,
 		    cmd->addr_hi) |
@@ -9174,30 +10709,20 @@ qwz_hal_reo_cmd_update_rx_queue(struct hal_tlv_64_hdr *tlv,
 	    FIELD_PREP(HAL_REO_UPD_RX_QUEUE_INFO2_PN_ERR,
 	        !!(cmd->upd2 & HAL_REO_CMD_UPD2_PN_ERR));
 
-	desc->info0 = htole32(desc->info0);
-	desc->info1 = htole32(desc->info1);
-	desc->info2 = htole32(desc->info2);
-	return FIELD_GET(HAL_REO_CMD_HDR_INFO0_CMD_NUMBER,
-	    le32toh(desc->cmd.info0));
+	return FIELD_GET(HAL_REO_CMD_HDR_INFO0_CMD_NUMBER, desc->cmd.info0);
 }
 
 int
 qwz_hal_reo_cmd_send(struct qwz_softc *sc, struct hal_srng *srng,
-    enum hal_reo_cmd_type type, struct ath12k_hal_reo_cmd *cmd,
-    struct dp_reo_cmd *dp_cmd)
+    enum hal_reo_cmd_type type, struct ath11k_hal_reo_cmd *cmd)
 {
-	struct hal_tlv_64_hdr *reo_desc;
-	struct dp_reo_cmd *pending;
-	uint32_t hp, reap_hp;
+	struct hal_tlv_hdr *reo_desc;
 	int ret;
 #ifdef notyet
 	spin_lock_bh(&srng->lock);
 #endif
 	qwz_hal_srng_access_begin(sc, srng);
-	hp = srng->u.src_ring.hp;
-	reap_hp = srng->u.src_ring.reap_hp;
-	reo_desc = (struct hal_tlv_64_hdr *)
-	    qwz_hal_srng_src_get_next_entry(sc, srng);
+	reo_desc = (struct hal_tlv_hdr *)qwz_hal_srng_src_get_next_entry(sc, srng);
 	if (!reo_desc) {
 		ret = ENOBUFS;
 		goto out;
@@ -9227,26 +10752,7 @@ qwz_hal_reo_cmd_send(struct qwz_softc *sc, struct hal_srng *srng,
 		break;
 	}
 
-	if (ret <= 0) {
-		if (ret == 0)
-			ret = EINVAL;
-		goto rollback;
-	}
-	TAILQ_FOREACH(pending, &sc->dp.reo_cmd_list, entry) {
-		if (pending->cmd_num == ret) {
-			ret = EBUSY;
-			goto rollback;
-		}
-	}
-	if (dp_cmd != NULL) {
-		dp_cmd->cmd_num = ret;
-		TAILQ_INSERT_TAIL(&sc->dp.reo_cmd_list, dp_cmd, entry);
-	}
-	goto out;
-
-rollback:
-	srng->u.src_ring.hp = hp;
-	srng->u.src_ring.reap_hp = reap_hp;
+	qwz_dp_shadow_start_timer(sc, srng, &sc->dp.reo_cmd_timer);
 out:
 	qwz_hal_srng_access_end(sc, srng);
 #ifdef notyet
@@ -9254,15 +10760,13 @@ out:
 #endif
 	return ret;
 }
-
 int
 qwz_dp_srng_common_setup(struct qwz_softc *sc)
 {
 	struct qwz_dp *dp = &sc->dp;
-	const struct ath12k_hal_tcl_to_wbm_rbm_map *map;
 	struct hal_srng *srng;
 	int i, ret;
-	uint8_t tx_comp_ring_num;
+	uint8_t tcl_num, wbm_num;
 
 	ret = qwz_dp_srng_setup(sc, &dp->wbm_desc_rel_ring, HAL_SW2WBM_RELEASE,
 	    0, 0, DP_WBM_RELEASE_RING_SIZE);
@@ -9272,12 +10776,31 @@ qwz_dp_srng_common_setup(struct qwz_softc *sc)
 		goto err;
 	}
 
+	ret = qwz_dp_srng_setup(sc, &dp->tcl_cmd_ring, HAL_TCL_CMD,
+	    0, 0, DP_TCL_CMD_RING_SIZE);
+	if (ret) {
+		printf("%s: failed to set up tcl_cmd ring :%d\n",
+		    sc->sc_dev.dv_xname, ret);
+		goto err;
+	}
+
+	ret = qwz_dp_srng_setup(sc, &dp->tcl_status_ring, HAL_TCL_STATUS,
+	    0, 0, DP_TCL_STATUS_RING_SIZE);
+	if (ret) {
+		printf("%s: failed to set up tcl_status ring :%d\n",
+		    sc->sc_dev.dv_xname, ret);
+		goto err;
+	}
+
 	for (i = 0; i < sc->hw_params.max_tx_ring; i++) {
-		map = sc->hw_params.hal_ops->tcl_to_wbm_rbm_map;
-		tx_comp_ring_num = map[i].wbm_ring_num;
+		const struct ath11k_hw_hal_params *hal_params;
+
+		hal_params = sc->hw_params.hal_params;
+		tcl_num = hal_params->tcl2wbm_rbm_map[i].tcl_ring_num;
+		wbm_num = hal_params->tcl2wbm_rbm_map[i].wbm_ring_num;
 
 		ret = qwz_dp_srng_setup(sc, &dp->tx_ring[i].tcl_data_ring,
-		    HAL_TCL_DATA, i, 0, DP_TCL_DATA_RING_SIZE);
+		    HAL_TCL_DATA, tcl_num, 0, sc->hw_params.tx_ring_size);
 		if (ret) {
 			printf("%s: failed to set up tcl_data ring (%d) :%d\n",
 			    sc->sc_dev.dv_xname, i, ret);
@@ -9285,12 +10808,19 @@ qwz_dp_srng_common_setup(struct qwz_softc *sc)
 		}
 
 		ret = qwz_dp_srng_setup(sc, &dp->tx_ring[i].tcl_comp_ring,
-		    HAL_WBM2SW_RELEASE, tx_comp_ring_num, 0, DP_TX_COMP_RING_SIZE);
+		    HAL_WBM2SW_RELEASE, wbm_num, 0, DP_TX_COMP_RING_SIZE);
 		if (ret) {
 			printf("%s: failed to set up tcl_comp ring (%d) :%d\n",
 			    sc->sc_dev.dv_xname, i, ret);
 			goto err;
 		}
+
+		srng = &sc->hal.srng_list[dp->tx_ring[i].tcl_data_ring.ring_id];
+		qwz_hal_tx_init_data_ring(sc, srng);
+
+		qwz_dp_shadow_init_timer(sc, &dp->tx_ring_timer[i],
+		    ATH11K_SHADOW_DP_TIMER_INTERVAL,
+		    dp->tx_ring[i].tcl_data_ring.ring_id);
 	}
 
 	ret = qwz_dp_srng_setup(sc, &dp->reo_reinject_ring, HAL_REO_REINJECT,
@@ -9328,6 +10858,9 @@ qwz_dp_srng_common_setup(struct qwz_softc *sc)
 	srng = &sc->hal.srng_list[dp->reo_cmd_ring.ring_id];
 	qwz_hal_reo_init_cmd_ring(sc, srng);
 
+	qwz_dp_shadow_init_timer(sc, &dp->reo_cmd_timer,
+	     ATH11K_SHADOW_CTRL_TIMER_INTERVAL, dp->reo_cmd_ring.ring_id);
+
 	ret = qwz_dp_srng_setup(sc, &dp->reo_status_ring, HAL_REO_STATUS,
 	    0, 0, DP_REO_STATUS_RING_SIZE);
 	if (ret) {
@@ -9338,22 +10871,11 @@ qwz_dp_srng_common_setup(struct qwz_softc *sc)
 
 	/* When hash based routing of rx packet is enabled, 32 entries to map
 	 * the hash values to the ring will be configured.
-	 * Each hash entry uses four bits to map to a particular ring. */
-	uint32_t ring_hash_map;	/* macOS: C++ forbids the gotos above jumping an initialisation */
-	ring_hash_map = HAL_HASH_ROUTING_RING_SW1 << 0 |
-	    HAL_HASH_ROUTING_RING_SW2 << 4 |
-	    HAL_HASH_ROUTING_RING_SW3 << 8 |
-	    HAL_HASH_ROUTING_RING_SW4 << 12 |
-	    HAL_HASH_ROUTING_RING_SW1 << 16 |
-	    HAL_HASH_ROUTING_RING_SW2 << 20 |
-	    HAL_HASH_ROUTING_RING_SW3 << 24 |
-	    HAL_HASH_ROUTING_RING_SW4 << 28;
-
-	qwz_hal_reo_hw_setup(sc, ring_hash_map);
+	 */
+	sc->hw_params.hw_ops->reo_setup(sc);
 	return 0;
 
 err:
-	qwz_power_down(sc);
 	qwz_dp_srng_common_cleanup(sc);
 
 	return ret;
@@ -9383,16 +10905,12 @@ qwz_dp_tx_ring_free_tx_data(struct qwz_softc *sc, struct dp_tx_ring *tx_ring)
 	for (i = 0; i < sc->hw_params.tx_ring_size; i++) {
 		struct qwz_tx_data *tx_data = &tx_ring->data[i];
 
-		if (tx_data->m) {
-			bus_dmamap_sync(sc->sc_dmat, tx_data->map, 0,
-			    tx_data->map->dm_mapsize, BUS_DMASYNC_POSTWRITE);
+		if (tx_data->map) {
 			bus_dmamap_unload(sc->sc_dmat, tx_data->map);
-			m_freem(tx_data->m);
-		}
-		if (tx_data->ni)
-			ieee80211_release_node(&sc->sc_ic, tx_data->ni);
-		if (tx_data->map)
 			bus_dmamap_destroy(sc->sc_dmat, tx_data->map);
+		}
+
+		m_freem(tx_data->m);
 	}
 
 	free(tx_ring->data, M_DEVBUF,
@@ -9420,541 +10938,6 @@ qwz_dp_tx_ring_alloc_tx_data(struct qwz_softc *sc, struct dp_tx_ring *tx_ring)
 	return 0;
 }
 
-enum ath12k_dp_desc_type {
-	ATH12K_DP_TX_DESC,
-	ATH12K_DP_RX_DESC,
-};
-
-int
-qwz_dp_cmem_init(struct qwz_softc *sc, struct qwz_dp *dp,
-    enum ath12k_dp_desc_type type)
-{
-	uint32_t cmem_base;
-	int i, start, end;
-
-	cmem_base = sc->qmi_dev_mem[ATH12K_QMI_DEVMEM_CMEM_INDEX].start;
-
-	switch (type) {
-	case ATH12K_DP_TX_DESC:
-		start = ATH12K_TX_SPT_PAGE_OFFSET;
-		end = start + ATH12K_NUM_TX_SPT_PAGES;
-		break;
-	case ATH12K_DP_RX_DESC:
-		start = ATH12K_RX_SPT_PAGE_OFFSET;
-		end = start + ATH12K_NUM_RX_SPT_PAGES;
-		break;
-	default:
-		printf("%s: invalid descriptor type %d in cmem init\n",
-		    sc->sc_dev.dv_xname, type);
-		return EINVAL;
-	}
-
-	/* Write to PPT in CMEM */
-	for (i = start; i < end; i++)
-		sc->ops.write32(sc, cmem_base + ATH12K_PPT_ADDR_OFFSET(i),
-		    QWZ_DMA_DVA(dp->spt_info[i].mem) >> ATH12K_SPT_4K_ALIGN_OFFSET);
-
-	return 0;
-}
-
-void
-qwz_dp_cc_config(struct qwz_softc *sc)
-{
-	uint32_t cmem_base = sc->qmi_dev_mem[ATH12K_QMI_DEVMEM_CMEM_INDEX].start;
-	uint32_t reo_base = HAL_SEQ_WCSS_UMAC_REO_REG;
-	uint32_t wbm_base = HAL_SEQ_WCSS_UMAC_WBM_REG;
-	uint32_t val = 0;
-
-	sc->ops.write32(sc, reo_base + HAL_REO1_SW_COOKIE_CFG0(sc), cmem_base);
-
-	val |= FIELD_PREP(HAL_REO1_SW_COOKIE_CFG_CMEM_BASE_ADDR_MSB, ATH12K_CMEM_ADDR_MSB) |
-		FIELD_PREP(HAL_REO1_SW_COOKIE_CFG_COOKIE_PPT_MSB, ATH12K_CC_PPT_MSB) |
-		FIELD_PREP(HAL_REO1_SW_COOKIE_CFG_COOKIE_SPT_MSB, ATH12K_CC_SPT_MSB) |
-		FIELD_PREP(HAL_REO1_SW_COOKIE_CFG_ALIGN, 1) |
-		FIELD_PREP(HAL_REO1_SW_COOKIE_CFG_ENABLE, 1) |
-		FIELD_PREP(HAL_REO1_SW_COOKIE_CFG_GLOBAL_ENABLE, 1);
-
-	sc->ops.write32(sc, reo_base + HAL_REO1_SW_COOKIE_CFG1(sc), val);
-
-	/* Enable HW CC for WBM */
-	sc->ops.write32(sc, wbm_base + HAL_WBM_SW_COOKIE_CFG0, cmem_base);
-
-	val = FIELD_PREP(HAL_WBM_SW_COOKIE_CFG_CMEM_BASE_ADDR_MSB, ATH12K_CMEM_ADDR_MSB) |
-		FIELD_PREP(HAL_WBM_SW_COOKIE_CFG_COOKIE_PPT_MSB, ATH12K_CC_PPT_MSB) |
-		FIELD_PREP(HAL_WBM_SW_COOKIE_CFG_COOKIE_SPT_MSB, ATH12K_CC_SPT_MSB) |
-		FIELD_PREP(HAL_WBM_SW_COOKIE_CFG_ALIGN, 1);
-
-	sc->ops.write32(sc, wbm_base + HAL_WBM_SW_COOKIE_CFG1, val);
-
-	/* Enable conversion complete indication */
-	val = sc->ops.read32(sc, wbm_base + HAL_WBM_SW_COOKIE_CFG2);
-	val |= FIELD_PREP(HAL_WBM_SW_COOKIE_CFG_RELEASE_PATH_EN, 1) |
-		FIELD_PREP(HAL_WBM_SW_COOKIE_CFG_ERR_PATH_EN, 1) |
-		FIELD_PREP(HAL_WBM_SW_COOKIE_CFG_CONV_IND_EN, 1);
-
-	sc->ops.write32(sc, wbm_base + HAL_WBM_SW_COOKIE_CFG2, val);
-
-	/* Enable Cookie conversion for WBM2SW Rings */
-	val = sc->ops.read32(sc, wbm_base + HAL_WBM_SW_COOKIE_CONVERT_CFG);
-	val |= FIELD_PREP(HAL_WBM_SW_COOKIE_CONV_CFG_GLOBAL_EN, 1) |
-	       sc->hw_params.hal_params->wbm2sw_cc_enable;
-
-	sc->ops.write32(sc, wbm_base + HAL_WBM_SW_COOKIE_CONVERT_CFG, val);
-}
-
-uint32_t qwz_dp_cc_cookie_gen(uint16_t ppt_idx, uint16_t spt_idx)
-{
-	return (uint32_t)ppt_idx << ATH12K_CC_PPT_SHIFT | spt_idx;
-}
-
-void *ath12k_dp_cc_get_desc_addr_ptr(struct qwz_softc *sc,
-    uint16_t ppt_idx, uint16_t spt_idx)
-{
-	struct qwz_dp *dp = &sc->dp;
-
-	/*
-	 * Cast to void** before adding spt_idx so arithmetic steps by
-	 * sizeof(void*), not by 1 byte.
-	 */
-	return (void **)QWZ_DMA_KVA(dp->spt_info[ppt_idx].mem) + spt_idx;
-}
-
-struct ath12k_rx_desc_info *
-qwz_dp_get_rx_desc(struct qwz_softc *sc, uint32_t cookie)
-{
-	struct ath12k_rx_desc_info **desc_addr_ptr;
-	uint16_t ppt_idx, spt_idx;
-
-	ppt_idx = FIELD_GET(ATH12K_DP_CC_COOKIE_PPT, cookie);
-	spt_idx = FIELD_GET(ATH12K_DP_CC_COOKIE_SPT, cookie);
-
-	if (ppt_idx < ATH12K_RX_SPT_PAGE_OFFSET ||
-	    ppt_idx >= ATH12K_RX_SPT_PAGE_OFFSET + ATH12K_NUM_RX_SPT_PAGES ||
-	    spt_idx >= ATH12K_MAX_SPT_ENTRIES)
-		return NULL;
-
-	desc_addr_ptr = (struct ath12k_rx_desc_info **)(ath12k_dp_cc_get_desc_addr_ptr(sc, ppt_idx, spt_idx));
-	return *desc_addr_ptr;
-}
-
-struct qwz_rx_msdu *
-qwz_dp_rx_reap_desc(struct qwz_softc *sc, uint32_t cookie, void *list)
-{
-	TAILQ_HEAD(, ath12k_rx_desc_info) *used_list = (decltype(used_list))list;
-	struct ath12k_rx_desc_info *desc_info;
-	struct qwz_rx_msdu *msdu;
-
-	desc_info = qwz_dp_get_rx_desc(sc, cookie);
-	if (desc_info == NULL || desc_info->magic != ATH12K_DP_RX_DESC_MAGIC ||
-	    !desc_info->in_use || desc_info->m == NULL)
-		return NULL;
-
-	bus_dmamap_sync(sc->sc_dmat, desc_info->map, 0,
-	    desc_info->map->dm_mapsize, BUS_DMASYNC_POSTREAD);
-	bus_dmamap_unload(sc->sc_dmat, desc_info->map);
-
-	msdu = &desc_info->rx_msdu;
-	memset(msdu, 0, sizeof(*msdu));
-	msdu->m = desc_info->m;
-	msdu->rx_desc = mtod(msdu->m, struct hal_rx_desc *);
-	desc_info->m = NULL;
-	desc_info->in_use = 0;
-	TAILQ_INSERT_TAIL(used_list, desc_info, entry);
-	return msdu;
-}
-
-int
-qwz_dp_cc_desc_init(struct qwz_softc *sc)
-{
-	struct qwz_dp *dp = &sc->dp;
-	struct ath12k_rx_desc_info *rx_descs, **rx_desc_addr;
-	struct ath12k_tx_desc_info *tx_descs, **tx_desc_addr;
-	uint32_t i, j, pool_id, tx_spt_page;
-	uint32_t ppt_idx;
-	const bus_size_t size = DP_RX_BUFFER_SIZE;
-	int ret;
-
-#ifdef notyet
-	spin_lock_bh(&dp->rx_desc_lock);
-#endif
-
-	/* First ATH12K_NUM_RX_SPT_PAGES of allocated SPT pages are used for RX */
-	for (i = 0; i < ATH12K_NUM_RX_SPT_PAGES; i++) {
-		rx_descs = mallocarray(ATH12K_MAX_SPT_ENTRIES, sizeof(*rx_descs),
-		    M_DEVBUF, M_WAITOK | M_ZERO);
-
-		ppt_idx = ATH12K_RX_SPT_PAGE_OFFSET + i;
-		dp->spt_info->rxbaddr[i] = &rx_descs[0];
-
-		for (j = 0; j < ATH12K_MAX_SPT_ENTRIES; j++) {
-			rx_descs[j].cookie = qwz_dp_cc_cookie_gen(ppt_idx, j);
-			rx_descs[j].magic = ATH12K_DP_RX_DESC_MAGIC;
-			TAILQ_INSERT_TAIL(&dp->rx_desc_free_list,
-			    &rx_descs[j], entry);
-
-			ret = bus_dmamap_create(sc->sc_dmat, size, 1, size,
-			    0, BUS_DMA_WAITOK | BUS_DMA_ALLOCNOW,
-			    &rx_descs[j].map);
-			if (ret)
-				return ret;
-
-			/* Update descriptor VA in SPT */
-			rx_desc_addr = (struct ath12k_rx_desc_info **)(ath12k_dp_cc_get_desc_addr_ptr(sc, ppt_idx, j));
-			*rx_desc_addr = &rx_descs[j];
-		}
-	}
-
-#ifdef notyet
-	spin_unlock_bh(&dp->rx_desc_lock);
-#endif
-
-	for (pool_id = 0; pool_id < ATH12K_HW_MAX_QUEUES; pool_id++) {
-#ifdef notyet
-		spin_lock_bh(&dp->tx_desc_lock[pool_id]);
-#endif
-		for (i = 0; i < ATH12K_TX_SPT_PAGES_PER_POOL; i++) {
-			tx_descs = mallocarray(ATH12K_MAX_SPT_ENTRIES,
-			    sizeof(*tx_descs), M_DEVBUF, M_WAITOK | M_ZERO);
-
-			tx_spt_page = i + pool_id * ATH12K_TX_SPT_PAGES_PER_POOL;
-			ppt_idx = ATH12K_TX_SPT_PAGE_OFFSET + tx_spt_page;
-
-			dp->spt_info->txbaddr[tx_spt_page] = &tx_descs[0];
-
-			for (j = 0; j < ATH12K_MAX_SPT_ENTRIES; j++) {
-				tx_descs[j].desc_id = qwz_dp_cc_cookie_gen(ppt_idx, j);
-				tx_descs[j].pool_id = pool_id;
-				TAILQ_INSERT_TAIL(&dp->tx_desc_free_list[pool_id],
-				    &tx_descs[j], entry);
-
-				/* Update descriptor VA in SPT */
-				tx_desc_addr =
-					(struct ath12k_tx_desc_info **)(ath12k_dp_cc_get_desc_addr_ptr(sc, ppt_idx, j));
-				*tx_desc_addr = &tx_descs[j];
-			}
-		}
-#ifdef notyet
-		spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
-#endif
-	}
-	return 0;
-}
-
-void
-qwz_dp_cc_cleanup(struct qwz_softc *sc)
-{
-	struct qwz_dp *dp = &sc->dp;
-	struct ath12k_rx_desc_info *rx_descs;
-	struct ath12k_tx_desc_info *tx_descs;
-	uint32_t i, j, pool_id, tx_spt_page;
-
-	if (!dp->spt_info)
-		return;
-
-#ifdef notyet
-	spin_lock_bh(&dp->rx_desc_lock);
-#endif
-
-	/* First ATH12K_NUM_RX_SPT_PAGES of allocated SPT pages are used for RX */
-	for (i = 0; i < ATH12K_NUM_RX_SPT_PAGES; i++) {
-		rx_descs = dp->spt_info->rxbaddr[i];
-		if (!rx_descs)
-			continue;
-
-		for (j = 0; j < ATH12K_MAX_SPT_ENTRIES; j++) {
-			if (rx_descs[j].m) {
-				bus_dmamap_unload(sc->sc_dmat, rx_descs[j].map);
-				m_freem(rx_descs[j].m);
-				rx_descs[j].m = NULL;
-			}
-			if (rx_descs[j].map) {
-				bus_dmamap_destroy(sc->sc_dmat, rx_descs[j].map);
-				rx_descs[j].map = NULL;
-			}
-		}
-
-		free(dp->spt_info->rxbaddr[i], M_DEVBUF,
-		    ATH12K_MAX_SPT_ENTRIES * sizeof(*rx_descs));
-		dp->spt_info->rxbaddr[i] = NULL;
-	}
-
-#ifdef notyet
-	spin_unlock_bh(&dp->rx_desc_lock);
-#endif
-
-	for (pool_id = 0; pool_id < ATH12K_HW_MAX_QUEUES; pool_id++) {
-#ifdef notyet
-		spin_lock_bh(&dp->tx_desc_lock[pool_id]);
-#endif
-		for (i = 0; i < ATH12K_TX_SPT_PAGES_PER_POOL; i++) {
-			tx_spt_page = i + pool_id * ATH12K_TX_SPT_PAGES_PER_POOL;
-			tx_descs = dp->spt_info->txbaddr[tx_spt_page];
-			if (!tx_descs)
-				continue;
-
-			for (j = 0; j < ATH12K_MAX_SPT_ENTRIES; j++) {
-				if (!tx_descs[j].m)
-					continue;
-				bus_dmamap_unload(sc->sc_dmat, tx_descs[j].map);
-				m_freem(tx_descs[j].m);
-				tx_descs[j].m = NULL;
-			}
-
-			free(dp->spt_info->txbaddr[tx_spt_page], M_DEVBUF,
-			    ATH12K_MAX_SPT_ENTRIES * sizeof(*tx_descs));
-			dp->spt_info->txbaddr[tx_spt_page] = NULL;
-		}
-#ifdef notyet
-		spin_unlock_bh(&dp->tx_desc_lock[pool_id]);
-#endif
-	}
-
-	for (i = 0; i < dp->num_spt_pages; i++) {
-		if (!dp->spt_info[i].mem)
-			continue;
-		qwz_dmamem_free(sc->sc_dmat, dp->spt_info[i].mem);
-		dp->spt_info[i].mem = NULL;
-	}
-
-	free(dp->spt_info, M_DEVBUF, dp->num_spt_pages * sizeof(*dp->spt_info));
-	dp->spt_info = NULL;
-	dp->num_spt_pages = 0;
-}
-
-int
-qwz_dp_cc_init(struct qwz_softc *sc)
-{
-	struct qwz_dp *dp = &sc->dp;
-	int i, ret = 0;
-
-	TAILQ_INIT(&dp->rx_desc_free_list);
-#ifdef notyet
-	spin_lock_init(&dp->rx_desc_lock);
-#endif
-
-	for (i = 0; i < ATH12K_HW_MAX_QUEUES; i++) {
-		TAILQ_INIT(&dp->tx_desc_free_list[i]);
-		TAILQ_INIT(&dp->tx_desc_used_list[i]);
-#ifdef notyet
-		spin_lock_init(&dp->tx_desc_lock[i]);
-#endif
-	}
-
-	dp->num_spt_pages = ATH12K_NUM_SPT_PAGES;
-	if (dp->num_spt_pages > ATH12K_MAX_PPT_ENTRIES)
-		dp->num_spt_pages = ATH12K_MAX_PPT_ENTRIES;
-
-	dp->spt_info = mallocarray(dp->num_spt_pages,
-	    sizeof(struct ath12k_spt_info),
-	    M_DEVBUF, M_WAITOK | M_ZERO);
-
-	for (i = 0; i < dp->num_spt_pages; i++) {
-		dp->spt_info[i].mem = qwz_dmamem_alloc(sc->sc_dmat,
-		    ATH12K_PAGE_SIZE, PAGE_SIZE);
-		if (!dp->spt_info[i].mem) {
-			ret = ENOMEM;
-			goto free;
-		}
-
-		if (QWZ_DMA_DVA(dp->spt_info[i].mem) & ATH12K_SPT_4K_ALIGN_CHECK) {
-			printf("%s: SPT allocated memory is not 4K aligned\n",
-			    sc->sc_dev.dv_xname);
-			ret = EINVAL;
-			goto free;
-		}
-	}
-
-	ret = qwz_dp_cmem_init(sc, dp, ATH12K_DP_TX_DESC);
-	if (ret) {
-		printf("%s: HW CC Tx cmem init failed: %d\n",
-		    sc->sc_dev.dv_xname, ret);
-		goto free;
-	}
-
-	ret = qwz_dp_cmem_init(sc, dp, ATH12K_DP_RX_DESC);
-	if (ret) {
-		printf("%s: HW CC Rx cmem init failed: %d\n",
-		    sc->sc_dev.dv_xname, ret);
-		goto free;
-	}
-
-	ret = qwz_dp_cc_desc_init(sc);
-	if (ret) {
-		printf("%s: HW CC desc init failed: %d\n",
-		    sc->sc_dev.dv_xname, ret);
-		goto free;
-	}
-
-	return 0;
-free:
-	qwz_power_down(sc);
-	qwz_dp_cc_cleanup(sc);
-	return ret;
-}
-
-int
-qwz_dp_init_bank_profiles(struct qwz_softc *sc)
-{
-	struct qwz_dp *dp = &sc->dp;
-
-	dp->num_bank_profiles = sc->hw_params.num_tcl_banks;
-	dp->bank_profiles = mallocarray(dp->num_bank_profiles,
-	    sizeof(struct ath12k_dp_tx_bank_profile), M_DEVBUF,
-	    M_WAITOK | M_ZERO);
-
-	return 0;
-}
-
-void
-qwz_dp_deinit_bank_profiles(struct qwz_softc *sc)
-{
-	struct qwz_dp *dp = &sc->dp;
-
-	free(dp->bank_profiles, M_DEVBUF, dp->num_bank_profiles *
-	    sizeof(struct ath12k_dp_tx_bank_profile));
-	dp->bank_profiles = NULL;
-}
-
-int qwz_dp_rxdma_mon_ring_buf_setup(struct qwz_softc *, struct dp_rxdma_mon_ring *, uint32_t);
-int qwz_dp_rxdma_ring_buf_setup(struct qwz_softc *, struct dp_rxdma_ring *);
-
-int
-qwz_dp_rxdma_buf_setup(struct qwz_softc *sc)
-{
-	struct qwz_dp *dp = &sc->dp;
-	int ret;
-
-	ret = qwz_dp_rxdma_ring_buf_setup(sc, &dp->rx_refill_buf_ring);
-	if (ret)
-		return ret;
-
-	if (sc->hw_params.rxdma1_enable) {
-		ret = qwz_dp_rxdma_mon_ring_buf_setup(sc,
-		    &dp->rxdma_mon_buf_ring, HAL_RXDMA_MONITOR_BUF);
-		if (ret)
-			return ret;
-	}
-
-	return 0;
-}
-
-int
-qwz_dp_rx_alloc(struct qwz_softc *sc)
-{
-	struct qwz_dp *dp = &sc->dp;
-	int i, ret;
-
-#if notyet
-	idr_init(&dp->rxdma_mon_buf_ring.bufs_idr);
-	spin_lock_init(&dp->rxdma_mon_buf_ring.idr_lock);
-
-	idr_init(&dp->tx_mon_buf_ring.bufs_idr);
-	spin_lock_init(&dp->tx_mon_buf_ring.idr_lock);
-#endif
-
-	ret = qwz_dp_srng_setup(sc, &dp->rx_refill_buf_ring.refill_buf_ring,
-	    HAL_RXDMA_BUF, 0, 0, DP_RXDMA_BUF_RING_SIZE);
-	if (ret) {
-		printf("%s: failed to setup rx_refill_buf_ring\n",
-		    sc->sc_dev.dv_xname);
-		return ret;
-	}
-
-	if (sc->hw_params.rx_mac_buf_ring) {
-		for (i = 0; i < sc->hw_params.num_rxmda_per_pdev; i++) {
-			ret = qwz_dp_srng_setup(sc, &dp->rx_mac_buf_ring[i],
-			    HAL_RXDMA_BUF, 1, i, 2048);
-			if (ret) {
-				printf("%s: failed to setup "
-				    "rx_mac_buf_ring %d\n",
-				    sc->sc_dev.dv_xname, i);
-				return ret;
-			}
-		}
-	}
-
-	for (i = 0; i < sc->hw_params.num_rxdma_dst_ring; i++) {
-		ret = qwz_dp_srng_setup(sc, &dp->rxdma_err_dst_ring[i],
-		    HAL_RXDMA_DST, 0, i, DP_RXDMA_ERR_DST_RING_SIZE);
-		if (ret) {
-			printf("%s: failed to setup "
-			    "rxdma_err_dst_ring %d\n",
-			    sc->sc_dev.dv_xname, i);
-			return ret;
-		}
-	}
-
-	if (sc->hw_params.rxdma1_enable) {
-		ret = qwz_dp_srng_setup(sc, &dp->rxdma_mon_buf_ring.refill_buf_ring,
-		    HAL_RXDMA_MONITOR_BUF, 0, 0, DP_RXDMA_BUF_RING_SIZE);
-		if (ret) {
-			printf("%s: failed to setup HAL_RXDMA_MONITOR_BUF\n",
-			    sc->sc_dev.dv_xname);
-			return ret;
-		}
-	}
-
-	ret = qwz_dp_rxdma_buf_setup(sc);
-	if (ret) {
-		printf("%s: failed to setup rxdma ring\n",
-		    sc->sc_dev.dv_xname);
-		return ret;
-	}
-
-	return 0;
-}
-
-void
-qwz_dp_rx_free(struct qwz_softc *sc)
-{
-	struct qwz_dp *dp = &sc->dp;
-	int i;
-
-	qwz_dp_srng_cleanup(sc, &dp->rx_refill_buf_ring.refill_buf_ring);
-	for (i = 0; i < sc->hw_params.num_rxmda_per_pdev; i++)
-		qwz_dp_srng_cleanup(sc, &dp->rx_mac_buf_ring[i]);
-	for (i = 0; i < sc->hw_params.num_rxdma_dst_ring; i++)
-		qwz_dp_srng_cleanup(sc, &dp->rxdma_err_dst_ring[i]);
-	qwz_dp_srng_cleanup(sc, &dp->rxdma_mon_buf_ring.refill_buf_ring);
-}
-
-int
-qwz_dp_reoq_lut_setup(struct qwz_softc *sc)
-{
-	if (!sc->hw_params.reoq_lut_support)
-		return 0;
-
-	printf("%s:%d\n", __func__, __LINE__);
-	return EINVAL;
-}
-
-void
-qwz_dp_reoq_lut_cleanup(struct qwz_softc *sc)
-{
-	if (!sc->hw_params.reoq_lut_support)
-		return;
-
-	printf("%s:%d\n", __func__, __LINE__);
-	return;
-}
-
-enum hal_rx_buf_return_buf_manager
-qwz_dp_get_idle_link_rbm(struct qwz_softc *sc)
-{
-	switch (sc->device_id) {
-	case 0:
-		return HAL_RX_BUF_RBM_WBM_DEV0_IDLE_DESC_LIST;
-	case 1:
-		return HAL_RX_BUF_RBM_WBM_DEV1_IDLE_DESC_LIST;
-	case 2:
-		return HAL_RX_BUF_RBM_WBM_DEV2_IDLE_DESC_LIST;
-	default:
-		printf("%s: invalid %d device id, so choose default rbm\n",
-		    __func__, sc->device_id);
-		return HAL_RX_BUF_RBM_WBM_DEV0_IDLE_DESC_LIST;
-	}
-}
-
 int
 qwz_dp_alloc(struct qwz_softc *sc)
 {
@@ -9968,12 +10951,13 @@ qwz_dp_alloc(struct qwz_softc *sc)
 	dp->sc = sc;
 
 	TAILQ_INIT(&dp->reo_cmd_list);
+	TAILQ_INIT(&dp->reo_cmd_cache_flush_list);
 #if 0
 	INIT_LIST_HEAD(&dp->dp_full_mon_mpdu_list);
 	spin_lock_init(&dp->reo_cmd_lock);
 #endif
 
-	dp->idle_link_rbm = qwz_dp_get_idle_link_rbm(sc);
+	dp->reo_cmd_cache_flush_count = 0;
 
 	ret = qwz_wbm_idle_ring_setup(sc, &n_link_desc);
 	if (ret) {
@@ -9989,26 +10973,14 @@ qwz_dp_alloc(struct qwz_softc *sc)
 	if (ret) {
 		printf("%s: failed to setup link desc: %d\n",
 		   sc->sc_dev.dv_xname, ret);
-		goto fail_link_desc_cleanup;
+		return ret;
 	}
-
-	ret = qwz_dp_cc_init(sc);
-	if (ret)
-		goto fail_link_desc_cleanup;
-
-	ret = qwz_dp_init_bank_profiles(sc);
-	if (ret)
-		goto fail_hw_cc_cleanup;
 
 	ret = qwz_dp_srng_common_setup(sc);
 	if (ret)
-		goto fail_dp_bank_profiles_cleanup;
+		goto fail_link_desc_cleanup;
 
 	size = sizeof(struct hal_wbm_release_ring) * DP_TX_COMP_RING_SIZE;
-
-	ret = qwz_dp_reoq_lut_setup(sc);
-	if (ret)
-		goto fail_cmn_srng_cleanup;
 
 	for (i = 0; i < sc->hw_params.max_tx_ring; i++) {
 #if 0
@@ -10017,7 +10989,7 @@ qwz_dp_alloc(struct qwz_softc *sc)
 #endif
 		ret = qwz_dp_tx_ring_alloc_tx_data(sc, &dp->tx_ring[i]);
 		if (ret)
-			goto fail_tx_data_cleanup;
+			goto fail_cmn_srng_cleanup;
 
 		dp->tx_ring[i].cur = 0;
 		dp->tx_ring[i].queued = 0;
@@ -10031,35 +11003,12 @@ qwz_dp_alloc(struct qwz_softc *sc)
 	for (i = 0; i < HAL_DSCP_TID_MAP_TBL_NUM_ENTRIES_MAX; i++)
 		qwz_hal_tx_set_dscp_tid_map(sc, i);
 
-	ret = qwz_dp_rx_alloc(sc);
-	if (ret)
-		goto fail_dp_rx_free;
-
 	/* Init any SOC level resource for DP */
 
 	return 0;
-fail_dp_rx_free:
-	qwz_power_down(sc);
-	qwz_dp_rx_free(sc);
-fail_tx_data_cleanup:
-	qwz_power_down(sc);
-	for (i = 0; i < sc->hw_params.max_tx_ring; i++) {
-		qwz_dp_tx_ring_free_tx_data(sc, &dp->tx_ring[i]);
-		free(dp->tx_ring[i].tx_status, M_DEVBUF, size);
-		dp->tx_ring[i].tx_status = NULL;
-	}
-	qwz_dp_reoq_lut_cleanup(sc);
 fail_cmn_srng_cleanup:
-	qwz_power_down(sc);
 	qwz_dp_srng_common_cleanup(sc);
-fail_dp_bank_profiles_cleanup:
-	qwz_power_down(sc);
-	qwz_dp_deinit_bank_profiles(sc);
-fail_hw_cc_cleanup:
-	qwz_power_down(sc);
-	qwz_dp_cc_cleanup(sc);
 fail_link_desc_cleanup:
-	qwz_power_down(sc);
 	qwz_dp_link_desc_cleanup(sc, dp->link_desc_banks, HAL_WBM_IDLE_LINK,
 	    &dp->wbm_idle_ring);
 
@@ -10080,6 +11029,7 @@ qwz_dp_reo_cmd_list_cleanup(struct qwz_softc *sc)
 {
 	struct qwz_dp *dp = &sc->dp;
 	struct dp_reo_cmd *cmd, *tmp;
+	struct dp_reo_cache_flush_elem *cmd_cache, *tmp_cache;
 	struct dp_rx_tid *rx_tid;
 #ifdef notyet
 	spin_lock_bh(&dp->reo_cmd_lock);
@@ -10089,6 +11039,15 @@ qwz_dp_reo_cmd_list_cleanup(struct qwz_softc *sc)
 		rx_tid = &cmd->data;
 		qwz_dp_rx_tid_clear(sc, rx_tid);
 		free(cmd, M_DEVBUF, sizeof(*cmd));
+	}
+
+	TAILQ_FOREACH_SAFE(cmd_cache, &dp->reo_cmd_cache_flush_list,
+	    entry, tmp_cache) {
+		TAILQ_REMOVE(&dp->reo_cmd_cache_flush_list, cmd_cache, entry);
+		dp->reo_cmd_cache_flush_count--;
+		rx_tid = &cmd_cache->data;
+		qwz_dp_rx_tid_clear(sc, rx_tid);
+		free(cmd_cache, M_DEVBUF, sizeof(*cmd_cache));
 	}
 #ifdef notyet
 	spin_unlock_bh(&dp->reo_cmd_lock);
@@ -10104,17 +11063,13 @@ qwz_dp_free(struct qwz_softc *sc)
 	qwz_dp_link_desc_cleanup(sc, dp->link_desc_banks,
 	    HAL_WBM_IDLE_LINK, &dp->wbm_idle_ring);
 
-	qwz_dp_rx_free(sc);
-	qwz_dp_cc_cleanup(sc);
-	qwz_dp_reoq_lut_cleanup(sc);
 	qwz_dp_srng_common_cleanup(sc);
-	qwz_dp_deinit_bank_profiles(sc);
 	qwz_dp_reo_cmd_list_cleanup(sc);
 	for (i = 0; i < sc->hw_params.max_tx_ring; i++) {
 #if 0
 		spin_lock_bh(&dp->tx_ring[i].tx_idr_lock);
 		idr_for_each(&dp->tx_ring[i].txbuf_idr,
-			     ath12k_dp_tx_pending_cleanup, ab);
+			     ath11k_dp_tx_pending_cleanup, ab);
 		idr_destroy(&dp->tx_ring[i].txbuf_idr);
 		spin_unlock_bh(&dp->tx_ring[i].tx_idr_lock);
 #endif
@@ -10131,19 +11086,23 @@ qwz_dp_free(struct qwz_softc *sc)
 		}
 	}
 
-	memset(dp->rx_tid_retire, 0, sizeof(dp->rx_tid_retire));
-
 	/* Deinit any SOC level resource */
 }
 
+void
+qwz_qmi_process_coldboot_calibration(struct qwz_softc *sc)
+{
+	printf("%s not implemented\n", __func__);
+}
+
 int
-qwz_qmi_wlanfw_wlan_ini_send(struct qwz_softc *sc)
+qwz_qmi_wlanfw_wlan_ini_send(struct qwz_softc *sc, int enable)
 {
 	int ret;
 	struct qmi_wlanfw_wlan_ini_req_msg_v01 req = {};
 
 	req.enablefwlog_valid = 1;
-	req.enablefwlog = 1;
+	req.enablefwlog = enable ? 1 : 0;
 
 	ret = qwz_qmi_send_request(sc, QMI_WLANFW_WLAN_INI_REQ_V01,
 	    QMI_WLANFW_WLAN_INI_REQ_MSG_V01_MAX_LEN,
@@ -10154,7 +11113,7 @@ qwz_qmi_wlanfw_wlan_ini_send(struct qwz_softc *sc)
 		return ret;
 	}
 
-	sc->qmi_resp.result = QMI_RESULT_FAILURE_V01;
+	sc->qmi_resp.result = QMI_RESULT_FAILURE_V01; 
 	while (sc->qmi_resp.result != QMI_RESULT_SUCCESS_V01) {
 		ret = tsleep_nsec(&sc->qmi_resp, 0, "qwzini",
 		    SEC_TO_NSEC(1));
@@ -10180,9 +11139,8 @@ qwz_qmi_wlanfw_wlan_cfg_send(struct qwz_softc *sc)
 	svc_cfg	= sc->hw_params.svc_to_ce_map;
 
 	req = malloc(sizeof(*req), M_DEVBUF, M_WAITOK | M_ZERO);
-
 	req->host_version_valid = 1;
-	strlcpy(req->host_version, ATH12K_HOST_VERSION_STRING,
+	strlcpy(req->host_version, ATH11K_HOST_VERSION_STRING,
 	    sizeof(req->host_version));
 
 	req->tgt_cfg_valid = 1;
@@ -10204,31 +11162,31 @@ qwz_qmi_wlanfw_wlan_cfg_send(struct qwz_softc *sc)
 		req->svc_cfg[pipe_num].pipe_dir = svc_cfg[pipe_num].pipedir;
 		req->svc_cfg[pipe_num].pipe_num = svc_cfg[pipe_num].pipenum;
 	}
+	req->shadow_reg_valid = 0;
 
-	/* set shadow v3 configuration */
+	/* set shadow v2 configuration */
 	if (sc->hw_params.supports_shadow_regs) {
-		req->shadow_reg_v3_valid = 1;
-		req->shadow_reg_v3_len = MIN(sc->qmi_ce_cfg.shadow_reg_v3_len,
-		    QMI_WLANFW_MAX_NUM_SHADOW_REG_V3_V01);
-		memcpy(&req->shadow_reg_v3, sc->qmi_ce_cfg.shadow_reg_v3,
-		       sizeof(uint32_t) * req->shadow_reg_v3_len);
+		req->shadow_reg_v2_valid = 1;
+		req->shadow_reg_v2_len = MIN(sc->qmi_ce_cfg.shadow_reg_v2_len,
+		    QMI_WLANFW_MAX_NUM_SHADOW_REG_V2_V01);
+		memcpy(&req->shadow_reg_v2, sc->qmi_ce_cfg.shadow_reg_v2,
+		       sizeof(uint32_t) * req->shadow_reg_v2_len);
 	} else {
-		req->shadow_reg_v3_valid = 0;
+		req->shadow_reg_v2_valid = 0;
 	}
 
 	DNPRINTF(QWZ_D_QMI, "%s: wlan cfg req\n", __func__);
 
 	ret = qwz_qmi_send_request(sc, QMI_WLANFW_WLAN_CFG_REQ_V01,
 	    QMI_WLANFW_WLAN_CFG_REQ_MSG_V01_MAX_LEN,
-	    qmi_wlanfw_wlan_cfg_req_msg_v01_ei,
-	    req, sizeof(*req));
+	    qmi_wlanfw_wlan_cfg_req_msg_v01_ei, req, sizeof(*req));
 	if (ret) {
 		printf("%s: failed to send wlan config request: %d\n",
 		    sc->sc_dev.dv_xname, ret);
 		goto out;
 	}
 
-	sc->qmi_resp.result = QMI_RESULT_FAILURE_V01;
+	sc->qmi_resp.result = QMI_RESULT_FAILURE_V01; 
 	while (sc->qmi_resp.result != QMI_RESULT_SUCCESS_V01) {
 		ret = tsleep_nsec(&sc->qmi_resp, 0, "qwzwlancfg",
 		    SEC_TO_NSEC(1));
@@ -10244,7 +11202,7 @@ out:
 }
 
 int
-qwz_qmi_wlanfw_mode_send(struct qwz_softc *sc, enum ath12k_firmware_mode mode)
+qwz_qmi_wlanfw_mode_send(struct qwz_softc *sc, enum ath11k_firmware_mode mode)
 {
 	int ret;
 	struct qmi_wlanfw_wlan_mode_req_msg_v01 req = {};
@@ -10262,12 +11220,12 @@ qwz_qmi_wlanfw_mode_send(struct qwz_softc *sc, enum ath12k_firmware_mode mode)
 		return ret;
 	}
 
-	sc->qmi_resp.result = QMI_RESULT_FAILURE_V01;
+	sc->qmi_resp.result = QMI_RESULT_FAILURE_V01; 
 	while (sc->qmi_resp.result != QMI_RESULT_SUCCESS_V01) {
 		ret = tsleep_nsec(&sc->qmi_resp, 0, "qwzfwmode",
 		    SEC_TO_NSEC(1));
 		if (ret) {
-			if (mode == ATH12K_FIRMWARE_MODE_OFF)
+			if (mode == ATH11K_FIRMWARE_MODE_OFF)
 				return 0;
 			printf("%s: wlan mode request timeout\n",
 			    sc->sc_dev.dv_xname);
@@ -10279,17 +11237,19 @@ qwz_qmi_wlanfw_mode_send(struct qwz_softc *sc, enum ath12k_firmware_mode mode)
 }
 
 int
-qwz_qmi_firmware_start(struct qwz_softc *sc, enum ath12k_firmware_mode mode)
+qwz_qmi_firmware_start(struct qwz_softc *sc, enum ath11k_firmware_mode mode)
 {
 	int ret;
 
 	DPRINTF("%s: firmware start\n", sc->sc_dev.dv_xname);
 
-	ret = qwz_qmi_wlanfw_wlan_ini_send(sc);
-	if (ret < 0) {
-		printf("%s: qmi failed to send wlan fw ini: %d\n",
-		    sc->sc_dev.dv_xname, ret);
-		return ret;
+	if (sc->hw_params.fw_wmi_diag_event) {
+		ret = qwz_qmi_wlanfw_wlan_ini_send(sc, 1);
+		if (ret < 0) {
+			printf("%s: qmi failed to send wlan fw ini: %d\n",
+			    sc->sc_dev.dv_xname, ret);
+			return ret;
+		}
 	}
 
 	ret = qwz_qmi_wlanfw_wlan_cfg_send(sc);
@@ -10314,7 +11274,7 @@ qwz_qmi_firmware_stop(struct qwz_softc *sc)
 {
 	int ret;
 
-	ret = qwz_qmi_wlanfw_mode_send(sc, (enum ath12k_firmware_mode)ATH12K_FIRMWARE_MODE_OFF);
+	ret = qwz_qmi_wlanfw_mode_send(sc, ATH11K_FIRMWARE_MODE_OFF);
 	if (ret) {
 		printf("%s: qmi failed to send wlan mode off: %d\n",
 		    sc->sc_dev.dv_xname, ret);
@@ -10322,12 +11282,12 @@ qwz_qmi_firmware_stop(struct qwz_softc *sc)
 }
 
 int
-qwz_core_start_firmware(struct qwz_softc *sc, enum ath12k_firmware_mode mode)
+qwz_core_start_firmware(struct qwz_softc *sc, enum ath11k_firmware_mode mode)
 {
 	int ret;
 
-	qwz_ce_get_shadow_config(sc, &sc->qmi_ce_cfg.shadow_reg_v3,
-	    &sc->qmi_ce_cfg.shadow_reg_v3_len);
+	qwz_ce_get_shadow_config(sc, &sc->qmi_ce_cfg.shadow_reg_v2,
+	    &sc->qmi_ce_cfg.shadow_reg_v2_len);
 
 	ret = qwz_qmi_firmware_start(sc, mode);
 	if (ret) {
@@ -10350,6 +11310,8 @@ qwz_wmi_pdev_attach(struct qwz_softc *sc, uint8_t pdev_id)
 	wmi_handle = &sc->wmi.wmi[pdev_id];
 	wmi_handle->wmi = &sc->wmi;
 
+	wmi_handle->tx_ce_desc = 1;
+
 	return 0;
 }
 
@@ -10362,11 +11324,6 @@ qwz_wmi_detach(struct qwz_softc *sc)
 int
 qwz_wmi_attach(struct qwz_softc *sc)
 {
-	static_assert(WMI_TLV_SERVICE_SCAN_OFFLOAD == 1 && WMI_TLV_SERVICE_BLOCKACK == 9 &&
-	    WMI_TLV_SERVICE_ADAPTIVE_OCS == 39 && WMI_TLV_SERVICE_DUAL_BAND_SIMULTANEOUS_SUPPORT == 70 &&
-	    WMI_TLV_SERVICE_VDEV_RX_FILTER == 105 && WMI_TLV_SERVICE_P2P_LISTEN_OFFLOAD_SUPPORT == 106 &&
-	    WMI_TLV_SERVICE_OFFCHAN_TX_WMI == 123 && WMI_TLV_SERVICE_OFFCHAN_DATA_TID_SUPPORT == 144 &&
-	    WMI_TLV_SERVICE_RX_PROMISC_ENABLE_SUPPORT == 145, "radio service numbers match WMI definitions");
 	int ret;
 
 	ret = qwz_wmi_pdev_attach(sc, 0);
@@ -10374,16 +11331,12 @@ qwz_wmi_attach(struct qwz_softc *sc)
 		return ret;
 
 	sc->wmi.sc = sc;
-	/* Radio-control observer: never carry an advertised service into a new
-	 * firmware lifetime. The existing driver's capability bitmap is untouched. */
-	sc->mon_radio_services = 0;
-	sc->mon_radio_services_epoch = sc->sc_fw_epoch;
-	sc->mon_radio_roc_busy = 0;
 	sc->wmi.preferred_hw_mode = WMI_HOST_HW_MODE_MAX;
 	sc->wmi.tx_credits = 1;
 
 	/* It's overwritten when service_ext_ready is handled */
-	if (sc->hw_params.single_pdev_only)
+	if (sc->hw_params.single_pdev_only &&
+	    sc->hw_params.num_rxmda_per_pdev > 1)
 		sc->wmi.preferred_hw_mode = WMI_HOST_HW_MODE_SINGLE;
 
 	return 0;
@@ -10392,7 +11345,30 @@ qwz_wmi_attach(struct qwz_softc *sc)
 void
 qwz_wmi_htc_tx_complete(struct qwz_softc *sc, struct mbuf *m)
 {
+	struct qwz_pdev_wmi *wmi = NULL;
+	uint32_t i;
+	uint8_t wmi_ep_count;
+	uint8_t eid;
+
+	eid = (uintptr_t)((struct ieee80211_node *)mbuf_pkthdr_rcvif(m));
 	m_freem(m);
+
+	if (eid >= ATH11K_HTC_EP_COUNT)
+		return;
+
+	wmi_ep_count = sc->htc.wmi_ep_count;
+	if (wmi_ep_count > sc->hw_params.max_radios)
+		return;
+
+	for (i = 0; i < sc->htc.wmi_ep_count; i++) {
+		if (sc->wmi.wmi[i].eid == eid) {
+			wmi = &sc->wmi.wmi[i];
+			break;
+		}
+	}
+
+	if (wmi)
+		wakeup(&wmi->tx_ce_desc);
 }
 
 int
@@ -10412,10 +11388,8 @@ qwz_wmi_tlv_services_parser(struct qwz_softc *sc, uint16_t tag, uint16_t len,
 		    i++) {
 			do {
 				if (ev->wmi_service_segment_bitmap[i] &
-				    BIT(j % WMI_AVAIL_SERVICE_BITS_IN_SIZE32)) {
+				    BIT(j % WMI_AVAIL_SERVICE_BITS_IN_SIZE32))
 					setbit(sc->wmi.svc_map, j);
-					sc->mon_radio_services |= qwz_radio_service_bit(j);
-				}
 			} while (++j % WMI_AVAIL_SERVICE_BITS_IN_SIZE32);
 		}
 
@@ -10435,10 +11409,8 @@ qwz_wmi_tlv_services_parser(struct qwz_softc *sc, uint16_t tag, uint16_t len,
 		    i++) {
 			do {
 				if (wmi_ext2_service_bitmap[i] &
-				    BIT(j % WMI_AVAIL_SERVICE_BITS_IN_SIZE32)) {
+				    BIT(j % WMI_AVAIL_SERVICE_BITS_IN_SIZE32))
 					setbit(sc->wmi.svc_map, j);
-					sc->mon_radio_services |= qwz_radio_service_bit(j);
-				}
 			} while (++j % WMI_AVAIL_SERVICE_BITS_IN_SIZE32);
 		}
 
@@ -10453,19 +11425,6 @@ qwz_wmi_tlv_services_parser(struct qwz_softc *sc, uint16_t tag, uint16_t len,
 	return 0;
 }
 
-/*
- * WP4 (M2a), F3: the completion of WMI_OFFCHAN_DATA_TX_SEND (tag WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT, 0x282): no ack_rssi, no rate.
- * fix2 (memory-R2-3): the layout is not in any source this tree has (ath11k's wmi.h has the event id and the tag but no structure). The
- * parse below therefore requires only the three words every completion has (desc_id, status, pdev_id) and reads ppdu_id when the TLV
- * carries it: with a 16-byte minimum, a 12-byte TLV would be rejected whole and its pool slot would never complete.
- */
-struct qwz_offchan_data_tx_compl_event {
-	uint32_t desc_id;
-	uint32_t status;
-	uint32_t pdev_id;
-	uint32_t ppdu_id;
-} __packed;
-void	qwz_offchan_data_tx_compl_event(struct qwz_softc *, struct mbuf *);	/* defined with the lane M pool at the end of this file */
 static const struct wmi_tlv_policy wmi_tlv_policies[] = {
 	[WMI_TAG_ARRAY_BYTE]
 		= { .min_len = 0 },
@@ -10495,8 +11454,6 @@ static const struct wmi_tlv_policy wmi_tlv_policies[] = {
 		= { .min_len = sizeof(struct wmi_mgmt_rx_hdr) },
 	[WMI_TAG_MGMT_TX_COMPL_EVENT]
 		= { .min_len = sizeof(struct wmi_mgmt_tx_compl_event) },
-	[WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT]
-		= { .min_len = 3 * sizeof(uint32_t) },	/* desc_id, status, pdev_id: ppdu_id is read only if the TLV has it (fix2, memory-R2-3) */
 	[WMI_TAG_SCAN_EVENT]
 		= { .min_len = sizeof(struct wmi_scan_event) },
 	[WMI_TAG_PEER_STA_KICKOUT_EVENT]
@@ -10549,30 +11506,20 @@ qwz_wmi_tlv_iter(struct qwz_softc *sc, const void *ptr, size_t len,
 		if (len < sizeof(*tlv)) {
 			printf("%s: wmi tlv parse failure at byte %zd "
 			    "(%zu bytes left, %zu expected)\n", __func__,
-			    (const uint8_t *)ptr - (const uint8_t *)begin, len, sizeof(*tlv));
+			    ptr - begin, len, sizeof(*tlv));
 			return EINVAL;
 		}
 
-		tlv = (const struct wmi_tlv *)(ptr);
+		tlv = ptr;
 		tlv_tag = FIELD_GET(WMI_TLV_TAG, tlv->header);
 		tlv_len = FIELD_GET(WMI_TLV_LEN, tlv->header);
-		ptr = (uint8_t *)ptr + sizeof(*tlv);
+		ptr += sizeof(*tlv);
 		len -= sizeof(*tlv);
 
 		if (tlv_len > len) {
 			printf("%s: wmi tlv parse failure of tag %u "
 			    "at byte %zd (%zu bytes left, %u expected)\n",
-			    __func__, tlv_tag, (const uint8_t *)ptr - (const uint8_t *)begin, len, tlv_len);
-#ifdef __APPLE__
-			{
-				size_t off = (const uint8_t *)ptr - (const uint8_t *)begin;
-				size_t total = off + len;
-				size_t from = off > 96 ? off - 96 : 0;
-				qwz_hexdump("wmi start", begin, total < 64 ? total : 64, 0);
-				qwz_hexdump("wmi around failure", (const uint8_t *)begin + from,
-				    (total - from) < 192 ? (total - from) : 192, from);
-			}
-#endif
+			    __func__, tlv_tag, ptr - begin, len, tlv_len);
 			return EINVAL;
 		}
 
@@ -10582,7 +11529,7 @@ qwz_wmi_tlv_iter(struct qwz_softc *sc, const void *ptr, size_t len,
 			printf("%s: wmi tlv parse failure of tag %u "
 			    "at byte %zd (%u bytes is less than "
 			    "min length %zu)\n", __func__,
-			    tlv_tag, (const uint8_t *)ptr - (const uint8_t *)begin, tlv_len,
+			    tlv_tag, ptr - begin, tlv_len,
 			    wmi_tlv_policies[tlv_tag].min_len);
 			return EINVAL;
 		}
@@ -10591,7 +11538,7 @@ qwz_wmi_tlv_iter(struct qwz_softc *sc, const void *ptr, size_t len,
 		if (ret)
 			return ret;
 
-		ptr = (uint8_t *)ptr + tlv_len;
+		ptr += tlv_len;
 		len -= tlv_len;
 	}
 
@@ -10600,9 +11547,9 @@ qwz_wmi_tlv_iter(struct qwz_softc *sc, const void *ptr, size_t len,
 
 int
 qwz_pull_service_ready_tlv(struct qwz_softc *sc, const void *evt_buf,
-    struct ath12k_targ_cap *cap)
+    struct ath11k_targ_cap *cap)
 {
-	const struct wmi_service_ready_event *ev = (const struct wmi_service_ready_event *)(evt_buf);
+	const struct wmi_service_ready_event *ev = evt_buf;
 
 	if (!ev)
 		return EINVAL;
@@ -10640,10 +11587,8 @@ qwz_wmi_service_bitmap_copy(struct qwz_pdev_wmi *wmi,
 
 	for (i = 0; i < WMI_SERVICE_BM_SIZE && j < WMI_MAX_SERVICE; i++) {
 		do {
-			if (wmi_svc_bm[i] & BIT(j % WMI_SERVICE_BITS_IN_SIZE32)) {
+			if (wmi_svc_bm[i] & BIT(j % WMI_SERVICE_BITS_IN_SIZE32))
 				setbit(wmi->wmi->svc_map, j);
-				wmi->wmi->sc->mon_radio_services |= qwz_radio_service_bit(j);
-			}
 		} while (++j % WMI_SERVICE_BITS_IN_SIZE32);
 	}
 }
@@ -10652,7 +11597,7 @@ int
 qwz_wmi_tlv_svc_rdy_parse(struct qwz_softc *sc, uint16_t tag, uint16_t len,
     const void *ptr, void *data)
 {
-	struct wmi_tlv_svc_ready_parse *svc_ready = (struct wmi_tlv_svc_ready_parse *)(data);
+	struct wmi_tlv_svc_ready_parse *svc_ready = data;
 	struct qwz_pdev_wmi *wmi_handle = &sc->wmi.wmi[0];
 	uint16_t expect_len;
 
@@ -10671,7 +11616,7 @@ qwz_wmi_tlv_svc_rdy_parse(struct qwz_softc *sc, uint16_t tag, uint16_t len,
 				return EINVAL;
 			}
 
-			qwz_wmi_service_bitmap_copy(wmi_handle, (const uint32_t *)ptr);
+			qwz_wmi_service_bitmap_copy(wmi_handle, ptr);
 
 			svc_ready->wmi_svc_bitmap_done = 1;
 		}
@@ -10701,9 +11646,9 @@ qwz_service_ready_event(struct qwz_softc *sc, struct mbuf *m)
 
 int
 qwz_pull_svc_ready_ext(struct qwz_pdev_wmi *wmi_handle, const void *ptr,
-    struct ath12k_service_ext_param *param)
+    struct ath11k_service_ext_param *param)
 {
-	const struct wmi_service_ready_ext_event *ev = (const struct wmi_service_ready_ext_event *)(ptr);
+	const struct wmi_service_ready_ext_event *ev = ptr;
 
 	if (!ev)
 		return EINVAL;
@@ -10729,8 +11674,8 @@ qwz_pull_mac_phy_cap_svc_ready_ext(struct qwz_pdev_wmi *wmi_handle,
 {
 	struct wmi_mac_phy_capabilities *mac_phy_caps;
 	struct qwz_softc *sc = wmi_handle->wmi->sc;
-	struct ath12k_band_cap *cap_band;
-	struct ath12k_pdev_cap *pdev_cap = &pdev->cap;
+	struct ath11k_band_cap *cap_band;
+	struct ath11k_pdev_cap *pdev_cap = &pdev->cap;
 	uint32_t phy_map;
 	uint32_t hw_idx, phy_idx = 0;
 
@@ -10761,7 +11706,7 @@ qwz_pull_mac_phy_cap_svc_ready_ext(struct qwz_pdev_wmi *wmi_handle,
 	pdev_cap->supported_bands |= mac_phy_caps->supported_bands;
 	pdev_cap->ampdu_density = mac_phy_caps->ampdu_density;
 	sc->target_pdev_ids[sc->target_pdev_count].supported_bands =
-	    (enum WMI_HOST_WLAN_BAND)(mac_phy_caps->supported_bands);
+	    mac_phy_caps->supported_bands;
 	sc->target_pdev_ids[sc->target_pdev_count].pdev_id = mac_phy_caps->pdev_id;
 	sc->target_pdev_count++;
 
@@ -10813,7 +11758,7 @@ qwz_pull_mac_phy_cap_svc_ready_ext(struct qwz_pdev_wmi *wmi_handle,
 		    &mac_phy_caps->he_cap_phy_info_2g,
 		    sizeof(uint32_t) * PSOC_HOST_MAX_PHY_SIZE);
 		memcpy(&cap_band->he_ppet, &mac_phy_caps->he_ppet2g,
-		    sizeof(struct ath12k_ppe_threshold));
+		    sizeof(struct ath11k_ppe_threshold));
 	}
 
 	if (mac_phy_caps->supported_bands & WMI_HOST_WLAN_5G_CAP) {
@@ -10827,7 +11772,7 @@ qwz_pull_mac_phy_cap_svc_ready_ext(struct qwz_pdev_wmi *wmi_handle,
 		memcpy(cap_band->he_cap_phy_info, &mac_phy_caps->he_cap_phy_info_5g,
 		    sizeof(uint32_t) * PSOC_HOST_MAX_PHY_SIZE);
 		memcpy(&cap_band->he_ppet, &mac_phy_caps->he_ppet5g,
-		    sizeof(struct ath12k_ppe_threshold));
+		    sizeof(struct ath11k_ppe_threshold));
 #if 0
 		cap_band = &pdev_cap->band[NL80211_BAND_6GHZ];
 		cap_band->max_bw_supported = mac_phy_caps->max_bw_supported_5g;
@@ -10838,7 +11783,7 @@ qwz_pull_mac_phy_cap_svc_ready_ext(struct qwz_pdev_wmi *wmi_handle,
 		memcpy(cap_band->he_cap_phy_info, &mac_phy_caps->he_cap_phy_info_5g,
 		       sizeof(u32) * PSOC_HOST_MAX_PHY_SIZE);
 		memcpy(&cap_band->he_ppet, &mac_phy_caps->he_ppet5g,
-		       sizeof(struct ath12k_ppe_threshold));
+		       sizeof(struct ath11k_ppe_threshold));
 #endif
 	}
 
@@ -10850,7 +11795,7 @@ qwz_wmi_tlv_ext_soc_hal_reg_caps_parse(struct qwz_softc *sc, uint16_t len,
     const void *ptr, void *data)
 {
 	struct qwz_pdev_wmi *wmi_handle = &sc->wmi.wmi[0];
-	struct wmi_tlv_svc_rdy_ext_parse *svc_rdy_ext = (struct wmi_tlv_svc_rdy_ext_parse *)(data);
+	struct wmi_tlv_svc_rdy_ext_parse *svc_rdy_ext = data;
 	uint8_t hw_mode_id = svc_rdy_ext->pref_hw_mode_caps.hw_mode_id;
 	uint32_t phy_id_map;
 	int pdev_index = 0;
@@ -10878,9 +11823,7 @@ qwz_wmi_tlv_ext_soc_hal_reg_caps_parse(struct qwz_softc *sc, uint16_t len,
 
 		sc->num_radios++;
 
-		/* For single_pdev_only targets,
-		 * save mac_phy capability in the same pdev
-		 */
+		/* For QCA6390, save mac_phy capability in the same pdev */
 		if (sc->hw_params.single_pdev_only)
 			pdev_index = 0;
 		else
@@ -10890,6 +11833,10 @@ qwz_wmi_tlv_ext_soc_hal_reg_caps_parse(struct qwz_softc *sc, uint16_t len,
 		phy_id_map >>= 1;
 	}
 
+	/* For QCA6390, set num_radios to 1 because host manages
+	 * both 2G and 5G radio in one pdev.
+	 * Set pdev_id = 0 and 0 means soc level.
+	 */
 	if (sc->hw_params.single_pdev_only) {
 		sc->num_radios = 1;
 		sc->pdevs[0].pdev_id = 0;
@@ -10902,7 +11849,7 @@ int
 qwz_wmi_tlv_hw_mode_caps_parse(struct qwz_softc *sc, uint16_t tag, uint16_t len,
     const void *ptr, void *data)
 {
-	struct wmi_tlv_svc_rdy_ext_parse *svc_rdy_ext = (struct wmi_tlv_svc_rdy_ext_parse *)(data);
+	struct wmi_tlv_svc_rdy_ext_parse *svc_rdy_ext = data;
 	struct wmi_hw_mode_capabilities *hw_mode_cap;
 	uint32_t phy_map = 0;
 
@@ -10943,7 +11890,7 @@ int
 qwz_wmi_tlv_hw_mode_caps(struct qwz_softc *sc, uint16_t len,
     const void *ptr, void *data)
 {
-	struct wmi_tlv_svc_rdy_ext_parse *svc_rdy_ext = (struct wmi_tlv_svc_rdy_ext_parse *)(data);
+	struct wmi_tlv_svc_rdy_ext_parse *svc_rdy_ext = data;
 	struct wmi_hw_mode_capabilities *hw_mode_caps;
 	enum wmi_host_hw_mode_config_type mode, pref;
 	uint32_t i;
@@ -10959,30 +11906,12 @@ qwz_wmi_tlv_hw_mode_caps(struct qwz_softc *sc, uint16_t len,
 		return ret;
 	}
 
-	sc->hwm_nmodes = 0;	/* K1 W2a: record the offered modes for the dossier (read-only) */
-	sc->hwm_nmodes_total = svc_rdy_ext->n_hw_mode_caps;
-	for (i = 0; i < svc_rdy_ext->n_hw_mode_caps && i < nitems(sc->hwm_modes); i++) {
-		sc->hwm_modes[i].hw_mode_id = svc_rdy_ext->hw_mode_caps[i].hw_mode_id;
-		sc->hwm_modes[i].phy_id_map = svc_rdy_ext->hw_mode_caps[i].phy_id_map;
-		sc->hwm_modes[i].cfg_type = svc_rdy_ext->hw_mode_caps[i].hw_mode_config_type;
-		sc->hwm_nmodes = i + 1;
-	}
-	qwz_hwm_offered_mask = 0;	/* K2 (H1): the ids the firmware offers (the kept ones), for debug.qwz.hwmode */
-	for (i = 0; i < sc->hwm_nmodes; i++)
-		if (sc->hwm_modes[i].hw_mode_id < 32)
-			qwz_hwm_offered_mask |= 1u << sc->hwm_modes[i].hw_mode_id;
-
 	i = 0;
 	while (i < svc_rdy_ext->n_hw_mode_caps) {
 		hw_mode_caps = &svc_rdy_ext->hw_mode_caps[i];
-		mode = (enum wmi_host_hw_mode_config_type)(hw_mode_caps->hw_mode_id);
+		mode = hw_mode_caps->hw_mode_id;
 		pref = sc->wmi.preferred_hw_mode;
 
-		if (qwz_hwm_guard && ((unsigned int)mode >= nitems(qwz_hw_mode_pri_map) ||
-		    (unsigned int)pref >= nitems(qwz_hw_mode_pri_map))) {	/* K2 guard (off by default): an offered id outside the priority table is skipped instead of read past its end */
-			i++;
-			continue;
-		}
 		if (qwz_hw_mode_pri_map[mode] < qwz_hw_mode_pri_map[pref]) {
 			svc_rdy_ext->pref_hw_mode_caps = *hw_mode_caps;
 			sc->wmi.preferred_hw_mode = mode;
@@ -11002,7 +11931,7 @@ int
 qwz_wmi_tlv_mac_phy_caps_parse(struct qwz_softc *sc, uint16_t tag, uint16_t len,
     const void *ptr, void *data)
 {
-	struct wmi_tlv_svc_rdy_ext_parse *svc_rdy_ext = (struct wmi_tlv_svc_rdy_ext_parse *)(data);
+	struct wmi_tlv_svc_rdy_ext_parse *svc_rdy_ext = data;
 
 	if (tag != WMI_TAG_MAC_PHY_CAPABILITIES)
 		return EPROTO;
@@ -11023,27 +11952,6 @@ qwz_wmi_tlv_mac_phy_caps_parse(struct qwz_softc *sc, uint16_t tag, uint16_t len,
 
 	memcpy(svc_rdy_ext->mac_phy_caps + svc_rdy_ext->n_mac_phy_caps,
 	    ptr, len);
-	{	/* K1 W2a: record each phy's facts for the dossier (read-only) */
-		const struct wmi_mac_phy_capabilities *mp =
-		    svc_rdy_ext->mac_phy_caps + svc_rdy_ext->n_mac_phy_caps;
-		uint32_t k = svc_rdy_ext->n_mac_phy_caps;
-
-		if (k == 0)
-			sc->hwm_nphys = 0;
-		sc->hwm_nphys_total = k + 1;
-		if (k < nitems(sc->hwm_phys)) {
-			sc->hwm_phys[k].hw_mode_id = mp->hw_mode_id;
-			sc->hwm_phys[k].pdev_id = mp->pdev_id;
-			sc->hwm_phys[k].phy_id = mp->phy_id;
-			sc->hwm_phys[k].bands = mp->supported_bands;
-			sc->hwm_phys[k].lmac_id = mp->lmac_id;
-			sc->hwm_phys[k].tx2g = mp->tx_chain_mask_2g;
-			sc->hwm_phys[k].rx2g = mp->rx_chain_mask_2g;
-			sc->hwm_phys[k].tx5g = mp->tx_chain_mask_5g;
-			sc->hwm_phys[k].rx5g = mp->rx_chain_mask_5g;
-			sc->hwm_nphys = k + 1;
-		}
-	}
 	svc_rdy_ext->n_mac_phy_caps++;
 	return 0;
 }
@@ -11052,7 +11960,7 @@ int
 qwz_wmi_tlv_ext_hal_reg_caps_parse(struct qwz_softc *sc,
     uint16_t tag, uint16_t len, const void *ptr, void *data)
 {
-	struct wmi_tlv_svc_rdy_ext_parse *svc_rdy_ext = (struct wmi_tlv_svc_rdy_ext_parse *)(data);
+	struct wmi_tlv_svc_rdy_ext_parse *svc_rdy_ext = data;
 
 	if (tag != WMI_TAG_HAL_REG_CAPABILITIES_EXT)
 		return EPROTO;
@@ -11068,7 +11976,7 @@ int
 qwz_pull_reg_cap_svc_rdy_ext(struct qwz_pdev_wmi *wmi_handle,
     struct wmi_soc_hal_reg_capabilities *reg_caps,
     struct wmi_hal_reg_capabilities_ext *wmi_ext_reg_cap,
-    uint8_t phy_idx, struct ath12k_hal_reg_capabilities_ext *param)
+    uint8_t phy_idx, struct ath11k_hal_reg_capabilities_ext *param)
 {
 	struct wmi_hal_reg_capabilities_ext *ext_reg_cap;
 
@@ -11099,8 +12007,8 @@ qwz_wmi_tlv_ext_hal_reg_caps(struct qwz_softc *sc, uint16_t len,
     const void *ptr, void *data)
 {
 	struct qwz_pdev_wmi *wmi_handle = &sc->wmi.wmi[0];
-	struct wmi_tlv_svc_rdy_ext_parse *svc_rdy_ext = (struct wmi_tlv_svc_rdy_ext_parse *)(data);
-	struct ath12k_hal_reg_capabilities_ext reg_cap;
+	struct wmi_tlv_svc_rdy_ext_parse *svc_rdy_ext = data;
+	struct ath11k_hal_reg_capabilities_ext reg_cap;
 	int ret;
 	uint32_t i;
 
@@ -11135,7 +12043,7 @@ int
 qwz_wmi_tlv_dma_ring_caps_parse(struct qwz_softc *sc, uint16_t tag,
     uint16_t len, const void *ptr, void *data)
 {
-	struct wmi_tlv_dma_ring_caps_parse *parse = (struct wmi_tlv_dma_ring_caps_parse *)(data);
+	struct wmi_tlv_dma_ring_caps_parse *parse = data;
 
 	if (tag != WMI_TAG_DMA_RING_CAPABILITIES)
 		return EPROTO;
@@ -11154,7 +12062,7 @@ qwz_wmi_alloc_dbring_caps(struct qwz_softc *sc, uint32_t num_cap)
 	if (!ptr)
 		return ENOMEM;
 
-	sc->db_caps = (struct qwz_dbring_cap *)(ptr);
+	sc->db_caps = ptr;
 	sc->num_db_cap = num_cap;
 
 	return 0;
@@ -11173,7 +12081,7 @@ int
 qwz_wmi_tlv_dma_ring_caps(struct qwz_softc *sc, uint16_t len,
     const void *ptr, void *data)
 {
-	struct wmi_tlv_dma_ring_caps_parse *dma_caps_parse = (struct wmi_tlv_dma_ring_caps_parse *)(data);
+	struct wmi_tlv_dma_ring_caps_parse *dma_caps_parse = data;
 	struct wmi_dma_ring_capabilities *dma_caps;
 	struct qwz_dbring_cap *dir_buff_caps;
 	int ret;
@@ -11212,7 +12120,7 @@ qwz_wmi_tlv_dma_ring_caps(struct qwz_softc *sc, uint16_t len,
 			goto free_dir_buff;
 		}
 
-		dir_buff_caps[i].id = (enum wmi_direct_buffer_module)(dma_caps[i].module_id);
+		dir_buff_caps[i].id = dma_caps[i].module_id;
 		dir_buff_caps[i].pdev_id = DP_HW2SW_MACID(dma_caps[i].pdev_id);
 		dir_buff_caps[i].min_elem = dma_caps[i].min_elem;
 		dir_buff_caps[i].min_buf_sz = dma_caps[i].min_buf_sz;
@@ -11231,7 +12139,7 @@ qwz_wmi_tlv_svc_rdy_ext_parse(struct qwz_softc *sc, uint16_t tag, uint16_t len,
     const void *ptr, void *data)
 {
 	struct qwz_pdev_wmi *wmi_handle = &sc->wmi.wmi[0];
-	struct wmi_tlv_svc_rdy_ext_parse *svc_rdy_ext = (struct wmi_tlv_svc_rdy_ext_parse *)(data);
+	struct wmi_tlv_svc_rdy_ext_parse *svc_rdy_ext = data;
 	int ret;
 
 	switch (tag) {
@@ -11332,20 +12240,10 @@ int
 qwz_wmi_tlv_svc_rdy_ext2_parse(struct qwz_softc *sc,
     uint16_t tag, uint16_t len, const void *ptr, void *data)
 {
-	struct wmi_tlv_svc_rdy_ext2_parse *parse = (struct wmi_tlv_svc_rdy_ext2_parse *)(data);
-	const struct wmi_service_ready_ext2_event *ev;
+	struct wmi_tlv_svc_rdy_ext2_parse *parse = data;
 	int ret;
 
 	switch (tag) {
-	case WMI_TAG_SERVICE_READY_EXT2_EVENT:
-		if (len < sizeof(*ev))
-			return EPROTO;
-
-		ev = (const struct wmi_service_ready_ext2_event *)(ptr);
-		sc->dp.peer_metadata_ver = (enum peer_metadata_version)(FIELD_GET(
-		    WMI_TARGET_CAP_FLAGS_RX_PEER_METADATA_VERSION,
-		    ev->target_cap_flags));
-		break;
 	case WMI_TAG_ARRAY_STRUCT:
 		if (!parse->dma_ring_cap_done) {
 			ret = qwz_wmi_tlv_dma_ring_caps(sc, len, ptr,
@@ -11414,7 +12312,7 @@ qwz_pull_peer_assoc_conf_ev(struct qwz_softc *sc, struct mbuf *m,
 		return ret;
 	}
 
-	ev = (const struct wmi_peer_assoc_conf_event *)(tb[WMI_TAG_PEER_ASSOC_CONF_EVENT]);
+	ev = tb[WMI_TAG_PEER_ASSOC_CONF_EVENT];
 	if (!ev) {
 		printf("%s: failed to fetch peer assoc conf ev\n",
 		    sc->sc_dev.dv_xname);
@@ -11440,6 +12338,10 @@ qwz_peer_assoc_conf_event(struct qwz_softc *sc, struct mbuf *m)
 		return;
 	}
 
+	DNPRINTF(QWZ_D_WMI, "%s: event peer assoc conf ev vdev id %d "
+	    "macaddr %s\n", __func__, peer_assoc_conf.vdev_id,
+	    ether_sprintf((u_char *)peer_assoc_conf.macaddr));
+
 	sc->peer_assoc_done = 1;
 	wakeup(&sc->peer_assoc_done);
 }
@@ -11448,7 +12350,7 @@ int
 qwz_wmi_tlv_rdy_parse(struct qwz_softc *sc, uint16_t tag, uint16_t len,
     const void *ptr, void *data)
 {
-	struct wmi_tlv_rdy_parse *rdy_parse = (struct wmi_tlv_rdy_parse *)(data);
+	struct wmi_tlv_rdy_parse *rdy_parse = data;
 	struct wmi_ready_event fixed_param;
 	struct wmi_mac_addr *addr_list;
 	struct qwz_pdev *pdev;
@@ -11524,7 +12426,7 @@ qwz_pull_peer_del_resp_ev(struct qwz_softc *sc, struct mbuf *m,
 		return ret;
 	}
 
-	ev = (const struct wmi_peer_delete_resp_event *)(tb[WMI_TAG_PEER_DELETE_RESP_EVENT]);
+	ev = tb[WMI_TAG_PEER_DELETE_RESP_EVENT];
 	if (!ev) {
 		printf("%s: failed to fetch peer delete resp ev\n",
 		    sc->sc_dev.dv_xname);
@@ -11546,7 +12448,6 @@ void
 qwz_peer_delete_resp_event(struct qwz_softc *sc, struct mbuf *m)
 {
 	struct wmi_peer_delete_resp_event peer_del_resp;
-	struct ath12k_peer *peer;
 
 	if (qwz_pull_peer_del_resp_ev(sc, m, &peer_del_resp) != 0) {
 		printf("%s: failed to extract peer delete resp",
@@ -11554,11 +12455,6 @@ qwz_peer_delete_resp_event(struct qwz_softc *sc, struct mbuf *m)
 		return;
 	}
 
-	peer = qwz_peer_find_by_addr(sc, peer_del_resp.peer_macaddr.addr);
-	if (peer == NULL || peer->vdev_id != peer_del_resp.vdev_id ||
-	    !peer->delete_pending)
-		return;
-	peer->delete_done = 1;
 	sc->peer_delete_done = 1;
 	wakeup(&sc->peer_delete_done);
 
@@ -11600,7 +12496,7 @@ qwz_pull_vdev_start_resp_tlv(struct qwz_softc *sc, struct mbuf *m,
 		return ret;
 	}
 
-	ev = (const struct wmi_vdev_start_resp_event *)(tb[WMI_TAG_VDEV_START_RESPONSE_EVENT]);
+	ev = tb[WMI_TAG_VDEV_START_RESPONSE_EVENT];
 	if (!ev) {
 		printf("%s: failed to fetch vdev start resp ev\n",
 		    sc->sc_dev.dv_xname);
@@ -11666,7 +12562,7 @@ qwz_pull_vdev_stopped_param_tlv(struct qwz_softc *sc, struct mbuf *m,
 		return ret;
 	}
 
-	ev = (const struct wmi_vdev_stopped_event *)(tb[WMI_TAG_VDEV_STOPPED_EVENT]);
+	ev = tb[WMI_TAG_VDEV_STOPPED_EVENT];
 	if (!ev) {
 		printf("%s: failed to fetch vdev stop ev\n",
 		    sc->sc_dev.dv_xname);
@@ -11691,9 +12587,6 @@ qwz_vdev_stopped_event(struct qwz_softc *sc, struct mbuf *m)
 		return;
 	}
 
-	/* M0 (C27): which vdev stopped; the single vdev_setup_done flag serves start and stop, so a stop reported for another vdev would complete the infra vdev's wait unseen */
-	if (qwz_log_ratelimit(&sc->sc_log_evt, 32, 64))
-		qwz_log("qwz: evt: vdev stopped: vdev %u (infra vdev %u, setup_done was %d)\n", vdev_id, sc->sc_vif.vdev_id, sc->vdev_setup_done);
 	sc->vdev_setup_done = 1;
 	wakeup(&sc->vdev_setup_done);
 
@@ -11705,7 +12598,7 @@ int
 qwz_wmi_tlv_iter_parse(struct qwz_softc *sc, uint16_t tag, uint16_t len,
     const void *ptr, void *data)
 {
-	const void **tb = (const void **)(data);
+	const void **tb = data;
 
 	if (tag < WMI_TAG_MAX)
 		tb[tag] = ptr;
@@ -11790,86 +12683,6 @@ qwz_create_reg_rules_from_wmi(uint32_t num_reg_rules,
 	return reg_rule_ptr;
 }
 
-struct cur_reg_rule *
-qwz_create_ext_reg_rules_from_wmi(uint32_t num_reg_rules,
-    struct wmi_regulatory_ext_rule *wmi_reg_rule)
-{
-	struct cur_reg_rule *reg_rule_ptr;
-	uint32_t count;
-
-	reg_rule_ptr = mallocarray(num_reg_rules, sizeof(*reg_rule_ptr),
-	    M_DEVBUF, M_NOWAIT | M_ZERO);
-	if (!reg_rule_ptr)
-		return NULL;
-
-	for (count = 0; count < num_reg_rules; count++) {
-		reg_rule_ptr[count].start_freq = FIELD_GET(REG_RULE_START_FREQ,
-		    wmi_reg_rule[count].freq_info);
-		reg_rule_ptr[count].end_freq = FIELD_GET(REG_RULE_END_FREQ,
-		    wmi_reg_rule[count].freq_info);
-		reg_rule_ptr[count].max_bw = FIELD_GET(REG_RULE_MAX_BW,
-		    wmi_reg_rule[count].bw_pwr_info);
-		reg_rule_ptr[count].reg_power = FIELD_GET(REG_RULE_REG_PWR,
-		    wmi_reg_rule[count].bw_pwr_info);
-		reg_rule_ptr[count].ant_gain = FIELD_GET(REG_RULE_ANT_GAIN,
-		    wmi_reg_rule[count].bw_pwr_info);
-		reg_rule_ptr[count].flags = FIELD_GET(REG_RULE_FLAGS,
-		    wmi_reg_rule[count].flag_info);
-		reg_rule_ptr[count].psd_flag = FIELD_GET(REG_RULE_PSD_INFO,
-		    wmi_reg_rule[count].psd_power_info);
-		reg_rule_ptr[count].psd_eirp = FIELD_GET(REG_RULE_PSD_EIRP,
-		    wmi_reg_rule[count].psd_power_info);
-	}
-
-	return reg_rule_ptr;
-}
-
-static uint8_t
-qwz_wmi_ignore_num_extra_rules(struct wmi_regulatory_ext_rule *wmi_reg_rule,
-    uint32_t num_reg_rules)
-{
-	uint8_t num_invalid_5ghz_rules = 0;
-	uint32_t count, start_freq;
-
-	for (count = 0; count < num_reg_rules; count++) {
-		start_freq = FIELD_GET(REG_RULE_START_FREQ,
-		    wmi_reg_rule[count].freq_info);
-		if (start_freq >= ATH12K_MIN_6G_FREQ)
-			num_invalid_5ghz_rules++;
-	}
-
-	return num_invalid_5ghz_rules;
-}
-
-/* Rule counts describe an adjacent ARRAY_STRUCT TLV, not arbitrary bytes
- * following the fixed header. Check both the TLV and mbuf bounds first. */
-static const void *
-qwz_reg_rule_array(struct mbuf *m, const void *header, size_t fixed_size,
-    uint32_t count, size_t rule_size)
-{
-	const uint8_t *base = mtod(m, const uint8_t *);
-	const uint8_t *p = (const uint8_t *)header;
-	size_t offset = p - base, remaining = M_PKTLEN(m);
-	uint32_t tlv;
-	if (offset < sizeof(tlv) || offset > remaining)
-		return NULL;
-	memcpy(&tlv, p - sizeof(tlv), sizeof(tlv));
-	size_t header_size = FIELD_GET(WMI_TLV_LEN, tlv);
-	if (header_size < fixed_size || header_size > remaining - offset)
-		return NULL;
-	offset += header_size;
-	if (remaining - offset < sizeof(tlv))
-		return NULL;
-	memcpy(&tlv, base + offset, sizeof(tlv));
-	offset += sizeof(tlv);
-	size_t length = FIELD_GET(WMI_TLV_LEN, tlv);
-	if (FIELD_GET(WMI_TLV_TAG, tlv) != WMI_TAG_ARRAY_STRUCT ||
-	    length > remaining - offset || !rule_size ||
-	    count > length / rule_size)
-		return NULL;
-	return base + offset;
-}
-
 int
 qwz_pull_reg_chan_list_update_ev(struct qwz_softc *sc, struct mbuf *m,
     struct cur_regulatory_info *reg_info)
@@ -11890,7 +12703,7 @@ qwz_pull_reg_chan_list_update_ev(struct qwz_softc *sc, struct mbuf *m,
 		return ENOMEM;
 	}
 
-	chan_list_event_hdr = (const struct wmi_reg_chan_list_cc_event *)(tb[WMI_TAG_REG_CHAN_LIST_CC_EVENT]);
+	chan_list_event_hdr = tb[WMI_TAG_REG_CHAN_LIST_CC_EVENT];
 	if (!chan_list_event_hdr) {
 		printf("%s: failed to fetch reg chan list update ev\n",
 		    __func__);
@@ -11900,25 +12713,12 @@ qwz_pull_reg_chan_list_update_ev(struct qwz_softc *sc, struct mbuf *m,
 
 	reg_info->num_2ghz_reg_rules = chan_list_event_hdr->num_2ghz_reg_rules;
 	reg_info->num_5ghz_reg_rules = chan_list_event_hdr->num_5ghz_reg_rules;
-	/* Even rejected requests may have no rule arrays. Preserve the reply
-	 * metadata so a rejection is not misreported as a request timeout. */
-	memcpy(reg_info->alpha2, &chan_list_event_hdr->alpha2, REG_ALPHA2_LEN);
-	reg_info->phy_id = chan_list_event_hdr->phy_id;
-	reg_info->status_code = qwz_wmi_cc_setting_code_to_reg(
-	    (enum wmi_reg_cc_setting_code)chan_list_event_hdr->status_code);
-	qwz_log("qwz: regulatory reply: cc %.2s phy %u status %u rules 2g %u 5g %u bytes %u\n",
-	    reg_info->alpha2, reg_info->phy_id, reg_info->status_code,
-	    reg_info->num_2ghz_reg_rules, reg_info->num_5ghz_reg_rules, (unsigned)M_PKTLEN(m));
-	if (reg_info->status_code != REG_SET_CC_STATUS_PASS) {
-		free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
-		return 0;
-	}
 
 	if (!(reg_info->num_2ghz_reg_rules + reg_info->num_5ghz_reg_rules)) {
 		printf("%s: No regulatory rules available in the event info\n",
 		    __func__);
 		free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
-		return ENODATA;
+		return EINVAL;
 	}
 
 	memcpy(reg_info->alpha2, &chan_list_event_hdr->alpha2, REG_ALPHA2_LEN);
@@ -11933,7 +12733,7 @@ qwz_pull_reg_chan_list_update_ev(struct qwz_softc *sc, struct mbuf *m,
 	    qwz_cc_status_to_str(reg_info->status_code));
 
 	reg_info->status_code =
-		qwz_wmi_cc_setting_code_to_reg((enum wmi_reg_cc_setting_code)chan_list_event_hdr->status_code);
+		qwz_wmi_cc_setting_code_to_reg(chan_list_event_hdr->status_code);
 
 	reg_info->is_ext_reg_event = false;
 
@@ -11955,14 +12755,9 @@ qwz_pull_reg_chan_list_update_ev(struct qwz_softc *sc, struct mbuf *m,
 	    "%s: num_2ghz_reg_rules %d num_5ghz_reg_rules %d\n", __func__,
 	    num_2ghz_reg_rules, num_5ghz_reg_rules);
 
-	wmi_reg_rule = (struct wmi_regulatory_rule_struct *)qwz_reg_rule_array(m,
-	    chan_list_event_hdr, sizeof(*chan_list_event_hdr),
-	    num_2ghz_reg_rules + num_5ghz_reg_rules, sizeof(*wmi_reg_rule));
-	if (num_2ghz_reg_rules > MAX_REG_RULES ||
-	    num_5ghz_reg_rules > MAX_REG_RULES || !wmi_reg_rule) {
-		free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
-		return EPROTO;
-	}
+	wmi_reg_rule = (struct wmi_regulatory_rule_struct *)
+	    ((uint8_t *)chan_list_event_hdr + sizeof(*chan_list_event_hdr)
+	    + sizeof(struct wmi_tlv));
 
 	if (num_2ghz_reg_rules) {
 		reg_info->reg_rules_2ghz_ptr = qwz_create_reg_rules_from_wmi(
@@ -12000,6 +12795,57 @@ qwz_pull_reg_chan_list_update_ev(struct qwz_softc *sc, struct mbuf *m,
 	return 0;
 }
 
+struct cur_reg_rule *
+qwz_create_ext_reg_rules_from_wmi(uint32_t num_reg_rules,
+    struct wmi_regulatory_ext_rule *wmi_reg_rule)
+{
+	struct cur_reg_rule *reg_rule_ptr;
+	uint32_t count;
+
+	reg_rule_ptr = mallocarray(num_reg_rules, sizeof(*reg_rule_ptr),
+	    M_DEVBUF, M_NOWAIT | M_ZERO);
+	if (!reg_rule_ptr)
+		return NULL;
+
+	for (count = 0; count < num_reg_rules; count++) {
+		reg_rule_ptr[count].start_freq = FIELD_GET(REG_RULE_START_FREQ,
+		    wmi_reg_rule[count].freq_info);
+		reg_rule_ptr[count].end_freq = FIELD_GET(REG_RULE_END_FREQ,
+		    wmi_reg_rule[count].freq_info);
+		reg_rule_ptr[count].max_bw = FIELD_GET(REG_RULE_MAX_BW,
+		    wmi_reg_rule[count].bw_pwr_info);
+		reg_rule_ptr[count].reg_power = FIELD_GET(REG_RULE_REG_PWR,
+		    wmi_reg_rule[count].bw_pwr_info);
+		reg_rule_ptr[count].ant_gain = FIELD_GET(REG_RULE_ANT_GAIN,
+		    wmi_reg_rule[count].bw_pwr_info);
+		reg_rule_ptr[count].flags = FIELD_GET(REG_RULE_FLAGS,
+		    wmi_reg_rule[count].flag_info);
+		reg_rule_ptr[count].psd_flag = FIELD_GET(REG_RULE_PSD_INFO,
+		    wmi_reg_rule[count].psd_power_info);
+		reg_rule_ptr[count].psd_eirp = FIELD_GET(REG_RULE_PSD_EIRP,
+		    wmi_reg_rule[count].psd_power_info);
+	}
+
+	return reg_rule_ptr;
+}
+
+uint8_t
+qwz_wmi_ignore_num_extra_rules(struct wmi_regulatory_ext_rule *wmi_reg_rule,
+    uint32_t num_reg_rules)
+{
+	uint8_t num_invalid_5ghz_rules = 0;
+	uint32_t count, start_freq;
+
+	for (count = 0; count < num_reg_rules; count++) {
+		start_freq = FIELD_GET(REG_RULE_START_FREQ,
+		    wmi_reg_rule[count].freq_info);
+		if (start_freq >= ATH11K_MIN_6G_FREQ)
+			num_invalid_5ghz_rules++;
+	}
+
+	return num_invalid_5ghz_rules;
+}
+
 int
 qwz_pull_reg_chan_list_ext_update_ev(struct qwz_softc *sc, struct mbuf *m,
     struct cur_regulatory_info *reg_info)
@@ -12021,7 +12867,7 @@ qwz_pull_reg_chan_list_ext_update_ev(struct qwz_softc *sc, struct mbuf *m,
 		return ENOMEM;
 	}
 
-	chan_list_event_hdr = (const struct wmi_reg_chan_list_cc_ext_event *)(tb[WMI_TAG_REG_CHAN_LIST_CC_EXT_EVENT]);
+	chan_list_event_hdr = tb[WMI_TAG_REG_CHAN_LIST_CC_EXT_EVENT];
 	if (!chan_list_event_hdr) {
 		printf("%s: failed to fetch reg chan list ext update ev\n",
 		    __func__);
@@ -12031,17 +12877,6 @@ qwz_pull_reg_chan_list_ext_update_ev(struct qwz_softc *sc, struct mbuf *m,
 
 	reg_info->num_2ghz_reg_rules = chan_list_event_hdr->num_2ghz_reg_rules;
 	reg_info->num_5ghz_reg_rules = chan_list_event_hdr->num_5ghz_reg_rules;
-	memcpy(reg_info->alpha2, &chan_list_event_hdr->alpha2, REG_ALPHA2_LEN);
-	reg_info->phy_id = chan_list_event_hdr->phy_id;
-	reg_info->status_code = qwz_wmi_cc_setting_code_to_reg(
-	    (enum wmi_reg_cc_setting_code)chan_list_event_hdr->status_code);
-	qwz_log("qwz: regulatory ext reply: cc %.2s phy %u status %u rules 2g %u 5g %u bytes %u\n",
-	    reg_info->alpha2, reg_info->phy_id, reg_info->status_code,
-	    reg_info->num_2ghz_reg_rules, reg_info->num_5ghz_reg_rules, (unsigned)M_PKTLEN(m));
-	if (reg_info->status_code != REG_SET_CC_STATUS_PASS) {
-		free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
-		return 0;
-	}
 
 	if (reg_info->num_2ghz_reg_rules > MAX_REG_RULES ||
 	    reg_info->num_5ghz_reg_rules > MAX_REG_RULES) {
@@ -12057,7 +12892,7 @@ qwz_pull_reg_chan_list_ext_update_ev(struct qwz_softc *sc, struct mbuf *m,
 		printf("%s: No 2 GHz/5 GHz regulatory rules available in "
 		    "the ext event info\n", __func__);
 		free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
-		return ENODATA;
+		return EINVAL;
 	}
 
 	memcpy(reg_info->alpha2, &chan_list_event_hdr->alpha2, REG_ALPHA2_LEN);
@@ -12068,7 +12903,7 @@ qwz_pull_reg_chan_list_ext_update_ev(struct qwz_softc *sc, struct mbuf *m,
 	reg_info->ctry_code = chan_list_event_hdr->country_id;
 	reg_info->reg_dmn_pair = chan_list_event_hdr->domain_code;
 	reg_info->status_code = qwz_wmi_cc_setting_code_to_reg(
-	    (enum wmi_reg_cc_setting_code)chan_list_event_hdr->status_code);
+	    chan_list_event_hdr->status_code);
 	reg_info->is_ext_reg_event = true;
 
 	reg_info->min_bw_2ghz = chan_list_event_hdr->min_bw_2ghz;
@@ -12090,13 +12925,9 @@ qwz_pull_reg_chan_list_ext_update_ev(struct qwz_softc *sc, struct mbuf *m,
 	    "%s: num_2ghz_reg_rules %d num_5ghz_reg_rules %d\n", __func__,
 	    num_2ghz_reg_rules, num_5ghz_reg_rules);
 
-	wmi_reg_rule = (struct wmi_regulatory_ext_rule *)qwz_reg_rule_array(m,
-	    chan_list_event_hdr, sizeof(*chan_list_event_hdr),
-	    num_2ghz_reg_rules + num_5ghz_reg_rules, sizeof(*wmi_reg_rule));
-	if (!wmi_reg_rule) {
-		free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
-		return EPROTO;
-	}
+	wmi_reg_rule = (struct wmi_regulatory_ext_rule *)
+	    ((uint8_t *)chan_list_event_hdr + sizeof(*chan_list_event_hdr)
+	    + sizeof(struct wmi_tlv));
 
 	if (num_2ghz_reg_rules) {
 		reg_info->reg_rules_2ghz_ptr =
@@ -12155,64 +12986,7 @@ qwz_pull_reg_chan_list_ext_update_ev(struct qwz_softc *sc, struct mbuf *m,
 }
 
 void
-qwz_init_channels_world(struct qwz_softc *sc)
-{
-	struct ieee80211com *ic = &sc->sc_ic;
-	struct ieee80211_channel *chan;
-	uint32_t supported_bands = 0;
-	int i;
-
-	/* Same world fallback channels as ath12k reg.c. */
-	static const uint8_t channels_2ghz[] = {
-		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
-	};
-	static const uint8_t channels_5ghz[] = {
-		36, 40, 44, 48, 52, 56, 60, 64,
-		149, 153, 157, 161, 165
-	};
-
-	for (i = 0; i < sc->num_radios; i++)
-		supported_bands |= sc->pdevs[i].cap.supported_bands;
-
-	if (!(supported_bands & (WMI_HOST_WLAN_2G_CAP | WMI_HOST_WLAN_5G_CAP)))
-		supported_bands = WMI_HOST_WLAN_2G_CAP | WMI_HOST_WLAN_5G_CAP;
-
-	memset(ic->ic_channels, 0, sizeof(ic->ic_channels));
-	memcpy(sc->reg_chan_cc, "00", 3);	/* CC (f2u) */
-
-	if (supported_bands & WMI_HOST_WLAN_2G_CAP) {
-		for (i = 0; i < nitems(channels_2ghz); i++) {
-			chan = &ic->ic_channels[channels_2ghz[i]];
-			chan->ic_freq = ieee80211_ieee2mhz(channels_2ghz[i],
-			    IEEE80211_CHAN_2GHZ);
-			chan->ic_flags = IEEE80211_CHAN_CCK |
-			    IEEE80211_CHAN_OFDM |
-			    IEEE80211_CHAN_DYN |
-			    IEEE80211_CHAN_2GHZ |
-			    IEEE80211_CHAN_40MHZ |
-			    IEEE80211_CHAN_HT;
-		}
-	}
-
-	if (supported_bands & WMI_HOST_WLAN_5G_CAP) {
-		for (i = 0; i < nitems(channels_5ghz); i++) {
-			chan = &ic->ic_channels[channels_5ghz[i]];
-			chan->ic_freq = ieee80211_ieee2mhz(channels_5ghz[i],
-			    IEEE80211_CHAN_5GHZ);
-			chan->ic_flags = IEEE80211_CHAN_A |
-			    IEEE80211_CHAN_40MHZ |
-			    IEEE80211_CHAN_HT |
-			    IEEE80211_CHAN_VHT80 |
-			    IEEE80211_CHAN_PASSIVE;
-		}
-	}
-
-	ieee80211_channel_init(&ic->ic_if);
-}
-
-/* `seen` (CC, f2u): one bit per channel number, set for every channel a rule of this event names, open or closed. */
-void
-qwz_init_channels(struct qwz_softc *sc, struct cur_regulatory_info *reg_info, uint8_t *seen)
+qwz_init_channels(struct qwz_softc *sc, struct cur_regulatory_info *reg_info)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ieee80211_channel *chan;
@@ -12238,14 +13012,8 @@ qwz_init_channels(struct qwz_softc *sc, struct cur_regulatory_info *reg_info, ui
 			    "channel %u\n", __func__, freq, chnum);
 			continue;
 		}
-		/*
-		 * CC (f2u): a rule names the channels whose 20 MHz lie inside it, as Linux's regulatory code decides (cfg80211_does_bw_fit_range). The centre
-		 * frequency alone let a 2402-2472 rule, the United States' and others', open channels 12 and 13.
-		 */
-		while (freq + 10 <= rule->end_freq && chnum <= 14) {
+		while (freq <= rule->end_freq && chnum <= 14) {
 			chan = &ic->ic_channels[chnum];
-			if (seen != NULL)
-				seen[chnum / 8] |= (uint8_t)(1U << (chnum % 8));
 			if (rule->flags & REGULATORY_CHAN_DISABLED) {
 				chan->ic_freq = 0;
 				chan->ic_flags = 0;
@@ -12256,12 +13024,8 @@ qwz_init_channels(struct qwz_softc *sc, struct cur_regulatory_info *reg_info, ui
 				    IEEE80211_CHAN_DYN |
 				    IEEE80211_CHAN_2GHZ |
 				    IEEE80211_CHAN_HT;
-				if ((rule->flags & REGULATORY_CHAN_NO_HT40) == 0)
-					chan->ic_flags |=
-					    IEEE80211_CHAN_40MHZ;
-				if (rule->flags & REGULATORY_CHAN_NO_IR)	/* CC (f2u): listen-only by rule, as the 5 GHz branch below */
-					chan->ic_flags |=
-					    IEEE80211_CHAN_PASSIVE;
+				if (!(rule->flags & REGULATORY_CHAN_NO_HT40))
+					chan->ic_flags |= IEEE80211_CHAN_40MHZ;
 			}
 			chnum++;
 			freq = ieee80211_ieee2mhz(chnum, IEEE80211_CHAN_2GHZ);
@@ -12286,11 +13050,9 @@ qwz_init_channels(struct qwz_softc *sc, struct cur_regulatory_info *reg_info, ui
 			    "channel %u\n", __func__, freq, chnum);
 			continue;
 		}
-		while (freq + 10 <= rule->end_freq && freq <= 5885 &&	/* CC (f2u): the channel's 20 MHz inside the rule, as above */
+		while (freq <= rule->end_freq && freq <= 5885 &&
 		    chnum <= IEEE80211_CHAN_MAX) {
 			chan = &ic->ic_channels[chnum];
-			if (seen != NULL)
-				seen[chnum / 8] |= (uint8_t)(1U << (chnum % 8));
 			if (rule->flags & (REGULATORY_CHAN_DISABLED |
 			    REGULATORY_CHAN_NO_OFDM)) {
 				chan->ic_freq = 0;
@@ -12299,13 +13061,8 @@ qwz_init_channels(struct qwz_softc *sc, struct cur_regulatory_info *reg_info, ui
 				chan->ic_freq = freq;
 				chan->ic_flags = IEEE80211_CHAN_A |
 				    IEEE80211_CHAN_HT;
-				if ((rule->flags & REGULATORY_CHAN_NO_HT40) == 0)
-					chan->ic_flags |=
-					    IEEE80211_CHAN_40MHZ;
-				if ((rule->flags & REGULATORY_CHAN_NO_80MHZ) == 0 &&
-				    (rule->max_bw == 0 || rule->max_bw >= 80))
-					chan->ic_flags |=
-					    IEEE80211_CHAN_VHT80;
+				if (!(rule->flags & REGULATORY_CHAN_NO_HT40))
+					chan->ic_flags |= IEEE80211_CHAN_40MHZ;
 				if (rule->flags & (REGULATORY_CHAN_RADAR |
 				    REGULATORY_CHAN_NO_IR |
 				    REGULATORY_CHAN_INDOOR_ONLY)) {
@@ -12319,44 +13076,62 @@ qwz_init_channels(struct qwz_softc *sc, struct cur_regulatory_info *reg_info, ui
 	}
 }
 
-/* CC (f2u): closes every channel whose bit is clear in `seen`. Returns how many were open. */
-static int
-qwz_close_unnamed_channels(struct qwz_softc *sc, const uint8_t *seen)
+/*
+ * Populate a conservative channel list if no regulatory information
+ * could be processed yet.  Channels configured by an earlier event are
+ * kept as they are.
+ */
+void
+qwz_init_channels_world(struct qwz_softc *sc)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
-	int i, closed = 0;
+	struct ieee80211_channel *chan;
+	uint32_t supported_bands = 0;
+	int i;
+
+	/* Same world fallback channels as ath11k reg.c. */
+	static const uint8_t channels_2ghz[] = {
+		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+	};
+	static const uint8_t channels_5ghz[] = {
+		36, 40, 44, 48, 52, 56, 60, 64,
+		149, 153, 157, 161, 165
+	};
 
 	for (i = 0; i <= IEEE80211_CHAN_MAX; i++) {
-		if (seen[i / 8] & (1U << (i % 8)))
-			continue;
-		if (ic->ic_channels[i].ic_flags != 0 || ic->ic_channels[i].ic_freq != 0)
-			closed++;
-		ic->ic_channels[i].ic_freq = 0;
-		ic->ic_channels[i].ic_flags = 0;
+		if (ic->ic_channels[i].ic_flags != 0)
+			return;
 	}
-	return closed;
-}
 
-static void
-qwz_reg_country_event(struct qwz_softc *sc, const struct cur_regulatory_info *info)
-{
-	sc->reg_country_status = info->status_code;
-	if (info->status_code == REG_SET_CC_STATUS_PASS) {
-		memcpy(sc->reg_country, info->alpha2, 2);
-		sc->reg_country[2] = 0;
-		++sc->reg_country_updates;
+	for (i = 0; i < sc->num_radios; i++)
+		supported_bands |= sc->pdevs[i].cap.supported_bands;
+
+	if (!(supported_bands & (WMI_HOST_WLAN_2G_CAP | WMI_HOST_WLAN_5G_CAP)))
+		supported_bands = WMI_HOST_WLAN_2G_CAP | WMI_HOST_WLAN_5G_CAP;
+
+	if (supported_bands & WMI_HOST_WLAN_2G_CAP) {
+		for (i = 0; i < nitems(channels_2ghz); i++) {
+			chan = &ic->ic_channels[channels_2ghz[i]];
+			chan->ic_freq = ieee80211_ieee2mhz(channels_2ghz[i],
+			    IEEE80211_CHAN_2GHZ);
+			chan->ic_flags = IEEE80211_CHAN_CCK |
+			    IEEE80211_CHAN_OFDM |
+			    IEEE80211_CHAN_DYN |
+			    IEEE80211_CHAN_2GHZ |
+			    IEEE80211_CHAN_HT;
+		}
 	}
-	if (sc->reg_country_pending &&
-	    (info->status_code != REG_SET_CC_STATUS_PASS ||
-	    memcmp(info->alpha2, sc->reg_country_requested, 2) == 0)) {
-		sc->reg_country_pending = 0;
-		if (info->status_code != REG_SET_CC_STATUS_PASS)
-			sc->reg_country_request_error = EIO;
-		wakeup(&sc->reg_country_pending);
+
+	if (supported_bands & WMI_HOST_WLAN_5G_CAP) {
+		for (i = 0; i < nitems(channels_5ghz); i++) {
+			chan = &ic->ic_channels[channels_5ghz[i]];
+			chan->ic_freq = ieee80211_ieee2mhz(channels_5ghz[i],
+			    IEEE80211_CHAN_5GHZ);
+			chan->ic_flags = IEEE80211_CHAN_A |
+			    IEEE80211_CHAN_HT |
+			    IEEE80211_CHAN_PASSIVE;
+		}
 	}
-	qwz_compat_publish_country(sc->reg_country_requested, sc->reg_country,
-	    sc->reg_country_pending, sc->reg_country_request_error, sc->reg_country_status,
-	    sc->sc_ic.ic_channels[149].ic_flags, sc->sc_ic.ic_channels[149].ic_freq);
 }
 
 int
@@ -12369,7 +13144,7 @@ qwz_reg_chan_list_event(struct qwz_softc *sc, struct mbuf *m,
 	struct ieee80211_regdomain *regd = NULL;
 	bool intersect = false;
 	int pdev_idx, i, j;
-	struct ath12k *ar;
+	struct ath11k *ar;
 #endif
 
 	reg_info = malloc(sizeof(*reg_info), M_DEVBUF, M_NOWAIT | M_ZERO);
@@ -12383,20 +13158,9 @@ qwz_reg_chan_list_event(struct qwz_softc *sc, struct mbuf *m,
 	else
 		ret = qwz_pull_reg_chan_list_ext_update_ev(sc, m, reg_info);
 
-	if (ret == ENODATA) {
-		/* A status-only response acknowledges country, without replacing
-		 * the current channel permissions with an empty/world table. */
-		if (!sc->reg_country_rules_valid)
-			qwz_init_channels_world(sc);
-		qwz_reg_country_event(sc, reg_info);
-		ret = 0;
-		goto mem_free;
-	}
 	if (ret) {
 		printf("%s: failed to extract regulatory info from "
 		    "received event\n", sc->sc_dev.dv_xname);
-		if (!sc->reg_country_rules_valid)
-			qwz_init_channels_world(sc);
 		goto fallback;
 	}
 
@@ -12409,38 +13173,10 @@ qwz_reg_chan_list_event(struct qwz_softc *sc, struct mbuf *m,
 		 */
 		printf("%s: Failed to set the requested Country "
 		    "regulatory setting\n", __func__);
-		if (!sc->reg_country_rules_valid)
-			qwz_init_channels_world(sc);
-		qwz_reg_country_event(sc, reg_info);
 		goto mem_free;
 	}
 
-	{
-		/*
-		 * CC (f2u): the table may hold another country's rules: the firmware starts in its world domain and the itlwm_cc request follows, at every
-		 * firmware start. A channel the new rules do not name is closed, it never stays open from the previous table.
-		 */
-		uint8_t seen[(IEEE80211_CHAN_MAX + 8) / 8];
-		const int other = sc->reg_chan_cc[0] != 0 && memcmp(sc->reg_chan_cc, reg_info->alpha2, 2) != 0;
-		int closed = 0;
-
-		memset(seen, 0, sizeof(seen));
-		qwz_init_channels(sc, reg_info, seen);
-		if (other) {
-			closed = qwz_close_unnamed_channels(sc, seen);
-			qwz_log("qwz: regulatory: the channel table follows %.2s now (it held %.2s); %d channels the new rules do not name were closed\n",
-			    (const char *)reg_info->alpha2, sc->reg_chan_cc, closed);
-		}
-		memcpy(sc->reg_chan_cc, reg_info->alpha2, 2);
-		sc->reg_chan_cc[2] = 0;
-	}
-	sc->reg_country_rules_valid = 1;
-	qwz_reg_country_event(sc, reg_info);
-	/* M0 (C29): what the firmware's regulatory event carried (6 GHz rule counts show whether it reports 6 GHz at all) */
-	qwz_log("qwz: dossier: regulatory: cc %.2s dfs %u rules 2g %u 5g %u 6g ap %u client %u ext %d status %d\n",
-	    (const char *)reg_info->alpha2, reg_info->dfs_region, reg_info->num_2ghz_reg_rules, reg_info->num_5ghz_reg_rules,
-	    reg_info->num_6ghz_rules_ap[0], reg_info->num_6ghz_rules_client[0][0], reg_info->is_ext_reg_event ? 1 : 0,
-	    (int)reg_info->status_code);
+	qwz_init_channels(sc, reg_info);
 #if 0
 	pdev_idx = reg_info->phy_id;
 
@@ -12448,7 +13184,7 @@ qwz_reg_chan_list_event(struct qwz_softc *sc, struct mbuf *m,
 	 * it is already available
 	 */
 	spin_lock(&ab->base_lock);
-	if (test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags) &&
+	if (test_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags) &&
 	    ab->default_regd[pdev_idx]) {
 		spin_unlock(&ab->base_lock);
 		goto mem_free;
@@ -12480,14 +13216,14 @@ qwz_reg_chan_list_event(struct qwz_softc *sc, struct mbuf *m,
 	 * and the regd coming from this event has a valid country info.
 	 */
 	if (ab->default_regd[pdev_idx] &&
-	    !ath12k_reg_is_world_alpha((char *)
+	    !ath11k_reg_is_world_alpha((char *)
 		ab->default_regd[pdev_idx]->alpha2) &&
-	    !ath12k_reg_is_world_alpha((char *)reg_info->alpha2))
+	    !ath11k_reg_is_world_alpha((char *)reg_info->alpha2))
 		intersect = true;
 
-	regd = ath12k_reg_build_regd(ab, reg_info, intersect);
+	regd = ath11k_reg_build_regd(ab, reg_info, intersect);
 	if (!regd) {
-		ath12k_warn(ab, "failed to build regd from reg_info\n");
+		ath11k_warn(ab, "failed to build regd from reg_info\n");
 		goto fallback;
 	}
 
@@ -12524,6 +13260,7 @@ fallback:
 	 * reverted at the fw and the old SCAN_CHAN_LIST cmd needs to be sent.
 	 */
 	/* TODO: This is rare, but still should also be handled */
+	qwz_init_channels_world(sc);
 mem_free:
 	if (reg_info) {
 		free(reg_info->reg_rules_2ghz_ptr, M_DEVBUF,
@@ -12590,16 +13327,16 @@ qwz_wmi_event_scan_type_str(enum wmi_scan_event_type type,
 }
 
 const char *
-qwz_scan_state_str(enum ath12k_scan_state state)
+qwz_scan_state_str(enum ath11k_scan_state state)
 {
 	switch (state) {
-	case ATH12K_SCAN_IDLE:
+	case ATH11K_SCAN_IDLE:
 		return "idle";
-	case ATH12K_SCAN_STARTING:
+	case ATH11K_SCAN_STARTING:
 		return "starting";
-	case ATH12K_SCAN_RUNNING:
+	case ATH11K_SCAN_RUNNING:
 		return "running";
-	case ATH12K_SCAN_ABORTING:
+	case ATH11K_SCAN_ABORTING:
 		return "aborting";
 	}
 
@@ -12619,7 +13356,7 @@ qwz_pull_scan_ev(struct qwz_softc *sc, struct mbuf *m,
 		return EINVAL;
 	}
 
-	ev = (const struct wmi_scan_event *)(tb[WMI_TAG_SCAN_EVENT]);
+	ev = tb[WMI_TAG_SCAN_EVENT];
 	if (!ev) {
 		DPRINTF("%s: failed to fetch scan ev\n", __func__);
 		free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
@@ -12645,16 +13382,15 @@ qwz_wmi_event_scan_started(struct qwz_softc *sc)
 	lockdep_assert_held(&ar->data_lock);
 #endif
 	switch (sc->scan.state) {
-	case ATH12K_SCAN_IDLE:
-	case ATH12K_SCAN_RUNNING:
+	case ATH11K_SCAN_IDLE:
+	case ATH11K_SCAN_RUNNING:
+	case ATH11K_SCAN_ABORTING:
 		printf("%s: received scan started event in an invalid "
 		"scan state: %s (%d)\n", sc->sc_dev.dv_xname,
 		qwz_scan_state_str(sc->scan.state), sc->scan.state);
 		break;
-	case ATH12K_SCAN_ABORTING:
-		break;
-	case ATH12K_SCAN_STARTING:
-		sc->scan.state = ATH12K_SCAN_RUNNING;
+	case ATH11K_SCAN_STARTING:
+		sc->scan.state = ATH11K_SCAN_RUNNING;
 #if 0
 		if (ar->scan.is_roc)
 			ieee80211_ready_on_channel(ar->hw);
@@ -12671,8 +13407,8 @@ qwz_wmi_event_scan_completed(struct qwz_softc *sc)
 	lockdep_assert_held(&ar->data_lock);
 #endif
 	switch (sc->scan.state) {
-	case ATH12K_SCAN_IDLE:
-	case ATH12K_SCAN_STARTING:
+	case ATH11K_SCAN_IDLE:
+	case ATH11K_SCAN_STARTING:
 		/* One suspected reason scan can be completed while starting is
 		 * if firmware fails to deliver all scan events to the host,
 		 * e.g. when transport pipe is full. This has been observed
@@ -12685,10 +13421,8 @@ qwz_wmi_event_scan_completed(struct qwz_softc *sc)
 		    "scan state: %s (%d)\n", sc->sc_dev.dv_xname,
 		    qwz_scan_state_str(sc->scan.state), sc->scan.state);
 		break;
-	case ATH12K_SCAN_RUNNING:
-	case ATH12K_SCAN_ABORTING:
-		if (QWZ_JOINLOG(1))
-			qwz_log("qwz: join: scan completed (state %d)\n", sc->scan.state);
+	case ATH11K_SCAN_RUNNING:
+	case ATH11K_SCAN_ABORTING:
 		qwz_mac_scan_finish(sc);
 		break;
 	}
@@ -12701,14 +13435,14 @@ qwz_wmi_event_scan_bss_chan(struct qwz_softc *sc)
 	lockdep_assert_held(&ar->data_lock);
 #endif
 	switch (sc->scan.state) {
-	case ATH12K_SCAN_IDLE:
-	case ATH12K_SCAN_STARTING:
+	case ATH11K_SCAN_IDLE:
+	case ATH11K_SCAN_STARTING:
 		printf("%s: received scan bss chan event in an invalid "
 		    "scan state: %s (%d)\n", sc->sc_dev.dv_xname,
 		    qwz_scan_state_str(sc->scan.state), sc->scan.state);
 		break;
-	case ATH12K_SCAN_RUNNING:
-	case ATH12K_SCAN_ABORTING:
+	case ATH11K_SCAN_RUNNING:
+	case ATH11K_SCAN_ABORTING:
 		sc->scan_channel = 0;
 		break;
 	}
@@ -12721,14 +13455,14 @@ qwz_wmi_event_scan_foreign_chan(struct qwz_softc *sc, uint32_t freq)
 	lockdep_assert_held(&ar->data_lock);
 #endif
 	switch (sc->scan.state) {
-	case ATH12K_SCAN_IDLE:
-	case ATH12K_SCAN_STARTING:
+	case ATH11K_SCAN_IDLE:
+	case ATH11K_SCAN_STARTING:
 		printf("%s: received scan foreign chan event in an invalid "
 		    "scan state: %s (%d)\n", sc->sc_dev.dv_xname,
 		    qwz_scan_state_str(sc->scan.state), sc->scan.state);
 		break;
-	case ATH12K_SCAN_RUNNING:
-	case ATH12K_SCAN_ABORTING:
+	case ATH11K_SCAN_RUNNING:
+	case ATH11K_SCAN_ABORTING:
 		sc->scan_channel = ieee80211_mhz2ieee(freq, 0);
 #if 0
 		if (ar->scan.is_roc && ar->scan.roc_freq == freq)
@@ -12745,15 +13479,14 @@ qwz_wmi_event_scan_start_failed(struct qwz_softc *sc)
 	lockdep_assert_held(&ar->data_lock);
 #endif
 	switch (sc->scan.state) {
-	case ATH12K_SCAN_IDLE:
-	case ATH12K_SCAN_RUNNING:
+	case ATH11K_SCAN_IDLE:
+	case ATH11K_SCAN_RUNNING:
+	case ATH11K_SCAN_ABORTING:
 		printf("%s: received scan start failed event in an invalid "
 		    "scan state: %s (%d)\n", sc->sc_dev.dv_xname,
 		    qwz_scan_state_str(sc->scan.state), sc->scan.state);
 		break;
-	case ATH12K_SCAN_STARTING:
-	case ATH12K_SCAN_ABORTING:
-		wakeup(&sc->scan.state);
+	case ATH11K_SCAN_STARTING:
 		qwz_mac_scan_finish(sc);
 		break;
 	}
@@ -12764,7 +13497,6 @@ void
 qwz_scan_event(struct qwz_softc *sc, struct mbuf *m)
 {
 	struct wmi_scan_event scan_ev = { 0 };
-	struct qwz_vif *arvif = &sc->sc_vif;
 
 	if (qwz_pull_scan_ev(sc, m, &scan_ev) != 0) {
 		printf("%s: failed to extract scan event",
@@ -12774,31 +13506,13 @@ qwz_scan_event(struct qwz_softc *sc, struct mbuf *m)
 #ifdef notyet
 	rcu_read_lock();
 #endif
-	if ((sc->mon_dwell_scan_id != 0 && scan_ev.scan_id == sc->mon_dwell_scan_id) || scan_ev.scan_req_id == QWZ_MON_DWELL_REQ_ID) {
-		/* F2e: a dwell visit's events never touch the station's scan state machine */
-		if (scan_ev.scan_id == sc->mon_dwell_scan_id && scan_ev.scan_req_id == QWZ_MON_DWELL_REQ_ID &&
-		    scan_ev.vdev_id == sc->sc_vif.vdev_id)
-			qwz_mon_dwell_event(sc, scan_ev.event_type, scan_ev.channel_freq, scan_ev.reason);
-		return;
-	}
-	if (arvif->vdev_id != scan_ev.vdev_id &&
-	    !(sc->sc_awdltest_vdev_on &&
-	    scan_ev.vdev_id == sc->sc_awdltest_vdev_id)) {
-		printf("%s: received scan event for unknown vdev\n",
-		    sc->sc_dev.dv_xname);
-#if 0
-		rcu_read_unlock();
-#endif
-		return;
-	}
 #if 0
 	spin_lock_bh(&ar->data_lock);
 #endif
 	DNPRINTF(QWZ_D_WMI,
 	    "%s: event scan %s type %d reason %d freq %d req_id %d scan_id %d "
 	    "vdev_id %d state %s (%d)\n", __func__,
-	    qwz_wmi_event_scan_type_str((enum wmi_scan_event_type)scan_ev.event_type,
-	    (enum wmi_scan_completion_reason)scan_ev.reason),
+	    qwz_wmi_event_scan_type_str(scan_ev.event_type, scan_ev.reason),
 	    scan_ev.event_type, scan_ev.reason, scan_ev.channel_freq,
 	    scan_ev.scan_req_id, scan_ev.scan_id, scan_ev.vdev_id,
 	    qwz_scan_state_str(sc->scan.state), sc->scan.state);
@@ -12850,7 +13564,7 @@ qwz_pull_chan_info_ev(struct qwz_softc *sc, uint8_t *evt_buf, uint32_t len,
 		return EINVAL;
 	}
 
-	ev = (const struct wmi_chan_info_event *)(tb[WMI_TAG_CHAN_INFO_EVENT]);
+	ev = tb[WMI_TAG_CHAN_INFO_EVENT];
 	if (!ev) {
 		printf("%s: failed to fetch chan info ev\n",
 		    sc->sc_dev.dv_xname);
@@ -12858,18 +13572,18 @@ qwz_pull_chan_info_ev(struct qwz_softc *sc, uint8_t *evt_buf, uint32_t len,
 		return EPROTO;
 	}
 
-	ch_info_ev->err_code = le32toh(ev->err_code);
-	ch_info_ev->freq = le32toh(ev->freq);
-	ch_info_ev->cmd_flags = le32toh(ev->cmd_flags);
-	ch_info_ev->noise_floor = le32toh(ev->noise_floor);
-	ch_info_ev->rx_clear_count = le32toh(ev->rx_clear_count);
-	ch_info_ev->cycle_count = le32toh(ev->cycle_count);
-	ch_info_ev->chan_tx_pwr_range = le32toh(ev->chan_tx_pwr_range);
-	ch_info_ev->chan_tx_pwr_tp = le32toh(ev->chan_tx_pwr_tp);
-	ch_info_ev->rx_frame_count = le32toh(ev->rx_frame_count);
-	ch_info_ev->tx_frame_cnt = le32toh(ev->tx_frame_cnt);
-	ch_info_ev->mac_clk_mhz = le32toh(ev->mac_clk_mhz);
-	ch_info_ev->vdev_id = le32toh(ev->vdev_id);
+	ch_info_ev->err_code = ev->err_code;
+	ch_info_ev->freq = ev->freq;
+	ch_info_ev->cmd_flags = ev->cmd_flags;
+	ch_info_ev->noise_floor = ev->noise_floor;
+	ch_info_ev->rx_clear_count = ev->rx_clear_count;
+	ch_info_ev->cycle_count = ev->cycle_count;
+	ch_info_ev->chan_tx_pwr_range = ev->chan_tx_pwr_range;
+	ch_info_ev->chan_tx_pwr_tp = ev->chan_tx_pwr_tp;
+	ch_info_ev->rx_frame_count = ev->rx_frame_count;
+	ch_info_ev->tx_frame_cnt = ev->tx_frame_cnt;
+	ch_info_ev->mac_clk_mhz = ev->mac_clk_mhz;
+	ch_info_ev->vdev_id = ev->vdev_id;
 
 	free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
 	return 0;
@@ -12878,22 +13592,18 @@ qwz_pull_chan_info_ev(struct qwz_softc *sc, uint8_t *evt_buf, uint32_t len,
 void
 qwz_chan_info_event(struct qwz_softc *sc, struct mbuf *m)
 {
-	struct qwz_vif *arvif = &sc->sc_vif;
 	struct wmi_chan_info_event ch_info_ev = {0};
 	struct qwz_survey_info *survey;
 	int idx;
 	/* HW channel counters frequency value in hertz */
 	uint32_t cc_freq_hz = sc->cc_freq_hz;
 
-	if (qwz_pull_chan_info_ev(sc, mtod(m, uint8_t *), M_PKTLEN(m),
+	if (qwz_pull_chan_info_ev(sc, mtod(m, void *), M_PKTLEN(m),
 	    &ch_info_ev) != 0) {
 		printf("%s: failed to extract chan info event\n",
 		    sc->sc_dev.dv_xname);
 		return;
 	}
-	++sc->sc_signal_wmi_events;
-	sc->sc_signal_last_flags = ch_info_ev.cmd_flags;
-	sc->sc_signal_last_error = ch_info_ev.err_code;
 
 	DNPRINTF(QWZ_D_WMI, "%s: event chan info vdev_id %d err_code %d "
 	    "freq %d cmd_flags %d noise_floor %d rx_clear_count %d "
@@ -12909,34 +13619,16 @@ qwz_chan_info_event(struct qwz_softc *sc, struct mbuf *m)
 	}
 #ifdef notyet
 	rcu_read_lock();
-#endif
-	if (arvif->vdev_id != ch_info_ev.vdev_id) {
-		printf("%s: invalid vdev id in chan info ev %d\n",
-		   sc->sc_dev.dv_xname, ch_info_ev.vdev_id);
-#ifdef notyet
-		rcu_read_unlock();
-#endif
-		return;
-	}
-	// Passive observation of actual channel measurements, including the
-	// home-channel report on return from ROC while scan state is IDLE.
-	// No unsupported BSS-survey command is sent to obtain these records.
-	if (ch_info_ev.err_code == 0 && ch_info_ev.cmd_flags == WMI_CHAN_INFO_START_RESP)
-		qwz_signal_record(sc, ch_info_ev.freq, ch_info_ev.noise_floor,
-		    ch_info_ev.cycle_count, ch_info_ev.rx_clear_count);
-#ifdef notyet
 	spin_lock_bh(&ar->data_lock);
 #endif
 	switch (sc->scan.state) {
-	case ATH12K_SCAN_IDLE:
-	case ATH12K_SCAN_STARTING:
-		/* Native ROC reports are expected while the infrastructure scan
-		 * state is idle. Keep them from flooding the diagnostic ring. */
-		if (!sc->mon_coex && qwz_log_ratelimit(&sc->sc_log_evt, 4, 256))
-			qwz_log("qwz: chan info without infrastructure scan, ignoring\n");
+	case ATH11K_SCAN_IDLE:
+	case ATH11K_SCAN_STARTING:
+		printf("%s: received chan info event without a scan request, "
+		    "ignoring\n", sc->sc_dev.dv_xname);
 		goto exit;
-	case ATH12K_SCAN_RUNNING:
-	case ATH12K_SCAN_ABORTING:
+	case ATH11K_SCAN_RUNNING:
+	case ATH11K_SCAN_ABORTING:
 		break;
 	}
 
@@ -12957,10 +13649,8 @@ qwz_chan_info_event(struct qwz_softc *sc, struct mbuf *m)
 		survey = &sc->survey[idx];
 		memset(survey, 0, sizeof(*survey));
 		survey->noise = ch_info_ev.noise_floor;
-		if (cc_freq_hz) {
-			survey->time = ch_info_ev.cycle_count / cc_freq_hz;
-			survey->time_busy = ch_info_ev.rx_clear_count / cc_freq_hz;
-		}
+		survey->time = ch_info_ev.cycle_count / cc_freq_hz;
+		survey->time_busy = ch_info_ev.rx_clear_count / cc_freq_hz;
 	}
 exit:
 #ifdef notyet
@@ -12975,15 +13665,15 @@ int
 qwz_wmi_tlv_mgmt_rx_parse(struct qwz_softc *sc, uint16_t tag, uint16_t len,
     const void *ptr, void *data)
 {
-	struct wmi_tlv_mgmt_rx_parse *parse = (struct wmi_tlv_mgmt_rx_parse *)(data);
+	struct wmi_tlv_mgmt_rx_parse *parse = data;
 
 	switch (tag) {
 	case WMI_TAG_MGMT_RX_HDR:
-		parse->fixed = (const struct wmi_mgmt_rx_hdr *)(ptr);
+		parse->fixed = ptr;
 		break;
 	case WMI_TAG_ARRAY_BYTE:
 		if (!parse->frame_buf_done) {
-			parse->frame_buf = (const uint8_t *)(ptr);
+			parse->frame_buf = ptr;
 			parse->frame_buf_done = 1;
 		}
 		break;
@@ -13023,7 +13713,7 @@ qwz_pull_mgmt_rx_params_tlv(struct qwz_softc *sc, struct mbuf *m,
 	hdr->channel = le32toh(ev->channel);
 	hdr->snr = le32toh(ev->snr);
 	hdr->rate = le32toh(ev->rate);
-	hdr->phy_mode = (enum wmi_phy_mode)(le32toh(ev->phy_mode));
+	hdr->phy_mode = le32toh(ev->phy_mode);
 	hdr->buf_len = le32toh(ev->buf_len);
 	hdr->status = le32toh(ev->status);
 	hdr->flags = le32toh(ev->flags);
@@ -13056,7 +13746,7 @@ qwz_pull_mgmt_rx_params_tlv(struct qwz_softc *sc, struct mbuf *m,
 	m_adj(m, hdrlen);
 
 #if 0 /* Not needed on OpenBSD? */
-	ath12k_ce_byte_swap(skb->data, hdr->buf_len);
+	ath11k_ce_byte_swap(skb->data, hdr->buf_len);
 #endif
 	return 0;
 }
@@ -13071,8 +13761,6 @@ qwz_mgmt_rx_event(struct qwz_softc *sc, struct mbuf *m)
 	struct ieee80211_frame *wh;
 	struct ieee80211_node *ni;
 
-	if (sc->mon_active)	/* K2c (C4): every WMI management-RX event seen while the capture cell runs, counted before any filtering (evidence only) */
-		sc->mon_stats.wmi_mgmt_rx_events++;
 	if (qwz_pull_mgmt_rx_params_tlv(sc, m, &rx_ev) != 0) {
 		printf("%s: failed to extract mgmt rx event\n",
 		    sc->sc_dev.dv_xname);
@@ -13094,7 +13782,7 @@ qwz_mgmt_rx_event(struct qwz_softc *sc, struct mbuf *m)
 		goto exit;
 	}
 
-	if ((test_bit(ATH12K_CAC_RUNNING, sc->sc_flags)) ||
+	if ((test_bit(ATH11K_CAC_RUNNING, sc->sc_flags)) ||
 	    (rx_ev.status & (WMI_RX_STATUS_ERR_DECRYPT |
 	    WMI_RX_STATUS_ERR_KEY_CACHE_MISS | WMI_RX_STATUS_ERR_CRC))) {
 		m_freem(m);
@@ -13108,82 +13796,34 @@ qwz_mgmt_rx_event(struct qwz_softc *sc, struct mbuf *m)
 	}
 
 	rxi.rxi_chan = rx_ev.channel;
-	rxi.rxi_rssi = rx_ev.snr + ATH12K_DEFAULT_NOISE_FLOOR;
+	rxi.rxi_rssi = rx_ev.snr + ATH11K_DEFAULT_NOISE_FLOOR;
 #if 0
-	status->rate_idx = ath12k_mac_bitrate_to_idx(sband, rx_ev.rate / 100);
+	status->rate_idx = ath11k_mac_bitrate_to_idx(sband, rx_ev.rate / 100);
 #endif
 
-	/*
-	 * K5 (L1-C6): beside the station (mon_coex) the capture below is selective. The station's claim is tested FIRST: its frames take the normal path
-	 * (the jump over the capture block below); the cell's go to the capture. A native scan also admits foreign beacons and probe responses through the
-	 * normal scanner. Outside a scan, other management frames remain filtered. Frames shorter than a header are dropped. mon_coex is 0 for every K4 cell.
-	 */
-	if (sc->mon_active && sc->mon_coex) {
-		if (M_LEN(m) >= 24 && qwz_mon_is_station_frame(sc, mtod(m, const uint8_t *), (size_t)M_LEN(m))) {
-			sc->mon_stats.coex_st_mgmt++;
-			goto k5_coex_station_mgmt;
-		}
-		if (M_LEN(m) >= 24 && qwz_mon_claims_mgmt(sc, mtod(m, const uint8_t *), (size_t)M_LEN(m), rx_ev.chan_freq)) {
-			sc->mon_stats.coex_cell_mgmt++;
-			qwz_mon_capture_mgmt_mbuf(sc, m, rxi.rxi_rssi, rx_ev.rate);
-			m_freem(m);
-			goto exit;
-		}
-		if (qwz_mon_is_scan_frame(sc, mtod(m, const uint8_t *), (size_t)M_LEN(m))) {
-			if (sc->mon_stats.coex_scan_mgmt++ == 0)
-				sc->mon_stats.coex_scan_rssi_min = sc->mon_stats.coex_scan_rssi_max = rxi.rxi_rssi;
-			else {
-				sc->mon_stats.coex_scan_rssi_min = MIN(sc->mon_stats.coex_scan_rssi_min, rxi.rxi_rssi);
-				sc->mon_stats.coex_scan_rssi_max = MAX(sc->mon_stats.coex_scan_rssi_max, rxi.rxi_rssi);
-			}
-			goto k5_coex_station_mgmt;
-		}
-		sc->mon_stats.coex_drop++;
-		m_freem(m);
-		goto exit;
-	}
-	/* Monitor-mode capture (qwz_mon.c): the interface is down, keep the frame. */
-	if (sc->mon_active) {
-		qwz_mon_capture_mgmt_mbuf(sc, m, rxi.rxi_rssi, rx_ev.rate);
-		m_freem(m);
-		goto exit;
-	}
-k5_coex_station_mgmt:	/* K5 (L1-C6) */
-
 	wh = mtod(m, struct ieee80211_frame *);
-	/* Passive: smoothed BSS RSSI and the AWDL probe; the frame goes on unchanged. */
-	qwz_rx_observe_mgmt(sc, m, rxi.rxi_rssi, rx_ev.chan_freq, rx_ev.channel,
-	    rx_ev.rate);
-	{
-		uint8_t st = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
-
-		if (st != IEEE80211_FC0_SUBTYPE_BEACON &&
-		    st != IEEE80211_FC0_SUBTYPE_PROBE_RESP &&
-		    st != IEEE80211_FC0_SUBTYPE_PROBE_REQ &&
-		    st != IEEE80211_FC0_SUBTYPE_ACTION && QWZ_JOINLOG(2))
-			qwz_log("qwz: join: mgmt rx subtype 0x%02x from %s, ic state %d\n",
-			    st, ether_sprintf(wh->i_addr2), ic->ic_state);
-	}
 	ni = ieee80211_find_rxnode(ic, wh);
-#if 0
+
 	/* In case of PMF, FW delivers decrypted frames with Protected Bit set.
 	 * Don't clear that. Also, FW delivers broadcast management frames
 	 * (ex: group privacy action frames in mesh) as encrypted payload.
 	 */
-	if (ieee80211_has_protected(hdr->frame_control) &&
-	    !is_multicast_ether_addr(ieee80211_get_DA(hdr))) {
-		status->flag |= RX_FLAG_DECRYPTED;
-
+	if ((wh->i_fc[1] & IEEE80211_FC1_PROTECTED) &&
+	    !IEEE80211_IS_MULTICAST(wh->i_addr1)) {
+		rxi.rxi_flags |= IEEE80211_RXI_HWDEC;
+#if 0
 		if (!ieee80211_is_robust_mgmt_frame(skb)) {
 			status->flag |= RX_FLAG_IV_STRIPPED |
 					RX_FLAG_MMIC_STRIPPED;
 			hdr->frame_control = __cpu_to_le16(fc &
 					     ~IEEE80211_FCTL_PROTECTED);
 		}
+#endif
 	}
 
+#if 0
 	if (ieee80211_is_beacon(hdr->frame_control))
-		ath12k_mac_handle_beacon(ar, skb);
+		ath11k_mac_handle_beacon(ar, skb);
 #endif
 
 	DNPRINTF(QWZ_D_MGMT,
@@ -13201,9 +13841,8 @@ k5_coex_station_mgmt:	/* K5 (L1-C6) */
 		uint16_t chan_flags;
 		uint32_t freq;
 
-		tap->wr_ihdr.it_present = htole32(QWZ_RX_RADIOTAP_PRESENT);
 		tap->wr_flags = 0;
-		freq = rx_ev.chan_freq;
+		freq = le32toh(rx_ev.chan_freq);
 		tap->wr_chan_freq = htole16(freq);
 		chan_flags = ic->ic_channels[rx_ev.channel & 0xff].ic_flags;
 		if (ic->ic_curmode != IEEE80211_MODE_11N &&
@@ -13220,28 +13859,6 @@ k5_coex_station_mgmt:	/* K5 (L1-C6) */
 		    m, BPF_DIRECTION_IN);
 	}
 #endif
-	/*
-	 * macOS (WPA3/PMF), as ath12k_mgmt_rx_event: with management frame protection the firmware delivers a
-	 * unicast protected frame already decrypted, with the Protected bit still set. A robust frame
-	 * (deauthentication, disassociation, action) keeps its CCMP header and MIC: the stack checks the packet
-	 * number and strips the header (ieee80211_input_hwdecrypt); the MIC is dropped here. Any other protected
-	 * frame arrives without either.
-	 */
-	wh = mtod(m, struct ieee80211_frame *);
-	if ((wh->i_fc[1] & IEEE80211_FC1_PROTECTED) && !IEEE80211_IS_MULTICAST(wh->i_addr1)) {
-		const uint8_t st = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
-		static unsigned int pmfRx;
-
-		if (qwz_log_ratelimit(&pmfRx, 24, 64))
-			qwz_log("qwz: pmf: rx protected unicast management frame subtype 0x%02x, %d bytes\n", st, M_PKTLEN(m));
-		rxi.rxi_flags |= IEEE80211_RXI_HWDEC;
-		if (st == IEEE80211_FC0_SUBTYPE_DEAUTH || st == IEEE80211_FC0_SUBTYPE_DISASSOC ||
-		    st == IEEE80211_FC0_SUBTYPE_ACTION) {
-			if (M_PKTLEN(m) > (int)(sizeof(*wh) + IEEE80211_CCMP_HDRLEN + IEEE80211_CCMP_MICLEN))
-				m_adj(m, -IEEE80211_CCMP_MICLEN);
-		} else
-			wh->i_fc[1] &= ~IEEE80211_FC1_PROTECTED;
-	}
 	ieee80211_input(ifp, m, ni, &rxi);
 	ieee80211_release_node(ic, ni);
 exit:
@@ -13268,7 +13885,7 @@ qwz_pull_mgmt_tx_compl_param_tlv(struct qwz_softc *sc, struct mbuf *m,
 		return ENOMEM;
 	}
 
-	ev = (const struct wmi_mgmt_tx_compl_event *)(tb[WMI_TAG_MGMT_TX_COMPL_EVENT]);
+	ev = tb[WMI_TAG_MGMT_TX_COMPL_EVENT];
 	if (!ev) {
 		printf("%s: failed to fetch mgmt tx compl ev\n",
 		    sc->sc_dev.dv_xname);
@@ -13280,11 +13897,6 @@ qwz_pull_mgmt_tx_compl_param_tlv(struct qwz_softc *sc, struct mbuf *m,
 	param->desc_id = ev->desc_id;
 	param->status = ev->status;
 	param->ack_rssi = ev->ack_rssi;
-#ifdef __APPLE__
-	if (sc->sc_awdltest_txmask != 0 || (ev->desc_id >= QWZ_AWDL_DESC_BASE && ev->desc_id < QWZ_AWDL_DESC_BASE + QWZ_AWDL_POOL))	/* M2a (WP3, I1): the TLV length (the port reads 20 bytes) and the dwords beyond them, while an AWDL frame is in flight: one of the M0 lane's (txmask), or, since fix1 (wmi-2, logging L5), a lane M pool slot (desc 0x40 + slot, which txmask never has) */
-		qwz_awdlx_cmpl_tlv(FIELD_GET(WMI_TLV_LEN, ((const struct wmi_tlv *)((const uint8_t *)ev - sizeof(struct wmi_tlv)))->header),
-		    (const uint8_t *)ev);
-#endif
 
 	free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
 	return 0;
@@ -13299,15 +13911,6 @@ qwz_wmi_process_mgmt_tx_comp(struct qwz_softc *sc,
 	struct ifnet *ifp = &ic->ic_if;
 	struct qwz_tx_data *tx_data;
 
-#ifdef __APPLE__
-	if (tx_compl_param->desc_id >= QWZ_AWDL_DESC_BASE &&
-	    tx_compl_param->desc_id < QWZ_AWDL_DESC_BASE + QWZ_AWDL_POOL) {
-		qwz_awdl_slot_complete(sc, tx_compl_param);	/* WP4 (M2a): a lane M pool slot, desc_id 0x40 + slot: no BSS node, no txmgmt slot, before the bound check below */
-		return;
-	}
-#endif
-	if (qwz_mon_tx_compl(sc, tx_compl_param))	/* monitor-mode transmit (qwz_mon.c) */
-		return;
 	if (tx_compl_param->desc_id >= nitems(arvif->txmgmt.data)) {
 		printf("%s: received mgmt tx compl for invalid buf_id: %d\n",
 		    sc->sc_dev.dv_xname, tx_compl_param->desc_id);
@@ -13321,51 +13924,6 @@ qwz_wmi_process_mgmt_tx_comp(struct qwz_softc *sc,
 		return;
 	}
 
-#ifdef __APPLE__
-	if (sc->sc_awdltest_txmask & (1U << tx_compl_param->desc_id)) {
-		/* A debug.qwz.awdltest=5 frame: submit-to-completion time and status. */
-		uint64_t lat = getnsecuptime() -
-		    sc->sc_awdltest_txns[tx_compl_param->desc_id];
-
-		sc->sc_awdltest_txmask &= ~(1U << tx_compl_param->desc_id);
-		qwz_awdlx_cmpl((int)tx_compl_param->desc_id, tx_compl_param->status, (int32_t)tx_compl_param->ack_rssi);	/* M2a (WP3, I1) */
-		if (tx_compl_param->status == 0)
-			sc->sc_awdltest_txok++;
-		else {
-			sc->sc_awdltest_txfail++;
-			sc->sc_awdltest_txlast = tx_compl_param->status;
-		}
-		/* M2a WP5 (awdlclk 8): the action frames (PSF, MIF) that went out feed the mean awdlTxSend adds to phy_tx_time */
-		if (tx_compl_param->status == 0 && mtod(tx_data->m, uint8_t *)[0] == 0xd0)
-			qwz_awdl_lat_note(lat);
-		sc->sc_awdltest_txlat_sum += lat;
-		if (lat < sc->sc_awdltest_txlat_min)
-			sc->sc_awdltest_txlat_min = lat;
-		if (lat > sc->sc_awdltest_txlat_max)
-			sc->sc_awdltest_txlat_max = lat;
-	}
-	if (sc->sc_awdl_pmask & (1U << tx_compl_param->desc_id)) {
-		/* M0 (C24): awdlprobe=1 sent an awdl0 data frame through this slot: its completion status is the answer */
-		sc->sc_awdl_pmask &= ~(1U << tx_compl_param->desc_id);
-		sc->sc_stat[tx_compl_param->status == 0 ? QWZ_STAT_PM_OK : QWZ_STAT_PM_FAIL]++;
-		if (qwz_log_ratelimit(&sc->sc_log_tx, 8, 256))
-			qwz_log("qwz: probe: data frame completion status %u\n", tx_compl_param->status);
-	}
-#endif
-	/*
-	 * JL (join lifecycle), debug.qwz.authfast (default 1): the station's authentication frame to the BSS it is joining came
-	 * back unacknowledged. The stack would wait out its 5 s management timer before trying again (two recorded joins took
-	 * 8 s because of it; the second frame was acknowledged within milliseconds). Read the frame here, before it is freed;
-	 * the timer is shortened below. Nothing is sent from this completion: the retry is the stack's own, in its own context,
-	 * and its count stays the stack's (ieee80211_watchdog gives up after three failures of the node).
-	 */
-	int auth_unacked = 0;
-	if (qwz_authfast && arvif == &sc->sc_vif && tx_compl_param->status != 0 && ic->ic_state == IEEE80211_S_AUTH &&
-	    ic->ic_opmode == IEEE80211_M_STA && ic->ic_bss != NULL && tx_data->m != NULL && M_LEN(tx_data->m) >= 24) {
-		const uint8_t *h = mtod(tx_data->m, const uint8_t *);
-
-		auth_unacked = (h[0] & 0xfc) == IEEE80211_FC0_SUBTYPE_AUTH && IEEE80211_ADDR_EQ(h + 4, ic->ic_bss->ni_macaddr);
-	}
 	bus_dmamap_unload(sc->sc_dmat, tx_data->map);
 	m_freem(tx_data->m);
 	tx_data->m = NULL;
@@ -13373,25 +13931,15 @@ qwz_wmi_process_mgmt_tx_comp(struct qwz_softc *sc,
 	ieee80211_release_node(ic, tx_data->ni);
 	tx_data->ni = NULL;
 
-	if (arvif->txmgmt.queued > 0)
+	if (arvif->txmgmt.queued > 0) {
 		arvif->txmgmt.queued--;
+		if (arvif->txmgmt.queued == 0)
+			wakeup(&arvif->txmgmt.queued);
+	}
 
 	if (tx_compl_param->status != 0)
 		ifp->if_oerrors++;
-	if ((ic->ic_state == IEEE80211_S_AUTH || ic->ic_state == IEEE80211_S_ASSOC) &&
-	    QWZ_JOINLOG(3))
-		qwz_log("qwz: join: mgmt tx compl desc %u status %u (ic state %d)\n",
-		    tx_compl_param->desc_id, tx_compl_param->status, ic->ic_state);
-	if (auth_unacked && ic->ic_state == IEEE80211_S_AUTH && ic->ic_mgt_timer > 1) {
-		qwz_log("qwz: join: the authentication frame was not acknowledged (status %u): the retry comes within a second, not after %d s\n",
-		    tx_compl_param->status, ic->ic_mgt_timer);
-		ic->ic_mgt_timer = 1;	/* JL: the next ieee80211_watchdog tick retries (ieee80211_node_join_bss), bounded there */
-		ifp->if_timer = 1;
-	}
 
-	/* The BSS ring keeps its 8 slots (QWZ_BSS_TXMGMT_SLOTS, see the top of this file): clear the full bit as the 8-slot ring did. */
-	if (arvif == &sc->sc_vif && arvif->txmgmt.queued >= QWZ_BSS_TXMGMT_SLOTS - 1)
-		return;
 	if (arvif->txmgmt.queued < nitems(arvif->txmgmt.data) - 1) {
 		sc->qfullmsk &= ~(1U << QWZ_MGMT_QUEUE_ID);
 		if (sc->qfullmsk == 0 && ifq_is_oactive(&ifp->if_snd)) {
@@ -13436,7 +13984,7 @@ qwz_pull_roam_ev(struct qwz_softc *sc, struct mbuf *m,
 		return ret;
 	}
 
-	ev = (const struct wmi_roam_event *)(tb[WMI_TAG_ROAM_EVENT]);
+	ev = tb[WMI_TAG_ROAM_EVENT];
 	if (!ev) {
 		printf("%s: failed to fetch roam ev\n",
 		    sc->sc_dev.dv_xname);
@@ -13459,9 +14007,6 @@ qwz_mac_handle_beacon_miss(struct qwz_softc *sc, uint32_t vdev_id)
 
 	if ((ic->ic_opmode != IEEE80211_M_STA) ||
 	    (ic->ic_state != IEEE80211_S_RUN))
-		return;
-	/* The awdltest vdev has no AP to lose; only the BSS vdev's misses count. */
-	if (vdev_id != sc->sc_vif.vdev_id)
 		return;
 
 	if (ic->ic_mgt_timer == 0) {
@@ -13495,11 +14040,6 @@ qwz_roam_event(struct qwz_softc *sc, struct mbuf *m)
 	DNPRINTF(QWZ_D_WMI, "%s: event roam vdev %u reason 0x%08x rssi %d\n",
 	    __func__, roam_ev.vdev_id, roam_ev.reason, roam_ev.rssi);
 
-	/* M0 (C27): every roam event, before the early return below: beacon loss for the wrong vdev would otherwise leave no trace */
-	if (qwz_log_ratelimit(&sc->sc_log_evt, 16, 32))
-		qwz_log("qwz: evt: roam vdev %u reason 0x%x rssi %d (infra vdev %u)\n", roam_ev.vdev_id, roam_ev.reason, (int)roam_ev.rssi,
-		    sc->sc_vif.vdev_id);
-
 	if (roam_ev.reason >= WMI_ROAM_REASON_MAX)
 		return;
 
@@ -13531,7 +14071,7 @@ qwz_pull_vdev_install_key_compl_ev(struct qwz_softc *sc, struct mbuf *m,
 		return ret;
 	}
 
-	ev = (const struct wmi_vdev_install_key_compl_event *)(tb[WMI_TAG_VDEV_INSTALL_KEY_COMPLETE_EVENT]);
+	ev = tb[WMI_TAG_VDEV_INSTALL_KEY_COMPLETE_EVENT];
 	if (!ev) {
 		printf("%s: failed to fetch vdev install key compl ev\n",
 		    sc->sc_dev.dv_xname);
@@ -13553,7 +14093,6 @@ void
 qwz_vdev_install_key_compl_event(struct qwz_softc *sc, struct mbuf *m)
 {
 	struct wmi_vdev_install_key_complete_arg install_key_compl = { 0 };
-	struct qwz_vif *arvif = &sc->sc_vif;
 
 	if (qwz_pull_vdev_install_key_compl_ev(sc, m,
 	    &install_key_compl) != 0) {
@@ -13567,12 +14106,6 @@ qwz_vdev_install_key_compl_event(struct qwz_softc *sc, struct mbuf *m)
 	    install_key_compl.key_flags,
 	    ether_sprintf((u_char *)install_key_compl.macaddr),
 	    install_key_compl.status);
-
-	if (arvif->vdev_id != install_key_compl.vdev_id) {
-		printf("%s: invalid vdev id in install key compl ev %d\n",
-		    sc->sc_dev.dv_xname, install_key_compl.vdev_id);
-		return;
-	}
 
 	sc->install_key_status = 0;
 
@@ -13589,275 +14122,50 @@ qwz_vdev_install_key_compl_event(struct qwz_softc *sc, struct mbuf *m)
 	wakeup(&sc->install_key_done);
 }
 
-/*
- * K1 W2a: record the payload of the WMI_PDEV_SET_HW_MODE response (status and
- * the vdev-to-mac mapping if the event carries it). A plain walk over the
- * TLVs with every length checked; it allocates nothing, prints nothing and
- * never fails: the caller goes on exactly as before.
- */
-static void
-qwz_hwmode_resp_note(struct qwz_softc *sc, struct mbuf *m)
+int
+qwz_reg_11d_new_cc_event(struct qwz_softc *sc, struct mbuf *m)
 {
-	const uint8_t *p, *end;
-	uint32_t len, k;
+	const struct wmi_11d_new_cc_ev *ev;
+	const void **tb;
+	int ret;
 
-	if (m == NULL)
-		return;
-	p = mtod(m, const uint8_t *);
-	len = M_LEN(m) > 0 ? (uint32_t)M_LEN(m) : 0;
-	end = p + len;
-	sc->hwm_resp_seen++;
-	sc->hwm_resp_len = len;
-	sc->hwm_resp_ntlv = 0;
-	sc->hwm_resp_have_ev = 0;
-	sc->hwm_resp_ev_tlen = 0;
-	sc->hwm_resp_w0 = sc->hwm_resp_w1 = sc->hwm_resp_w2 = sc->hwm_resp_w3 = 0;
-	sc->hwm_resp_nent = 0;
-	for (k = 0; k < nitems(sc->hwm_resp_raw); k++) {
-		uint32_t w = 0;
-
-		if (4 * (k + 1) <= len)
-			memcpy(&w, p + 4 * k, sizeof(w));
-		sc->hwm_resp_raw[k] = w;
+	tb = qwz_wmi_tlv_parse_alloc(sc, mtod(m, void *), M_PKTLEN(m));
+	if (tb == NULL) {
+		ret = ENOMEM;
+		printf("%s: failed to parse tlv: %d\n",
+		    sc->sc_dev.dv_xname, ret);
+		return ret;
 	}
-	while ((size_t)(end - p) >= sizeof(struct wmi_tlv)) {
-		uint32_t hdr, tlen, tag;
-		const uint8_t *body;
 
-		memcpy(&hdr, p, sizeof(hdr));
-		tag = FIELD_GET(WMI_TLV_TAG, hdr);
-		tlen = FIELD_GET(WMI_TLV_LEN, hdr);
-		body = p + sizeof(struct wmi_tlv);
-		if (tlen > (size_t)(end - body))
-			break;
-		sc->hwm_resp_ntlv++;
-		if (tag == WMI_TAG_PDEV_SET_HW_MODE_RESPONSE_EVENT && !sc->hwm_resp_have_ev) {
-			/* words are kept neutral (w0..w2): ath11k and ath12k sources disagree on the order; nothing acts on them */
-			sc->hwm_resp_ev_tlen = tlen;
-			if (tlen >= 4)
-				memcpy(&sc->hwm_resp_w0, body, 4);
-			if (tlen >= 8)
-				memcpy(&sc->hwm_resp_w1, body + 4, 4);
-			if (tlen >= 12)
-				memcpy(&sc->hwm_resp_w2, body + 8, 4);
-			if (tlen >= 16)
-				memcpy(&sc->hwm_resp_w3, body + 12, 4);
-			sc->hwm_resp_have_ev = 1;
-		} else if (tag == WMI_TAG_PDEV_SET_HW_MODE_RESPONSE_VDEV_MAC_ENTRY && tlen >= 8 &&
-		    sc->hwm_resp_nent < nitems(sc->hwm_resp_ent)) {
-			memcpy(&sc->hwm_resp_ent[sc->hwm_resp_nent].vdev_id, body, 4);
-			memcpy(&sc->hwm_resp_ent[sc->hwm_resp_nent].pdev_id, body + 4, 4);
-			sc->hwm_resp_nent++;
-		}
-		/* an array-of-struct TLV holds the entries; step into it, step over anything else */
-		if (tag == WMI_TAG_ARRAY_STRUCT)
-			p = body;
-		else
-			p = body + tlen;
+	ev = tb[WMI_TAG_11D_NEW_COUNTRY_EVENT];
+	if (!ev) {
+		printf("%s: failed to fetch 11d new cc ev\n",
+		    sc->sc_dev.dv_xname);
+		free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
+		return EPROTO;
 	}
+#if 0
+	spin_lock_bh(&ab->base_lock);
+#endif
+	memcpy(&sc->new_alpha2, &ev->new_alpha2, 2);
+	sc->new_alpha2[2] = '\0';
+#if 0
+	spin_unlock_bh(&ab->base_lock);
+#endif
+
+	DNPRINTF(QWZ_D_WMI, "event 11d new cc %c%c\n",
+	    sc->new_alpha2[0], sc->new_alpha2[1]);
+
+	free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
+
+	sc->state_11d = ATH11K_11D_IDLE;
+	sc->completed_11d_scan = 1;
+	wakeup(&sc->completed_11d_scan);
+
+	qwz_add_task(sc, systq, &sc->set_cc_task);
+
+	return 0;
 }
-
-/*
- * K2 (H1): the name of a hardware mode id, for log lines only.
- */
-static const char *
-qwz_hwm_idname(uint32_t id)
-{
-	switch (id) {
-	case 0: return "SINGLE";
-	case 1: return "DBS";
-	case 2: return "SBS_PASSIVE";
-	case 3: return "SBS";
-	case 4: return "DBS_SBS";
-	case 5: return "DBS_OR_SBS";
-	default: return "?";
-	}
-}
-
-/*
- * K2 (H1): the hardware mode id to ask for at this firmware start, read from
- * debug.qwz.hwmode (default 1, DBS = what the driver always asked). 0, 1 and 5
- * are taken as they are; any other id only when the firmware offered it (the
- * boot-arg is not checked at parse time), else the default 1 is asked and the
- * log says so. Logs the one 'asking' line per start; the sender substitutes the
- * returned id once (sc->hwm_pick).
- */
-static int
-qwz_hwmode_pick(struct qwz_softc *sc)
-{
-	char list[64];
-	unsigned int i, n = 0;
-	int want = qwz_hwmode, offered = 0;
-
-	list[0] = '\0';
-	for (i = 0; i < sc->hwm_nmodes; i++) {
-		if (sc->hwm_modes[i].hw_mode_id == (uint32_t)want)
-			offered = 1;
-		if (n + 12 < sizeof(list))
-			n += snprintf(list + n, sizeof(list) - n, "%s%u", i ? "," : "",
-			    (unsigned int)sc->hwm_modes[i].hw_mode_id);
-	}
-	if (!(want == 0 || want == 1 || want == 5 || offered)) {
-		qwz_log("qwz: hwmode: switch value %d is not an id the firmware offers [%s], asking id 1 (DBS) instead\n", want, list);
-		want = WMI_HOST_HW_MODE_DBS;
-	}
-	qwz_log("qwz: hwmode: asking id %d (%s) offered [%s]\n", want, qwz_hwm_idname((uint32_t)want), list);
-	sc->hwm_pick = want;
-	sc->hwm_pick_valid = 1;
-	return want;
-}
-
-/*
- * K2 (H1, H2): the set-hw-mode response, status and configured index and the
- * vdev-to-mac mapping entries, from a second bounds-checked walk (the K1 walk
- * above keeps its own fields). Logs one line for the response and one per entry;
- * allocates nothing and never fails: the caller goes on exactly as before.
- */
-static void
-qwz_hwmode_map_note(struct qwz_softc *sc, struct mbuf *m)
-{
-	const uint8_t *p, *end, *ev_end = NULL;
-	uint32_t len, k;
-	char what[48];
-
-	sc->hwm_map_have_ev = 0;
-	sc->hwm_map_status = sc->hwm_map_index = sc->hwm_map_declared = sc->hwm_map_trailing = 0;
-	sc->hwm_map_pdev = sc->hwm_map_tlen = 0;
-	sc->hwm_map_w[0] = sc->hwm_map_w[1] = sc->hwm_map_w[2] = 0;
-	sc->hwm_map_n = 0;
-	if (m == NULL)
-		return;
-	p = mtod(m, const uint8_t *);
-	len = M_LEN(m) > 0 ? (uint32_t)M_LEN(m) : 0;
-	end = p + len;
-	while ((size_t)(end - p) >= sizeof(struct wmi_tlv)) {
-		uint32_t hdr, tlen, tag;
-		const uint8_t *body;
-
-		memcpy(&hdr, p, sizeof(hdr));
-		tag = FIELD_GET(WMI_TLV_TAG, hdr);
-		tlen = FIELD_GET(WMI_TLV_LEN, hdr);
-		body = p + sizeof(struct wmi_tlv);
-		if (tlen > (size_t)(end - body))
-			break;
-		if (tag == WMI_TAG_PDEV_SET_HW_MODE_RESPONSE_EVENT && !sc->hwm_map_have_ev) {
-			sc->hwm_map_tlen = tlen;
-			if (tlen >= 16) {
-				/* 4-word layout (from memory of ath11k/ath12k, unverified): pdev_id, status, cfgd_hw_mode_index, num_vdev_mac_entries */
-				memcpy(&sc->hwm_map_pdev, body, 4);
-				memcpy(&sc->hwm_map_status, body + 4, 4);
-				memcpy(&sc->hwm_map_index, body + 8, 4);
-				memcpy(&sc->hwm_map_declared, body + 12, 4);
-			} else {
-				if (tlen >= 4)
-					memcpy(&sc->hwm_map_w[0], body, 4);
-				if (tlen >= 8)
-					memcpy(&sc->hwm_map_w[1], body + 4, 4);
-				if (tlen >= 12)
-					memcpy(&sc->hwm_map_w[2], body + 8, 4);
-			}
-			sc->hwm_map_have_ev = 1;
-			ev_end = body + tlen;
-		} else if (tag == WMI_TAG_PDEV_SET_HW_MODE_RESPONSE_VDEV_MAC_ENTRY && tlen >= 8 &&
-		    sc->hwm_map_n < nitems(sc->hwm_map)) {
-			memcpy(&sc->hwm_map[sc->hwm_map_n].vdev_id, body, 4);
-			memcpy(&sc->hwm_map[sc->hwm_map_n].mac_id, body + 4, 4);
-			sc->hwm_map_n++;
-		}
-		if (tag == WMI_TAG_ARRAY_STRUCT)
-			p = body;
-		else
-			p = body + tlen;
-	}
-	sc->hwm_map_trailing = ev_end != NULL ? (uint32_t)(end - ev_end) : len;
-	if (!sc->hwm_map_have_ev) {
-		qwz_log("qwz: hwmode: response has no event TLV (len %u)\n", len);
-		return;
-	}
-	if (sc->hwm_map_tlen < 16) {
-		qwz_log("qwz: hwmode: response event body %u bytes: w0 %u w1 %u w2 %u (layout unverified, short body)\n",
-		    sc->hwm_map_tlen, sc->hwm_map_w[0], sc->hwm_map_w[1], sc->hwm_map_w[2]);
-		return;
-	}
-	what[0] = '\0';
-	for (k = 0; k < sc->hwm_nmodes; k++)
-		if (sc->hwm_modes[k].hw_mode_id == sc->hwm_map_index)
-			break;
-	if (k < sc->hwm_nmodes)
-		snprintf(what, sizeof(what), "id %u %s", sc->hwm_map_index, qwz_hwm_idname(sc->hwm_map_index));
-	else
-		snprintf(what, sizeof(what), "not an offered id");
-	qwz_log("qwz: hwmode: response (4-word layout pdev_id, status, cfgd_hw_mode_index, num_vdev_mac_entries; unverified, from memory): pdev %u status %u configured index %u (%s) entries %u\n",
-	    sc->hwm_map_pdev, sc->hwm_map_status, sc->hwm_map_index, what, sc->hwm_map_declared);
-	for (k = 0; k < sc->hwm_map_n; k++)
-		qwz_log("qwz: hwmode: map entry %u: vdev %u -> mac %u\n", k, sc->hwm_map[k].vdev_id, sc->hwm_map[k].mac_id);
-	if (sc->hwm_map_declared != sc->hwm_map_n)
-		qwz_log("qwz: hwmode: response declares %u entries, payload holds %u (%u bytes follow the event TLV)\n",
-		    sc->hwm_map_declared, (unsigned int)sc->hwm_map_n, sc->hwm_map_trailing);
-}
-
-/*
- * F2d (log and evidence only): WMI_PDEV_HW_MODE_TRANSITION_EVENTID. The firmware sends it when it changes the hardware mode itself (for example a
- * vdev on another band starting beside the station). A fixed TLV (WMI_TAG_PDEV_HW_MODE_TRANSITION_EVENT), then the array of entries
- * (WMI_TAG_PDEV_SET_HW_MODE_RESPONSE_VDEV_MAC_ENTRY: vdev_id, pdev_id = the MAC). Bounds-checked copies as qwz_hwmode_map_note; nothing decides on it.
- * W6: up to w5 the fixed TLV was read as old index, new index, entry count. Every event seen on hardware fits a four-word layout instead, pdev_id first
- * as in the set-hw-mode response (station start: 0, 10, 0, .. and cell start: 0, 0, 5, .. read as mode 10 to 0 and mode 0 to 5 = DBS_OR_SBS, where the old
- * reading gave "0 to 10" followed by "0 to 0 with 5 entries" and never an entry). So a body of 16 bytes or more is read that way, and the raw words are
- * shown beside it; the reading stays unverified until a mode change with entries is seen.
- */
-static void
-qwz_hwmode_transition_note(struct qwz_softc *sc, struct mbuf *m)
-{
-	const uint8_t *p, *end;
-	uint32_t len, k, w[4] = { 0, 0, 0, 0 }, wn = 0;
-	int have_ev = 0;
-
-	sc->hwm_trans_n = 0;
-	sc->hwm_trans_old = sc->hwm_trans_new = sc->hwm_trans_declared = 0;
-	if (m == NULL)
-		return;
-	p = mtod(m, const uint8_t *);
-	len = M_LEN(m) > 0 ? (uint32_t)M_LEN(m) : 0;
-	end = p + len;
-	while ((size_t)(end - p) >= sizeof(struct wmi_tlv)) {
-		uint32_t hdr, tlen, tag;
-		const uint8_t *body;
-
-		memcpy(&hdr, p, sizeof(hdr));
-		tag = FIELD_GET(WMI_TLV_TAG, hdr);
-		tlen = FIELD_GET(WMI_TLV_LEN, hdr);
-		body = p + sizeof(struct wmi_tlv);
-		if (tlen > (size_t)(end - body))
-			break;
-		if (tag == WMI_TAG_PDEV_HW_MODE_TRANSITION_EVENT && !have_ev && tlen >= 12) {
-			wn = tlen >= 16 ? 4 : 3;
-			memcpy(w, body, wn * 4);
-			sc->hwm_trans_old = w[wn - 3];
-			sc->hwm_trans_new = w[wn - 2];
-			sc->hwm_trans_declared = w[wn - 1];
-			have_ev = 1;
-		} else if (tag == WMI_TAG_PDEV_SET_HW_MODE_RESPONSE_VDEV_MAC_ENTRY && tlen >= 8 && sc->hwm_trans_n < nitems(sc->hwm_trans)) {
-			memcpy(&sc->hwm_trans[sc->hwm_trans_n].vdev_id, body, 4);
-			memcpy(&sc->hwm_trans[sc->hwm_trans_n].mac_id, body + 4, 4);
-			sc->hwm_trans_n++;
-		}
-		if (tag == WMI_TAG_ARRAY_STRUCT)
-			p = body;
-		else
-			p = body + tlen;
-	}
-	sc->hwm_trans_seen++;
-	if (!have_ev) {
-		qwz_log("qwz: hwmode: transition event without its fixed TLV (len %u)\n", len);
-		return;
-	}
-	qwz_log("qwz: hwmode: transition %u: mode %u (%s) -> mode %u (%s), %u vdev-mac entries declared, %u read (words %u %u %u %u, %u of them in the event)\n",
-	    sc->hwm_trans_seen, sc->hwm_trans_old, qwz_hwm_idname(sc->hwm_trans_old), sc->hwm_trans_new, qwz_hwm_idname(sc->hwm_trans_new),
-	    sc->hwm_trans_declared, (unsigned int)sc->hwm_trans_n, w[0], w[1], w[2], w[3], wn);
-	for (k = 0; k < sc->hwm_trans_n; k++)
-		qwz_log("qwz: hwmode: transition entry %u: vdev %u -> mac %u\n", k, sc->hwm_trans[k].vdev_id, sc->hwm_trans[k].mac_id);
-}
-
 void
 qwz_wmi_tlv_op_rx(struct qwz_softc *sc, struct mbuf *m)
 {
@@ -13865,8 +14173,7 @@ qwz_wmi_tlv_op_rx(struct qwz_softc *sc, struct mbuf *m)
 	enum wmi_tlv_event_id id;
 
 	cmd_hdr = mtod(m, struct wmi_cmd_hdr *);
-	id = (enum wmi_tlv_event_id)(FIELD_GET(WMI_CMD_HDR_CMD_ID, (cmd_hdr->cmd_id)));
-	qwz_flight_note(sc, 1, (uint32_t)id);	/* M0 (C26/C27): the flight recorder's event ring */
+	id = FIELD_GET(WMI_CMD_HDR_CMD_ID, (cmd_hdr->cmd_id));
 
 	m_adj(m, sizeof(struct wmi_cmd_hdr));
 
@@ -13898,18 +14205,12 @@ qwz_wmi_tlv_op_rx(struct qwz_softc *sc, struct mbuf *m)
 		break;
 #if 0
 	case WMI_OFFLOAD_BCN_TX_STATUS_EVENTID:
-		ath12k_bcn_tx_status_event(ab, skb);
+		ath11k_bcn_tx_status_event(ab, skb);
 		break;
 #endif
 	case WMI_VDEV_STOPPED_EVENTID:
 		qwz_vdev_stopped_event(sc, m);
 		break;
-#ifdef __APPLE__
-	case WMI_VDEV_DELETE_RESP_EVENTID:
-		sc->vdev_delete_done = 1;
-		wakeup(&sc->vdev_delete_done);
-		break;
-#endif
 	case WMI_MGMT_RX_EVENTID:
 		qwz_mgmt_rx_event(sc, m);
 		/* mgmt_rx_event() owns the skb now! */
@@ -13917,30 +14218,14 @@ qwz_wmi_tlv_op_rx(struct qwz_softc *sc, struct mbuf *m)
 	case WMI_MGMT_TX_COMPLETION_EVENTID:
 		qwz_mgmt_tx_compl_event(sc, m);
 		break;
-	case WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID:
-		qwz_offchan_data_tx_compl_event(sc, m);	/* WP4 (M2a), F3 */
-		break;
 	case WMI_SCAN_EVENTID:
 		qwz_scan_event(sc, m);
 		break;
+#if 0
 	case WMI_PEER_STA_KICKOUT_EVENTID:
-		/* M0 (C27): log-only; the host never acted on a kickout (it was #if 0 here) and M0 does not either */
-		qwz_evt_note(sc, id, m, "STA_KICKOUT");
-		{
-			/*
-			 * W5 probe: the one exception. The firmware kicks out a station of the AirDrop cell's AP vdev
-			 * that it finds inactive, and until the host removes that peer it discards every frame the vdev
-			 * sends (w4 hardware, 2026-11-29: AirDrop dead from the kickout on). Event: TLV header, then the
-			 * peer's address.
-			 */
-			uint8_t ev[12];
-
-			if (M_LEN(m) >= (int)sizeof(ev)) {
-				memcpy(ev, mtod(m, const uint8_t *), sizeof(ev));
-				qwz_mon_dp_kickout(sc, ev + 4);
-			}
-		}
+		ath11k_peer_sta_kickout_event(ab, skb);
 		break;
+#endif
 	case WMI_ROAM_EVENTID:
 		qwz_roam_event(sc, m);
 		break;
@@ -13949,7 +14234,7 @@ qwz_wmi_tlv_op_rx(struct qwz_softc *sc, struct mbuf *m)
 		break;
 #if 0
 	case WMI_PDEV_BSS_CHAN_INFO_EVENTID:
-		ath12k_pdev_bss_chan_info_event(ab, skb);
+		ath11k_pdev_bss_chan_info_event(ab, skb);
 		break;
 #endif
 	case WMI_VDEV_INSTALL_KEY_COMPLETE_EVENTID:
@@ -13966,74 +14251,67 @@ qwz_wmi_tlv_op_rx(struct qwz_softc *sc, struct mbuf *m)
 		break;
 #if 0
 	case WMI_PDEV_CTL_FAILSAFE_CHECK_EVENTID:
-		ath12k_pdev_ctl_failsafe_check_event(ab, skb);
+		ath11k_pdev_ctl_failsafe_check_event(ab, skb);
 		break;
 	case WMI_PDEV_CSA_SWITCH_COUNT_STATUS_EVENTID:
-		ath12k_wmi_pdev_csa_switch_count_status_event(ab, skb);
+		ath11k_wmi_pdev_csa_switch_count_status_event(ab, skb);
 		break;
 	case WMI_PDEV_UTF_EVENTID:
-		ath12k_tm_wmi_event(ab, id, skb);
+		ath11k_tm_wmi_event(ab, id, skb);
 		break;
 	case WMI_PDEV_TEMPERATURE_EVENTID:
-		ath12k_wmi_pdev_temperature_event(ab, skb);
+		ath11k_wmi_pdev_temperature_event(ab, skb);
 		break;
 	case WMI_PDEV_DMA_RING_BUF_RELEASE_EVENTID:
-		ath12k_wmi_pdev_dma_ring_buf_release_event(ab, skb);
+		ath11k_wmi_pdev_dma_ring_buf_release_event(ab, skb);
 		break;
 	case WMI_HOST_FILS_DISCOVERY_EVENTID:
-		ath12k_fils_discovery_event(ab, skb);
+		ath11k_fils_discovery_event(ab, skb);
 		break;
 	case WMI_OFFLOAD_PROB_RESP_TX_STATUS_EVENTID:
-		ath12k_probe_resp_tx_status_event(ab, skb);
+		ath11k_probe_resp_tx_status_event(ab, skb);
 		break;
 	case WMI_OBSS_COLOR_COLLISION_DETECTION_EVENTID:
-		ath12k_wmi_obss_color_collision_event(ab, skb);
+		ath11k_wmi_obss_color_collision_event(ab, skb);
 		break;
 	case WMI_TWT_ADD_DIALOG_EVENTID:
-		ath12k_wmi_twt_add_dialog_event(ab, skb);
+		ath11k_wmi_twt_add_dialog_event(ab, skb);
 		break;
 	case WMI_PDEV_DFS_RADAR_DETECTION_EVENTID:
-		ath12k_wmi_pdev_dfs_radar_detected_event(ab, skb);
+		ath11k_wmi_pdev_dfs_radar_detected_event(ab, skb);
 		break;
 	case WMI_VDEV_DELETE_RESP_EVENTID:
-		ath12k_vdev_delete_resp_event(ab, skb);
+		ath11k_vdev_delete_resp_event(ab, skb);
 		break;
 	case WMI_WOW_WAKEUP_HOST_EVENTID:
-		ath12k_wmi_event_wow_wakeup_host(ab, skb);
-		break;
-	case WMI_11D_NEW_COUNTRY_EVENTID:
-		ath12k_reg_11d_new_cc_event(ab, skb);
+		ath11k_wmi_event_wow_wakeup_host(ab, skb);
 		break;
 #endif
+	case WMI_11D_NEW_COUNTRY_EVENTID:
+		qwz_reg_11d_new_cc_event(sc, m);
+		break;
 	case WMI_DIAG_EVENTID:
 		/* Ignore. These events trigger tracepoints in Linux. */
 		break;
 #if 0
 	case WMI_PEER_STA_PS_STATECHG_EVENTID:
-		ath12k_wmi_event_peer_sta_ps_state_chg(ab, skb);
+		ath11k_wmi_event_peer_sta_ps_state_chg(ab, skb);
 		break;
 	case WMI_GTK_OFFLOAD_STATUS_EVENTID:
-		ath12k_wmi_gtk_offload_status_event(ab, skb);
+		ath11k_wmi_gtk_offload_status_event(ab, skb);
 		break;
 #endif
 	case WMI_UPDATE_FW_MEM_DUMP_EVENTID:
 		DPRINTF("%s: 0x%x: update fw mem dump\n", __func__, id);
 		break;
-	case WMI_PDEV_HW_MODE_TRANSITION_EVENTID:
-		qwz_hwmode_transition_note(sc, m);	/* F2d: log only (old and new mode, vdev-to-mac entries) */
-		break;
 	case WMI_PDEV_SET_HW_MODE_RESP_EVENTID:
-		qwz_hwmode_resp_note(sc, m);	/* K1 W2a: keep the payload for the dossier; changes nothing below */
-		qwz_hwmode_map_note(sc, m);	/* K2 (H1, H2): configured index, status and vdev-mac entries (log and dossier only) */
-		sc->wmi.hw_mode_ready = 1;
-		wakeup(&sc->wmi.hw_mode_ready);
+		DPRINTF("%s: 0x%x: set HW mode response event\n", __func__, id);
 		break;
 	case WMI_WLAN_FREQ_AVOID_EVENTID:
 		DPRINTF("%s: 0x%x: wlan freq avoid event\n", __func__, id);
 		break;
 	default:
 		DPRINTF("%s: unsupported event id 0x%x\n", __func__, id);
-		qwz_evt_note(sc, id, m, "unhandled");	/* M0 (C27): each unhandled id once, with its length */
 		break;
 	}
 
@@ -14050,7 +14328,10 @@ qwz_wmi_op_ep_tx_credits(struct qwz_softc *sc)
 	sc->wmi.tx_credits = 1;
 	wakeup(&sc->wmi.tx_credits);
 
-	for (i = ATH12K_HTC_EP_0; i < ATH12K_HTC_EP_COUNT; i++) {
+	if (!sc->hw_params.credit_flow)
+		return;
+
+	for (i = ATH11K_HTC_EP_0; i < ATH11K_HTC_EP_COUNT; i++) {
 		struct qwz_htc_ep *ep = &htc->endpoint[i];
 		if (ep->tx_credit_flow_enabled && ep->tx_credits > 0)
 			wakeup(&ep->tx_credits);
@@ -14061,9 +14342,9 @@ int
 qwz_connect_pdev_htc_service(struct qwz_softc *sc, uint32_t pdev_idx)
 {
 	int status;
-	uint32_t svc_id[] = { ATH12K_HTC_SVC_ID_WMI_CONTROL,
-	    ATH12K_HTC_SVC_ID_WMI_CONTROL_MAC1,
-	    ATH12K_HTC_SVC_ID_WMI_CONTROL_MAC2 };
+	uint32_t svc_id[] = { ATH11K_HTC_SVC_ID_WMI_CONTROL,
+	    ATH11K_HTC_SVC_ID_WMI_CONTROL_MAC1,
+	    ATH11K_HTC_SVC_ID_WMI_CONTROL_MAC2 };
 	struct qwz_htc_svc_conn_req conn_req;
 	struct qwz_htc_svc_conn_resp conn_resp;
 
@@ -14088,6 +14369,7 @@ qwz_connect_pdev_htc_service(struct qwz_softc *sc, uint32_t pdev_idx)
 	sc->wmi.wmi_endpoint_id[pdev_idx] = conn_resp.eid;
 	sc->wmi.wmi[pdev_idx].eid = conn_resp.eid;
 	sc->wmi.max_msg_len[pdev_idx] = conn_resp.max_msg_len;
+	sc->wmi.wmi[pdev_idx].tx_ce_desc = 0;
 
 	return 0;
 }
@@ -14114,12 +14396,12 @@ qwz_htc_reset_endpoint_states(struct qwz_htc *htc)
 	struct qwz_htc_ep *ep;
 	int i;
 
-	for (i = ATH12K_HTC_EP_0; i < ATH12K_HTC_EP_COUNT; i++) {
+	for (i = ATH11K_HTC_EP_0; i < ATH11K_HTC_EP_COUNT; i++) {
 		ep = &htc->endpoint[i];
-		ep->service_id = ATH12K_HTC_SVC_ID_UNUSED;
+		ep->service_id = ATH11K_HTC_SVC_ID_UNUSED;
 		ep->max_ep_message_len = 0;
 		ep->max_tx_queue_depth = 0;
-		ep->eid = (enum ath12k_htc_ep_id)(i);
+		ep->eid = i;
 		ep->htc = htc;
 		ep->tx_credit_flow_enabled = 1;
 	}
@@ -14146,7 +14428,7 @@ qwz_htc_get_credit_allocation(struct qwz_htc *htc, uint16_t service_id)
 {
 	uint8_t i, allocation = 0;
 
-	for (i = 0; i < ATH12K_HTC_MAX_SERVICE_ALLOC_ENTRIES; i++) {
+	for (i = 0; i < ATH11K_HTC_MAX_SERVICE_ALLOC_ENTRIES; i++) {
 		if (htc->service_alloc_table[i].service_id == service_id) {
 			allocation =
 			    htc->service_alloc_table[i].credit_allocation;
@@ -14157,41 +14439,39 @@ qwz_htc_get_credit_allocation(struct qwz_htc *htc, uint16_t service_id)
 }
 
 const char *
-qwz_htc_service_name(enum ath12k_htc_svc_id id)
+qwz_htc_service_name(enum ath11k_htc_svc_id id)
 {
 	switch (id) {
-	case ATH12K_HTC_SVC_ID_RESERVED:
+	case ATH11K_HTC_SVC_ID_RESERVED:
 		return "Reserved";
-	case ATH12K_HTC_SVC_ID_RSVD_CTRL:
+	case ATH11K_HTC_SVC_ID_RSVD_CTRL:
 		return "Control";
-	case ATH12K_HTC_SVC_ID_WMI_CONTROL:
+	case ATH11K_HTC_SVC_ID_WMI_CONTROL:
 		return "WMI";
-	case ATH12K_HTC_SVC_ID_WMI_DATA_BE:
+	case ATH11K_HTC_SVC_ID_WMI_DATA_BE:
 		return "DATA BE";
-	case ATH12K_HTC_SVC_ID_WMI_DATA_BK:
+	case ATH11K_HTC_SVC_ID_WMI_DATA_BK:
 		return "DATA BK";
-	case ATH12K_HTC_SVC_ID_WMI_DATA_VI:
+	case ATH11K_HTC_SVC_ID_WMI_DATA_VI:
 		return "DATA VI";
-	case ATH12K_HTC_SVC_ID_WMI_DATA_VO:
+	case ATH11K_HTC_SVC_ID_WMI_DATA_VO:
 		return "DATA VO";
-	case ATH12K_HTC_SVC_ID_WMI_CONTROL_MAC1:
+	case ATH11K_HTC_SVC_ID_WMI_CONTROL_MAC1:
 		return "WMI MAC1";
-	case ATH12K_HTC_SVC_ID_WMI_CONTROL_MAC2:
+	case ATH11K_HTC_SVC_ID_WMI_CONTROL_MAC2:
 		return "WMI MAC2";
-	case ATH12K_HTC_SVC_ID_NMI_CONTROL:
+	case ATH11K_HTC_SVC_ID_NMI_CONTROL:
 		return "NMI Control";
-	case ATH12K_HTC_SVC_ID_NMI_DATA:
+	case ATH11K_HTC_SVC_ID_NMI_DATA:
 		return "NMI Data";
-	case ATH12K_HTC_SVC_ID_HTT_DATA_MSG:
+	case ATH11K_HTC_SVC_ID_HTT_DATA_MSG:
 		return "HTT Data";
-	case ATH12K_HTC_SVC_ID_TEST_RAW_STREAMS:
+	case ATH11K_HTC_SVC_ID_TEST_RAW_STREAMS:
 		return "RAW";
-	case ATH12K_HTC_SVC_ID_IPA_TX:
+	case ATH11K_HTC_SVC_ID_IPA_TX:
 		return "IPA TX";
-	case ATH12K_HTC_SVC_ID_PKT_LOG:
+	case ATH11K_HTC_SVC_ID_PKT_LOG:
 		return "PKT LOG";
-	case ATH12K_HTC_SVC_ID_WMI_CONTROL_DIAG:
-		return "WMI DIAG";
 	}
 
 	return "Unknown";
@@ -14201,7 +14481,7 @@ struct mbuf *
 qwz_htc_alloc_mbuf(size_t payload_size)
 {
 	struct mbuf *m;
-	size_t size = sizeof(struct ath12k_htc_hdr) + payload_size;
+	size_t size = sizeof(struct ath11k_htc_hdr) + payload_size;
 
 	m = m_gethdr(M_DONTWAIT, MT_DATA);
 	if (m == NULL)
@@ -14212,7 +14492,6 @@ qwz_htc_alloc_mbuf(size_t payload_size)
 	else
 		MCLGETL(m, M_DONTWAIT, size);
 	if ((M_FLAGS(m) & M_EXT) == 0) {
-		printf("%s: no cluster for a %zu-byte HTC message\n", __func__, size);
 		m_freem(m);
 		return NULL;
 	}
@@ -14228,7 +14507,7 @@ qwz_htc_build_tx_ctrl_mbuf(void)
 {
 	size_t size;
 
-	size = ATH12K_HTC_CONTROL_BUFFER_SIZE - sizeof(struct ath12k_htc_hdr);
+	size = ATH11K_HTC_CONTROL_BUFFER_SIZE - sizeof(struct ath11k_htc_hdr);
 
 	return qwz_htc_alloc_mbuf(size);
 }
@@ -14236,9 +14515,9 @@ qwz_htc_build_tx_ctrl_mbuf(void)
 void
 qwz_htc_prepare_tx_mbuf(struct qwz_htc_ep *ep, struct mbuf *m)
 {
-	struct ath12k_htc_hdr *hdr;
+	struct ath11k_htc_hdr *hdr;
 
-	hdr = mtod(m, struct ath12k_htc_hdr *);
+	hdr = mtod(m, struct ath11k_htc_hdr *);
 
 	memset(hdr, 0, sizeof(*hdr));
 	hdr->htc_info = FIELD_PREP(HTC_HDR_ENDPOINTID, ep->eid) |
@@ -14246,7 +14525,7 @@ qwz_htc_prepare_tx_mbuf(struct qwz_htc_ep *ep, struct mbuf *m)
 
 	if (ep->tx_credit_flow_enabled)
 		hdr->htc_info |= FIELD_PREP(HTC_HDR_FLAGS,
-		    ATH12K_HTC_FLAG_NEED_CREDIT_UPDATE);
+		    ATH11K_HTC_FLAG_NEED_CREDIT_UPDATE);
 #ifdef notyet
 	spin_lock_bh(&ep->htc->tx_lock);
 #endif
@@ -14257,23 +14536,24 @@ qwz_htc_prepare_tx_mbuf(struct qwz_htc_ep *ep, struct mbuf *m)
 }
 
 int
-qwz_htc_send(struct qwz_htc *htc, enum ath12k_htc_ep_id eid, struct mbuf *m)
+qwz_htc_send(struct qwz_htc *htc, enum ath11k_htc_ep_id eid, struct mbuf *m)
 {
 	struct qwz_htc_ep *ep = &htc->endpoint[eid];
 	struct qwz_softc *sc = htc->sc;
 	struct qwz_ce_pipe *pipe = &sc->ce.ce_pipe[ep->ul_pipe_id];
 	void *ctx;
 	struct qwz_tx_data *tx_data;
-	struct mbuf *stale;
 	int credits = 0;
 	int ret;
+	int credit_flow_enabled = (sc->hw_params.credit_flow &&
+	    ep->tx_credit_flow_enabled);
 
-	if (eid >= ATH12K_HTC_EP_COUNT) {
+	if (eid >= ATH11K_HTC_EP_COUNT) {
 		printf("%s: Invalid endpoint id: %d\n", __func__, eid);
 		return ENOENT;
 	}
 
-	if (ep->tx_credit_flow_enabled) {
+	if (credit_flow_enabled) {
 		credits = howmany(M_PKTLEN(m), htc->target_credit_size);
 #ifdef notyet
 		spin_lock_bh(&htc->tx_lock);
@@ -14289,7 +14569,6 @@ qwz_htc_send(struct qwz_htc *htc, enum ath12k_htc_ep_id eid, struct mbuf *m)
 			return EAGAIN;
 		}
 		ep->tx_credits -= credits;
-		qwz_mon_lat_credit(sc, eid, credits, 0);	/* K1 W2b: evidence only */
 		DNPRINTF(QWZ_D_HTC, "%s: ep %d credits consumed %d total %d\n",
 		    __func__, eid, credits, ep->tx_credits);
 #ifdef notyet
@@ -14331,33 +14610,17 @@ qwz_htc_send(struct qwz_htc *htc, enum ath12k_htc_ep_id eid, struct mbuf *m)
 	ret = qwz_ce_send(htc->sc, m, ep->ul_pipe_id, ep->eid);
 	if (ret)
 		goto err_unmap;
-	/*
-	 * W10: the message belongs to its send completion from here on. qwz_ce_send_done_cb and qwz_ce_cleanup_pipes have always
-	 * freed tx_data->m, but since the import nothing stored the mbuf there, so every HTC message (each WMI command, each HTT
-	 * request) stayed allocated with its 2 KB cluster. With the AirDrop cell running that is about 14 a second (a scan command
-	 * per visit, a command per frame it sends); on 2026-11-29 it emptied the kernel's cluster pool after 3 h 14 min of uptime
-	 * (168,559 of 172,038 clusters held against some 166,000 commands sent), the firmware then crashed for want of buffers and
-	 * no restart could allocate its receive buffers.
-	 * Stored only now that the send is on its way: until then the mbuf is the caller's, who frees it on every error as before,
-	 * and qwz_ce_send may itself reap completed slots first. The ring hands a slot out again only once it was reaped, where the
-	 * completion freed and cleared it, so a pointer still found here is left from before a ring reset and is freed.
-	 */
-	stale = tx_data->m;
-	tx_data->m = m;
-	if (stale != NULL)
-		m_freem(stale);
 
 	return 0;
 
 err_unmap:
 	bus_dmamap_unload(sc->sc_dmat, tx_data->map);
 err_credits:
-	if (ep->tx_credit_flow_enabled) {
+	if (credit_flow_enabled) {
 #ifdef notyet
 		spin_lock_bh(&htc->tx_lock);
 #endif
 		ep->tx_credits += credits;
-		qwz_mon_lat_credit(sc, eid, credits, 2);	/* K1 W2b: evidence only */
 		DNPRINTF(QWZ_D_HTC, "%s: ep %d credits reverted %d total %d\n",
 		    __func__, eid, credits, ep->tx_credits);
 #ifdef notyet
@@ -14376,10 +14639,10 @@ qwz_htc_connect_service(struct qwz_htc *htc,
     struct qwz_htc_svc_conn_resp *conn_resp)
 {
 	struct qwz_softc *sc = htc->sc;
-	struct ath12k_htc_conn_svc *req_msg;
-	struct ath12k_htc_conn_svc_resp resp_msg_dummy;
-	struct ath12k_htc_conn_svc_resp *resp_msg = &resp_msg_dummy;
-	enum ath12k_htc_ep_id assigned_eid = ATH12K_HTC_EP_COUNT;
+	struct ath11k_htc_conn_svc *req_msg;
+	struct ath11k_htc_conn_svc_resp resp_msg_dummy;
+	struct ath11k_htc_conn_svc_resp *resp_msg = &resp_msg_dummy;
+	enum ath11k_htc_ep_id assigned_eid = ATH11K_HTC_EP_COUNT;
 	struct qwz_htc_ep *ep;
 	struct mbuf *m;
 	unsigned int max_msg_size = 0;
@@ -14390,10 +14653,10 @@ qwz_htc_connect_service(struct qwz_htc *htc,
 	uint8_t tx_alloc = 0;
 
 	/* special case for HTC pseudo control service */
-	if (conn_req->service_id == ATH12K_HTC_SVC_ID_RSVD_CTRL) {
+	if (conn_req->service_id == ATH11K_HTC_SVC_ID_RSVD_CTRL) {
 		disable_credit_flow_ctrl = 1;
-		assigned_eid = ATH12K_HTC_EP_0;
-		max_msg_size = ATH12K_HTC_MAX_CTRL_MSG_LEN;
+		assigned_eid = ATH11K_HTC_EP_0;
+		max_msg_size = ATH11K_HTC_MAX_CTRL_MSG_LEN;
 		memset(&resp_msg_dummy, 0, sizeof(resp_msg_dummy));
 		goto setup;
 	}
@@ -14403,7 +14666,7 @@ qwz_htc_connect_service(struct qwz_htc *htc,
 		DNPRINTF(QWZ_D_HTC,
 		    "%s: htc service %s does not allocate target credits\n",
 		    sc->sc_dev.dv_xname,
-		    qwz_htc_service_name((enum ath12k_htc_svc_id)conn_req->service_id));
+		    qwz_htc_service_name(conn_req->service_id));
 
 	m = qwz_htc_build_tx_ctrl_mbuf();
 	if (!m) {
@@ -14413,21 +14676,26 @@ qwz_htc_connect_service(struct qwz_htc *htc,
 	}
 
 	length = sizeof(*req_msg);
-	M_SETLEN(m, sizeof(struct ath12k_htc_hdr) + length);
+	M_SETLEN(m, sizeof(struct ath11k_htc_hdr) + length);
 
-	req_msg = (struct ath12k_htc_conn_svc *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr));
+	req_msg = (struct ath11k_htc_conn_svc *)(mtod(m, uint8_t *) +
+	    sizeof(struct ath11k_htc_hdr));
 	memset(req_msg, 0, length);
 	req_msg->msg_svc_id = FIELD_PREP(HTC_MSG_MESSAGEID,
-	    ATH12K_HTC_MSG_CONNECT_SERVICE_ID);
+	    ATH11K_HTC_MSG_CONNECT_SERVICE_ID);
 
-	flags |= FIELD_PREP(ATH12K_HTC_CONN_FLAGS_RECV_ALLOC, tx_alloc);
+	flags |= FIELD_PREP(ATH11K_HTC_CONN_FLAGS_RECV_ALLOC, tx_alloc);
 
 	/* Only enable credit flow control for WMI ctrl service */
-	if (!(conn_req->service_id == ATH12K_HTC_SVC_ID_WMI_CONTROL ||
-	      conn_req->service_id == ATH12K_HTC_SVC_ID_WMI_CONTROL_MAC1 ||
-	      conn_req->service_id == ATH12K_HTC_SVC_ID_WMI_CONTROL_MAC2)) {
-		flags |= ATH12K_HTC_CONN_FLAGS_DISABLE_CREDIT_FLOW_CTRL;
+	if (!(conn_req->service_id == ATH11K_HTC_SVC_ID_WMI_CONTROL ||
+	      conn_req->service_id == ATH11K_HTC_SVC_ID_WMI_CONTROL_MAC1 ||
+	      conn_req->service_id == ATH11K_HTC_SVC_ID_WMI_CONTROL_MAC2)) {
+		flags |= ATH11K_HTC_CONN_FLAGS_DISABLE_CREDIT_FLOW_CTRL;
+		disable_credit_flow_ctrl = 1;
+	}
+
+	if (!sc->hw_params.credit_flow) {
+		flags |= ATH11K_HTC_CONN_FLAGS_DISABLE_CREDIT_FLOW_CTRL;
 		disable_credit_flow_ctrl = 1;
 	}
 
@@ -14437,7 +14705,7 @@ qwz_htc_connect_service(struct qwz_htc *htc,
 
 	sc->ctl_resp = 0;
 
-	status = qwz_htc_send(htc, ATH12K_HTC_EP_0, m);
+	status = qwz_htc_send(htc, ATH11K_HTC_EP_0, m);
 	if (status) {
 		if (status != ENOBUFS)
 			m_freem(m);
@@ -14455,11 +14723,11 @@ qwz_htc_connect_service(struct qwz_htc *htc,
 	}
 
 	/* we controlled the buffer creation, it's aligned */
-	resp_msg = (struct ath12k_htc_conn_svc_resp *)htc->control_resp_buffer;
+	resp_msg = (struct ath11k_htc_conn_svc_resp *)htc->control_resp_buffer;
 	message_id = FIELD_GET(HTC_MSG_MESSAGEID, resp_msg->msg_svc_id);
 	service_id = FIELD_GET(HTC_SVC_RESP_MSG_SERVICEID,
 			       resp_msg->msg_svc_id);
-	if ((message_id != ATH12K_HTC_MSG_CONNECT_SERVICE_RESP_ID) ||
+	if ((message_id != ATH11K_HTC_MSG_CONNECT_SERVICE_RESP_ID) ||
 	    (htc->control_resp_len < sizeof(*resp_msg))) {
 		printf("%s: Invalid resp message ID 0x%x", __func__,
 		    message_id);
@@ -14467,7 +14735,7 @@ qwz_htc_connect_service(struct qwz_htc *htc,
 	}
 
 	DNPRINTF(QWZ_D_HTC, "%s: service %s connect response status 0x%lx "
-	    "assigned ep 0x%lx\n", __func__, qwz_htc_service_name((enum ath12k_htc_svc_id)service_id),
+	    "assigned ep 0x%lx\n", __func__, qwz_htc_service_name(service_id),
 	    FIELD_GET(HTC_SVC_RESP_MSG_STATUS, resp_msg->flags_len),
 	    FIELD_GET(HTC_SVC_RESP_MSG_ENDPOINTID, resp_msg->flags_len));
 
@@ -14476,20 +14744,20 @@ qwz_htc_connect_service(struct qwz_htc *htc,
 
 	/* check response status */
 	if (conn_resp->connect_resp_code !=
-	    ATH12K_HTC_CONN_SVC_STATUS_SUCCESS) {
+	    ATH11K_HTC_CONN_SVC_STATUS_SUCCESS) {
 		printf("%s: HTC Service %s connect request failed: 0x%x)\n",
-		    __func__, qwz_htc_service_name((enum ath12k_htc_svc_id)service_id),
+		    __func__, qwz_htc_service_name(service_id),
 		    conn_resp->connect_resp_code);
 		return EPROTO;
 	}
 
-	assigned_eid = (enum ath12k_htc_ep_id)FIELD_GET(
+	assigned_eid = (enum ath11k_htc_ep_id)FIELD_GET(
 	    HTC_SVC_RESP_MSG_ENDPOINTID, resp_msg->flags_len);
 
 	max_msg_size = FIELD_GET(HTC_SVC_RESP_MSG_MAXMSGSIZE,
 	    resp_msg->flags_len);
 setup:
-	if (assigned_eid >= ATH12K_HTC_EP_COUNT)
+	if (assigned_eid >= ATH11K_HTC_EP_COUNT)
 		return EPROTO;
 
 	if (max_msg_size == 0)
@@ -14498,7 +14766,7 @@ setup:
 	ep = &htc->endpoint[assigned_eid];
 	ep->eid = assigned_eid;
 
-	if (ep->service_id != ATH12K_HTC_SVC_ID_UNUSED)
+	if (ep->service_id != ATH11K_HTC_SVC_ID_UNUSED)
 		return EPROTO;
 
 	/* return assigned endpoint to caller */
@@ -14507,7 +14775,7 @@ setup:
 	    resp_msg->flags_len);
 
 	/* setup the endpoint */
-	ep->service_id = (enum ath12k_htc_svc_id)(conn_req->service_id);
+	ep->service_id = conn_req->service_id;
 	ep->max_tx_queue_depth = conn_req->max_send_queue_depth;
 	ep->max_ep_message_len = FIELD_GET(HTC_SVC_RESP_MSG_MAXMSGSIZE,
 	    resp_msg->flags_len);
@@ -14542,24 +14810,28 @@ qwz_htc_start(struct qwz_htc *htc)
 {
 	struct mbuf *m;
 	int status = 0;
-	struct ath12k_htc_setup_complete_extended *msg;
+	struct qwz_softc *sc = htc->sc;
+	struct ath11k_htc_setup_complete_extended *msg;
 
 	m = qwz_htc_build_tx_ctrl_mbuf();
 	if (!m)
 		return ENOMEM;
 
-	M_SETLEN(m, sizeof(struct ath12k_htc_hdr) +
+	M_SETLEN(m, sizeof(struct ath11k_htc_hdr) +
 	    sizeof(*msg));
 
-	msg = (struct ath12k_htc_setup_complete_extended *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr));
+	msg = (struct ath11k_htc_setup_complete_extended *)(mtod(m, uint8_t *) +
+	    sizeof(struct ath11k_htc_hdr));
 	msg->msg_id = FIELD_PREP(HTC_MSG_MESSAGEID,
-	    ATH12K_HTC_MSG_SETUP_COMPLETE_EX_ID);
+	    ATH11K_HTC_MSG_SETUP_COMPLETE_EX_ID);
 
-	DNPRINTF(QWZ_D_HTC, "%s: using tx credit flow control\n",
-	    __func__);
+	if (sc->hw_params.credit_flow)
+		DNPRINTF(QWZ_D_HTC, "%s: using tx credit flow control\n",
+		    __func__);
+	else
+		msg->flags |= ATH11K_GLOBAL_DISABLE_CREDIT_FLOW;
 
-	status = qwz_htc_send(htc, ATH12K_HTC_EP_0, m);
+	status = qwz_htc_send(htc, ATH11K_HTC_EP_0, m);
 	if (status) {
 		m_freem(m);
 		return status;
@@ -14603,8 +14875,8 @@ qwz_htc_init(struct qwz_softc *sc)
 	memset(&conn_resp, 0, sizeof(conn_resp));
 	conn_req.ep_ops.ep_tx_complete = qwz_htc_control_tx_complete;
 	conn_req.ep_ops.ep_rx_complete = qwz_htc_control_rx_complete;
-	conn_req.max_send_queue_depth = ATH12K_NUM_CONTROL_TX_BUFFERS;
-	conn_req.service_id = ATH12K_HTC_SVC_ID_RSVD_CTRL;
+	conn_req.max_send_queue_depth = ATH11K_NUM_CONTROL_TX_BUFFERS;
+	conn_req.service_id = ATH11K_HTC_SVC_ID_RSVD_CTRL;
 
 	/* connect fake service */
 	ret = qwz_htc_connect_service(htc, &conn_req, &conn_resp);
@@ -14622,9 +14894,9 @@ qwz_htc_setup_target_buffer_assignments(struct qwz_htc *htc)
 {
 	struct qwz_htc_svc_tx_credits *serv_entry;
 	uint32_t svc_id[] = {
-		ATH12K_HTC_SVC_ID_WMI_CONTROL,
-		ATH12K_HTC_SVC_ID_WMI_CONTROL_MAC1,
-		ATH12K_HTC_SVC_ID_WMI_CONTROL_MAC2,
+		ATH11K_HTC_SVC_ID_WMI_CONTROL,
+		ATH11K_HTC_SVC_ID_WMI_CONTROL_MAC1,
+		ATH11K_HTC_SVC_ID_WMI_CONTROL_MAC2,
 	};
 	int i, credits;
 
@@ -14651,7 +14923,7 @@ qwz_htc_wait_target(struct qwz_softc *sc)
 	struct qwz_htc *htc = &sc->htc;
 	int polling = 0, ret;
 	uint16_t i;
-	struct ath12k_htc_ready *ready;
+	struct ath11k_htc_ready *ready;
 	uint16_t message_id;
 	uint16_t credit_count;
 	uint16_t credit_size;
@@ -14685,13 +14957,13 @@ qwz_htc_wait_target(struct qwz_softc *sc)
 		return EINVAL;
 	}
 
-	ready = (struct ath12k_htc_ready *)htc->control_resp_buffer;
+	ready = (struct ath11k_htc_ready *)htc->control_resp_buffer;
 	message_id = FIELD_GET(HTC_MSG_MESSAGEID, ready->id_credit_count);
 	credit_count = FIELD_GET(HTC_READY_MSG_CREDITCOUNT,
 	    ready->id_credit_count);
 	credit_size = FIELD_GET(HTC_READY_MSG_CREDITSIZE, ready->size_ep);
 
-	if (message_id != ATH12K_HTC_MSG_READY_ID) {
+	if (message_id != ATH11K_HTC_MSG_READY_ID) {
 		printf("%s: Invalid HTC ready msg: 0x%x\n", __func__,
 		    message_id);
 		return EINVAL;
@@ -14709,6 +14981,12 @@ qwz_htc_wait_target(struct qwz_softc *sc)
 		printf("%s: Invalid credit size received\n", __func__);
 		return EINVAL;
 	}
+
+	/* For QCA6390, wmi endpoint uses 1 credit to avoid
+	 * back-to-back write.
+	 */
+	if (sc->hw_params.supports_shadow_regs)
+		htc->total_transmit_credits = 1;
 
 	qwz_htc_setup_target_buffer_assignments(htc);
 
@@ -14747,87 +15025,80 @@ qwz_peer_map_event(struct qwz_softc *sc, uint8_t vdev_id, uint16_t peer_id,
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ieee80211_node *ni;
 	struct qwz_node *nq;
-	struct ath12k_peer *peer;
-	struct qwz_vif *arvif = &sc->sc_vif;
-
-	peer = qwz_peer_find_by_addr(sc, mac_addr);
-	/* M0 (C27): every map is noted BEFORE the filter below (does the listen BSSID peer's map ever arrive?) */
-	if (qwz_log_ratelimit(&sc->sc_log_evt, 32, 64))
-		qwz_log("qwz: evt: htt peer map vdev %u peer %u mac " QWZ_MACFMT " ast_hash %u hw_peer_id %u (%s)\n", vdev_id, peer_id,
-		    QWZ_MACARG(mac_addr), ast_hash, hw_peer_id,
-		    peer == NULL ? "NO HOST PEER: ignored" : peer->vdev_id != vdev_id ? "vdev mismatch: ignored" : "host peer");
-	if (peer == NULL || peer->vdev_id != vdev_id)
+	struct ath11k_peer *peer;
+#ifdef notyet
+	spin_lock_bh(&ab->base_lock);
+#endif
+	peer = qwz_peer_find_by_id(sc, HAL_INVALID_PEERID);
+	if (peer == NULL)
 		return;
 
-	peer->peer_id = peer_id;
-	peer->is_mapped = 1;
-	peer->ast_hash = ast_hash;
-	peer->hw_peer_id = hw_peer_id;
 	if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_bss != NULL &&
 	    IEEE80211_ADDR_EQ(ic->ic_bss->ni_macaddr, mac_addr))
 		ni = ic->ic_bss;
 	else
 		ni = ieee80211_find_node(ic, mac_addr);
-	if (ni != NULL) {
-		nq = (struct qwz_node *)ni;
-		nq->peer_id = peer_id;
-	}
-	if (ic->ic_opmode == IEEE80211_M_STA &&
-	    arvif->vdev_id == vdev_id) {
-		arvif->ast_hash = ast_hash;
-		arvif->ast_idx = hw_peer_id;
-		sc->bss_peer_id = peer_id;
-	}
+	if (ni == NULL)
+		return;
+	nq = (struct qwz_node *)ni;
+
+	peer->vdev_id = vdev_id;
+	peer->peer_id = peer_id;
+	peer->ast_hash = ast_hash;
+	peer->hw_peer_id = hw_peer_id;
+	IEEE80211_ADDR_COPY(peer->addr, mac_addr);
+	nq->peer_id = peer_id;
 
 	sc->peer_mapped = 1;
 	wakeup(&sc->peer_mapped);
 
 	DNPRINTF(QWZ_D_HTT, "%s: peer map vdev %d peer %s id %d\n",
 	    __func__, vdev_id, ether_sprintf(mac_addr), peer_id);
+#ifdef notyet
+	spin_unlock_bh(&ab->base_lock);
+#endif
 }
 
-struct ath12k_peer *
+struct ath11k_peer *
 qwz_peer_find_by_id(struct qwz_softc *sc, uint16_t peer_id)
 {
-	struct ath12k_peer *peer;
-
-	if (peer_id == HAL_INVALID_PEERID)
-		return NULL;
+	struct ath11k_peer *peer;
 
 	TAILQ_FOREACH(peer, &sc->peers, entry) {
 		if (peer->peer_id == peer_id)
 			return peer;
 	}
-	return NULL;
-}
 
-struct ath12k_peer *
-qwz_peer_find_by_addr(struct qwz_softc *sc, const uint8_t *addr)
-{
-	struct ath12k_peer *peer;
-
-	TAILQ_FOREACH(peer, &sc->peers, entry) {
-		if (IEEE80211_ADDR_EQ(peer->addr, addr))
-			return peer;
-	}
 	return NULL;
 }
 
 void
 qwz_peer_unmap_event(struct qwz_softc *sc, uint16_t peer_id)
 {
-	struct ath12k_peer *peer;
-
+	struct ath11k_peer *peer;
+#ifdef notyet
+	spin_lock_bh(&ab->base_lock);
+#endif
 	peer = qwz_peer_find_by_id(sc, peer_id);
-	if (peer == NULL)
-		return;
+	if (!peer) {
+		printf("%s: peer-unmap-event: unknown peer id %d\n",
+		    sc->sc_dev.dv_xname, peer_id);
+		goto exit;
+	}
 
 	DNPRINTF(QWZ_D_HTT, "%s: peer unmap peer %s id %d\n",
 	    __func__, ether_sprintf(peer->addr), peer_id);
-
-	peer->is_mapped = 0;
+#if 0
+	list_del(&peer->list);
+	kfree(peer);
+#endif
 	sc->peer_mapped = 1;
 	wakeup(&sc->peer_mapped);
+exit:
+#ifdef notyet
+	spin_unlock_bh(&ab->base_lock);
+#endif
+	return;
 }
 
 void
@@ -14835,8 +15106,8 @@ qwz_dp_htt_htc_t2h_msg_handler(struct qwz_softc *sc, struct mbuf *m)
 {
 	struct qwz_dp *dp = &sc->dp;
 	struct htt_resp_msg *resp = mtod(m, struct htt_resp_msg *);
-	enum htt_t2h_msg_type type = (enum htt_t2h_msg_type)(FIELD_GET(HTT_T2H_MSG_TYPE,
-	    *(uint32_t *)resp));
+	enum htt_t2h_msg_type type = FIELD_GET(HTT_T2H_MSG_TYPE,
+	    *(uint32_t *)resp);
 	uint16_t peer_id;
 	uint8_t vdev_id;
 	uint8_t mac_addr[IEEE80211_ADDR_LEN];
@@ -14890,21 +15161,18 @@ qwz_dp_htt_htc_t2h_msg_handler(struct qwz_softc *sc, struct mbuf *m)
 		break;
 #if 0
 	case HTT_T2H_MSG_TYPE_PPDU_STATS_IND:
-		ath12k_htt_pull_ppdu_stats(ab, skb);
+		ath11k_htt_pull_ppdu_stats(ab, skb);
 		break;
 	case HTT_T2H_MSG_TYPE_EXT_STATS_CONF:
-		ath12k_debugfs_htt_ext_stats_handler(ab, skb);
+		ath11k_debugfs_htt_ext_stats_handler(ab, skb);
 		break;
 	case HTT_T2H_MSG_TYPE_PKTLOG:
-		ath12k_htt_pktlog(ab, skb);
+		ath11k_htt_pktlog(ab, skb);
 		break;
 	case HTT_T2H_MSG_TYPE_BKPRESSURE_EVENT_IND:
-		ath12k_htt_backpressure_event_handler(ab, skb);
+		ath11k_htt_backpressure_event_handler(ab, skb);
 		break;
 #endif
-	case HTT_T2H_MSG_TYPE_PRIMARY_LINK_PEER_MIGRATE_IND:
-		/* MLO peer migration; no action needed for non-MLO ops. */
-		break;
 	default:
 		printf("%s: htt event %d not handled\n", __func__, type);
 		break;
@@ -14927,7 +15195,7 @@ qwz_dp_htt_connect(struct qwz_dp *dp)
 	conn_req.ep_ops.ep_rx_complete = qwz_dp_htt_htc_t2h_msg_handler;
 
 	/* connect to control service */
-	conn_req.service_id = ATH12K_HTC_SVC_ID_HTT_DATA_MSG;
+	conn_req.service_id = ATH11K_HTC_SVC_ID_HTT_DATA_MSG;
 
 	status = qwz_htc_connect_service(&dp->sc->htc, &conn_req, &conn_resp);
 
@@ -14961,7 +15229,6 @@ qwz_dp_pdev_reo_setup(struct qwz_softc *sc)
 		    HAL_REO_DST, i, 0, DP_REO_DST_RING_SIZE);
 		if (ret) {
 			printf("%s: failed to setup reo_dst_ring\n", __func__);
-			qwz_power_down(sc);
 			qwz_dp_pdev_reo_cleanup(sc);
 			return ret;
 		}
@@ -14976,40 +15243,61 @@ qwz_dp_rx_pdev_srng_free(struct qwz_softc *sc, int mac_id)
 	struct qwz_pdev_dp *dp = &sc->pdev_dp;
 	int i;
 
-	for (i = 0; i < sc->hw_params.num_rxmda_per_pdev; i++)
-		qwz_dp_srng_cleanup(sc, &dp->rxdma_mon_dst_ring[i]);
+	qwz_dp_srng_cleanup(sc, &dp->rx_refill_buf_ring.refill_buf_ring);
+
+	for (i = 0; i < sc->hw_params.num_rxmda_per_pdev; i++) {
+		if (sc->hw_params.rx_mac_buf_ring)
+			qwz_dp_srng_cleanup(sc, &dp->rx_mac_buf_ring[i]);
+
+		qwz_dp_srng_cleanup(sc, &dp->rxdma_err_dst_ring[i]);
+		qwz_dp_srng_cleanup(sc,
+		    &dp->rx_mon_status_refill_ring[i].refill_buf_ring);
+	}
+
+	qwz_dp_srng_cleanup(sc, &dp->rxdma_mon_buf_ring.refill_buf_ring);
 }
 
 int
 qwz_dp_rx_pdev_srng_alloc(struct qwz_softc *sc)
 {
 	struct qwz_pdev_dp *dp = &sc->pdev_dp;
+#if 0
 	struct dp_srng *srng = NULL;
+#endif
 	int i;
 	int ret;
 
-	for (i = 0; i < sc->hw_params.num_rxmda_per_pdev; i++) {
-		srng = &dp->rxdma_mon_dst_ring[i];
-		ret = qwz_dp_srng_setup(sc, srng, HAL_RXDMA_MONITOR_DST, 0,
-		    dp->mac_id + i, DP_RXDMA_MONITOR_DST_RING_SIZE);
-		if (ret) {
-			printf("%s: failed to setup "
-			    "rxdma_mon_dst_ring %d\n",
-			    sc->sc_dev.dv_xname, i);
-			return ret;
-		}
+	ret = qwz_dp_srng_setup(sc, &dp->rx_refill_buf_ring.refill_buf_ring,
+	    HAL_RXDMA_BUF, 0, dp->mac_id, DP_RXDMA_BUF_RING_SIZE);
+	if (ret) {
+		printf("%s: failed to setup rx_refill_buf_ring\n",
+		    sc->sc_dev.dv_xname);
+		return ret;
+	}
 
-		srng = &dp->tx_mon_dst_ring[i];
-		ret = qwz_dp_srng_setup(sc, srng, HAL_TX_MONITOR_DST, 0,
-		    dp->mac_id + i, DP_TX_MONITOR_DEST_RING_SIZE);
-		if (ret) {
-			printf("%s: failed to setup "
-			    "tx_mon_dst_ring %d\n",
-			    sc->sc_dev.dv_xname, i);
-			return ret;
+	if (sc->hw_params.rx_mac_buf_ring) {
+		for (i = 0; i < sc->hw_params.num_rxmda_per_pdev; i++) {
+			ret = qwz_dp_srng_setup(sc, &dp->rx_mac_buf_ring[i],
+			    HAL_RXDMA_BUF, 1, dp->mac_id + i, 1024);
+			if (ret) {
+				printf("%s: failed to setup "
+				    "rx_mac_buf_ring %d\n",
+				    sc->sc_dev.dv_xname, i);
+				return ret;
+			}
 		}
 	}
 
+	for (i = 0; i < sc->hw_params.num_rxmda_per_pdev; i++) {
+		ret = qwz_dp_srng_setup(sc, &dp->rxdma_err_dst_ring[i],
+		    HAL_RXDMA_DST, 0, dp->mac_id + i,
+		    DP_RXDMA_ERR_DST_RING_SIZE);
+		if (ret) {
+			printf("%s: failed to setup rxdma_err_dst_ring %d\n",
+			   sc->sc_dev.dv_xname, i);
+			return ret;
+		}
+	}
 #if 0
 	for (i = 0; i < sc->hw_params.num_rxmda_per_pdev; i++) {
 		srng = &dp->rx_mon_status_refill_ring[i].refill_buf_ring;
@@ -15022,40 +15310,41 @@ qwz_dp_rx_pdev_srng_alloc(struct qwz_softc *sc)
 			return ret;
 		}
 	}
+#endif
 	/* if rxdma1_enable is false, then it doesn't need
 	 * to setup rxdam_mon_buf_ring, rxdma_mon_dst_ring
 	 * and rxdma_mon_desc_ring.
-	 * init reap timer for WCN7850.
+	 * init reap timer for QCA6390.
 	 */
 	if (!sc->hw_params.rxdma1_enable) {
 		timeout_set(&sc->mon_reap_timer, qwz_dp_service_mon_ring, sc);
 		return 0;
 	}
-
-	ret = ath12k_dp_srng_setup(ar->ab,
+#if 0
+	ret = ath11k_dp_srng_setup(ar->ab,
 				   &dp->rxdma_mon_buf_ring.refill_buf_ring,
 				   HAL_RXDMA_MONITOR_BUF, 0, dp->mac_id,
 				   DP_RXDMA_MONITOR_BUF_RING_SIZE);
 	if (ret) {
-		ath12k_warn(ar->ab,
+		ath11k_warn(ar->ab,
 			    "failed to setup HAL_RXDMA_MONITOR_BUF\n");
 		return ret;
 	}
 
-	ret = ath12k_dp_srng_setup(ar->ab, &dp->rxdma_mon_dst_ring,
+	ret = ath11k_dp_srng_setup(ar->ab, &dp->rxdma_mon_dst_ring,
 				   HAL_RXDMA_MONITOR_DST, 0, dp->mac_id,
 				   DP_RXDMA_MONITOR_DST_RING_SIZE);
 	if (ret) {
-		ath12k_warn(ar->ab,
+		ath11k_warn(ar->ab,
 			    "failed to setup HAL_RXDMA_MONITOR_DST\n");
 		return ret;
 	}
 
-	ret = ath12k_dp_srng_setup(ar->ab, &dp->rxdma_mon_desc_ring,
+	ret = ath11k_dp_srng_setup(ar->ab, &dp->rxdma_mon_desc_ring,
 				   HAL_RXDMA_MONITOR_DESC, 0, dp->mac_id,
 				   DP_RXDMA_MONITOR_DESC_RING_SIZE);
 	if (ret) {
-		ath12k_warn(ar->ab,
+		ath11k_warn(ar->ab,
 			    "failed to setup HAL_RXDMA_MONITOR_DESC\n");
 		return ret;
 	}
@@ -15064,8 +15353,7 @@ qwz_dp_rx_pdev_srng_alloc(struct qwz_softc *sc)
 }
 
 void
-qwz_dp_rxdma_mon_buf_ring_free(struct qwz_softc *sc,
-    struct dp_rxdma_mon_ring *rx_ring)
+qwz_dp_rxdma_buf_ring_free(struct qwz_softc *sc, struct dp_rxdma_ring *rx_ring)
 {
 	int i;
 
@@ -15093,10 +15381,28 @@ qwz_dp_rxdma_mon_buf_ring_free(struct qwz_softc *sc,
 }
 
 void
+qwz_dp_rxdma_pdev_buf_free(struct qwz_softc *sc, int mac_id)
+{
+	struct qwz_pdev_dp *dp = &sc->pdev_dp;
+	struct dp_rxdma_ring *rx_ring = &dp->rx_refill_buf_ring;
+	int i;
+
+	qwz_dp_rxdma_buf_ring_free(sc, rx_ring);
+
+	rx_ring = &dp->rxdma_mon_buf_ring;
+	qwz_dp_rxdma_buf_ring_free(sc, rx_ring);
+
+	for (i = 0; i < sc->hw_params.num_rxmda_per_pdev; i++) {
+		rx_ring = &dp->rx_mon_status_refill_ring[i];
+		qwz_dp_rxdma_buf_ring_free(sc, rx_ring);
+	}
+}
+
+void
 qwz_hal_rx_buf_addr_info_set(void *desc, uint64_t paddr, uint32_t cookie,
     uint8_t manager)
 {
-	struct ath12k_buffer_addr *binfo = (struct ath12k_buffer_addr *)desc;
+	struct ath11k_buffer_addr *binfo = (struct ath11k_buffer_addr *)desc;
 	uint32_t paddr_lo, paddr_hi;
 
 	paddr_lo = paddr & 0xffffffff;
@@ -15111,7 +15417,7 @@ void
 qwz_hal_rx_buf_addr_info_get(void *desc, uint64_t *paddr, uint32_t *cookie,
     uint8_t *rbm)
 {
-	struct ath12k_buffer_addr *binfo = (struct ath12k_buffer_addr *)desc;
+	struct ath11k_buffer_addr *binfo = (struct ath11k_buffer_addr *)desc;
 
 	*paddr = (((uint64_t)FIELD_GET(BUFFER_ADDR_INFO1_ADDR,
 	    binfo->info1)) << 32) |
@@ -15121,7 +15427,7 @@ qwz_hal_rx_buf_addr_info_get(void *desc, uint64_t *paddr, uint32_t *cookie,
 }
 
 int
-qwz_next_free_rxbuf_idx(struct dp_rxdma_mon_ring *rx_ring)
+qwz_next_free_rxbuf_idx(struct dp_rxdma_ring *rx_ring)
 {
 	int i, idx;
 
@@ -15135,24 +15441,44 @@ qwz_next_free_rxbuf_idx(struct dp_rxdma_mon_ring *rx_ring)
 }
 
 int
-qwz_dp_mon_buf_replenish(struct qwz_softc *sc,
-    struct dp_rxdma_mon_ring *buf_ring, int req_entries)
+qwz_dp_rxbufs_replenish(struct qwz_softc *sc, int mac_id,
+    struct dp_rxdma_ring *rx_ring, int req_entries,
+    enum hal_rx_buf_return_buf_manager mgr)
 {
 	struct hal_srng *srng;
-	struct hal_mon_buf_ring *mon_buf;
+	uint32_t *desc;
 	struct mbuf *m;
+	int num_free;
+	int num_remain;
 	int ret, idx;
+	uint32_t cookie;
 	uint64_t paddr;
 	struct qwz_rx_data *rx_data;
 
-	srng = &sc->hal.srng_list[buf_ring->refill_buf_ring.ring_id];
+	req_entries = MIN(req_entries, rx_ring->bufs_max);
+
+	srng = &sc->hal.srng_list[rx_ring->refill_buf_ring.ring_id];
 #ifdef notyet
 	spin_lock_bh(&srng->lock);
 #endif
 	qwz_hal_srng_access_begin(sc, srng);
 
-	while (req_entries > 0) {
+	num_free = qwz_hal_srng_src_num_free(sc, srng, 1);
+	if (!req_entries && (num_free > (rx_ring->bufs_max * 3) / 4))
+		req_entries = num_free;
+
+	req_entries = MIN(num_free, req_entries);
+	num_remain = req_entries;
+
+	while (num_remain > 0) {
 		const size_t size = DP_RX_BUFFER_SIZE;
+
+		idx = qwz_next_free_rxbuf_idx(rx_ring);
+		if (idx == -1)
+			break;
+
+		rx_data = &rx_ring->rx_data[idx];
+		KASSERT(rx_data->map);
 
 		m = m_gethdr(M_DONTWAIT, MT_DATA);
 		if (m == NULL)
@@ -15166,19 +15492,7 @@ qwz_dp_mon_buf_replenish(struct qwz_softc *sc,
 			goto fail_free_mbuf;
 
 		M_SETLEN(m, size);
-
-		idx = qwz_next_free_rxbuf_idx(buf_ring);
-		if (idx == -1)
-			goto fail_free_mbuf;
-
-		rx_data = &buf_ring->rx_data[idx];
-		if (rx_data->map == NULL) {
-			ret = bus_dmamap_create(sc->sc_dmat, size, 1,
-			    size, 0, BUS_DMA_NOWAIT, &rx_data->map);
-			if (ret)
-				goto fail_free_mbuf;
-		}
-
+		
 		ret = bus_dmamap_load_mbuf(sc->sc_dmat, rx_data->map, m,
 		    BUS_DMA_READ | BUS_DMA_NOWAIT);
 		if (ret) {
@@ -15187,20 +15501,21 @@ qwz_dp_mon_buf_replenish(struct qwz_softc *sc,
 			goto fail_free_mbuf;
 		}
 
-		mon_buf = (struct hal_mon_buf_ring *)(qwz_hal_srng_src_get_next_entry(sc, srng));
-		if (!mon_buf)
+		desc = qwz_hal_srng_src_get_next_entry(sc, srng);
+		if (!desc)
 			goto fail_dma_unmap;
 
 		rx_data->m = m;
 		m = NULL;
 
-		clrbit(buf_ring->freemap, idx);
-		req_entries--;
+		cookie = FIELD_PREP(DP_RXDMA_BUF_COOKIE_PDEV_ID, mac_id) |
+		    FIELD_PREP(DP_RXDMA_BUF_COOKIE_BUF_ID, idx);
+
+		clrbit(rx_ring->freemap, idx);
+		num_remain--;
 
 		paddr = rx_data->map->dm_segs[0].ds_addr;
-		mon_buf->paddr_lo = htole32(paddr);
-		mon_buf->paddr_hi = htole32(paddr >> 32);
-		mon_buf->cookie = FIELD_PREP(DP_RXDMA_BUF_COOKIE_BUF_ID, idx);
+		qwz_hal_rx_buf_addr_info_set(desc, paddr, cookie, mgr);
 	}
 
 	qwz_hal_srng_access_end(sc, srng);
@@ -15222,157 +15537,68 @@ fail_free_mbuf:
 }
 
 int
-qwz_dp_rxbufs_replenish(struct qwz_softc *sc,
-    struct dp_rxdma_ring *rx_ring, void *list,
-    int req_entries)
+qwz_dp_rxdma_ring_buf_setup(struct qwz_softc *sc,
+    struct dp_rxdma_ring *rx_ring, uint32_t ringtype)
 {
-	struct qwz_dp *dp = &sc->dp;
-	TAILQ_HEAD(, ath12k_rx_desc_info) *used_list = (decltype(used_list))list;
-	struct hal_srng *srng;
-	uint32_t *desc;
-	struct mbuf *m;
-	int num_free;
-	int num_remain;
-	int num_cut;
-	int ret = 0;
-	uint32_t cookie;
-	uint64_t paddr;
-	struct ath12k_rx_desc_info *rx_desc;
-	enum hal_rx_buf_return_buf_manager mgr = sc->hw_params.hal_params->rx_buf_rbm;
-
-	req_entries = MIN(req_entries, rx_ring->bufs_max);
-
-	srng = &sc->hal.srng_list[rx_ring->refill_buf_ring.ring_id];
-#ifdef notyet
-	spin_lock_bh(&srng->lock);
-#endif
-	qwz_hal_srng_access_begin(sc, srng);
-
-	num_free = qwz_hal_srng_src_num_free(sc, srng, 1);
-	if (!req_entries && (num_free > (rx_ring->bufs_max * 3) / 4))
-		req_entries = num_free;
-
-	req_entries = MIN(num_free, req_entries);
-	num_remain = req_entries;
-
-	if (!num_remain)
-		goto done;
-
-	if (TAILQ_EMPTY(used_list)) {
-		for (num_cut = 0; num_cut < num_remain; num_cut++) {
-			rx_desc = TAILQ_FIRST(&dp->rx_desc_free_list);
-			if (rx_desc == NULL)
-				break;
-			TAILQ_REMOVE(&dp->rx_desc_free_list, rx_desc, entry);
-			TAILQ_INSERT_TAIL(used_list, rx_desc, entry);
-		}
-		num_remain = num_cut;
-	}
-
-	while (num_remain > 0) {
-		const size_t size = DP_RX_BUFFER_SIZE;
-
-		rx_desc = TAILQ_FIRST(used_list);
-		if (rx_desc == NULL)
-			break;
-
-		m = m_gethdr(M_DONTWAIT, MT_DATA);
-		if (m == NULL)
-			goto fail_free_mbuf;
-
-		if (size <= MCLBYTES)
-			MCLGET(m, M_DONTWAIT);
-		else
-			MCLGETL(m, M_DONTWAIT, size);
-		if ((M_FLAGS(m) & M_EXT) == 0)
-			goto fail_free_mbuf;
-
-		M_SETLEN(m, size);
-
-		ret = bus_dmamap_load_mbuf(sc->sc_dmat, rx_desc->map, m,
-		    BUS_DMA_READ | BUS_DMA_NOWAIT);
-		if (ret) {
-			printf("%s: can't map mbuf (error %d)\n",
-			    sc->sc_dev.dv_xname, ret);
-			goto fail_free_mbuf;
-		}
-
-		/*
-		 * Invalidate any stale cache lines covering this buffer
-		 * before the FW writes RX data into it.
-		 */
-		bus_dmamap_sync(sc->sc_dmat, rx_desc->map, 0,
-		    rx_desc->map->dm_mapsize, BUS_DMASYNC_PREREAD);
-
-		cookie = rx_desc->cookie;
-
-		desc = (uint32_t *)(qwz_hal_srng_src_get_next_entry(sc, srng));
-		if (!desc)
-			goto fail_dma_unmap;
-
-		TAILQ_REMOVE(used_list, rx_desc, entry);
-
-		rx_desc->m = m;
-		rx_desc->in_use = 1;
-		m = NULL;
-
-		num_remain--;
-
-		paddr = rx_desc->map->dm_segs[0].ds_addr;
-		qwz_hal_rx_buf_addr_info_set(desc, paddr, cookie, mgr);
-	}
-
-	goto done;
-
-fail_dma_unmap:
-	bus_dmamap_unload(sc->sc_dmat, rx_desc->map);
-fail_free_mbuf:
-	m_free(m);
-	ret = ENOBUFS;
-done:
-	qwz_hal_srng_access_end(sc, srng);
-	TAILQ_CONCAT(&dp->rx_desc_free_list, used_list, entry);
-#ifdef notyet
-	spin_unlock_bh(&srng->lock);
-#endif
-	return ret;
-}
-
-int
-qwz_dp_rxdma_mon_ring_buf_setup(struct qwz_softc *sc,
-    struct dp_rxdma_mon_ring *rx_ring, uint32_t ringtype)
-{
-	int num_entries;
+	struct qwz_pdev_dp *dp = &sc->pdev_dp;
+	int num_entries, i;
+	int ret;
 
 	num_entries = rx_ring->refill_buf_ring.size /
 	    qwz_hal_srng_get_entrysize(sc, ringtype);
 
 	KASSERT(rx_ring->rx_data == NULL);
 	rx_ring->rx_data = mallocarray(num_entries, sizeof(rx_ring->rx_data[0]),
-	    M_DEVBUF, M_NOWAIT | M_ZERO);
-	if (rx_ring->rx_data == NULL)
-		return ENOMEM;
+	    M_DEVBUF, M_WAITOK | M_ZERO);
 
 	rx_ring->bufs_max = num_entries;
 	memset(rx_ring->freemap, 0xff, sizeof(rx_ring->freemap));
-	qwz_dp_mon_buf_replenish(sc, rx_ring, num_entries);
 
-	return 0;
+	for (i = 0; i < num_entries; i++) {
+		struct qwz_rx_data *rx_data = &rx_ring->rx_data[i];
+
+		ret = bus_dmamap_create(sc->sc_dmat, DP_RX_BUFFER_SIZE, 1,
+		    DP_RX_BUFFER_SIZE, 0, BUS_DMA_WAITOK | BUS_DMA_ALLOCNOW,
+		    &rx_data->map);
+		if (ret)
+			return ret;
+	}
+
+	return qwz_dp_rxbufs_replenish(sc, dp->mac_id, rx_ring, num_entries,
+	    sc->hw_params.hal_params->rx_buf_rbm);
 }
 
 int
-qwz_dp_rxdma_ring_buf_setup(struct qwz_softc *sc,
-    struct dp_rxdma_ring *rx_ring)
+qwz_dp_rxdma_pdev_buf_setup(struct qwz_softc *sc)
 {
-	TAILQ_HEAD(, ath12k_rx_desc_info) list;
-	int num_entries;
+	struct qwz_pdev_dp *dp = &sc->pdev_dp;
+	struct dp_rxdma_ring *rx_ring;
+	int ret;
+#if 0
+	int i;
+#endif
 
-	TAILQ_INIT(&list);
-	num_entries = rx_ring->refill_buf_ring.size /
-	    qwz_hal_srng_get_entrysize(sc, HAL_RXDMA_BUF);
+	rx_ring = &dp->rx_refill_buf_ring;
+	ret = qwz_dp_rxdma_ring_buf_setup(sc, rx_ring, HAL_RXDMA_BUF);
+	if (ret)
+		return ret;
 
-	qwz_dp_rxbufs_replenish(sc, rx_ring, &list, 0);
-
+	if (sc->hw_params.rxdma1_enable) {
+		rx_ring = &dp->rxdma_mon_buf_ring;
+		ret = qwz_dp_rxdma_ring_buf_setup(sc, rx_ring,
+		    HAL_RXDMA_MONITOR_BUF);
+		if (ret)
+			return ret;
+	}
+#if 0
+	for (i = 0; i < sc->hw_params.num_rxmda_per_pdev; i++) {
+		rx_ring = &dp->rx_mon_status_refill_ring[i];
+		ret = qwz_dp_rxdma_ring_buf_setup(sc, rx_ring,
+		    HAL_RXDMA_MONITOR_STATUS);
+		if (ret)
+			return ret;
+	}
+#endif
 	return 0;
 }
 
@@ -15380,6 +15606,7 @@ void
 qwz_dp_rx_pdev_free(struct qwz_softc *sc, int mac_id)
 {
 	qwz_dp_rx_pdev_srng_free(sc, mac_id);
+	qwz_dp_rxdma_pdev_buf_free(sc, mac_id);
 }
 
 bus_addr_t
@@ -15421,19 +15648,25 @@ qwz_dp_tx_get_ring_id_type(struct qwz_softc *sc, int mac_id, uint32_t ring_id,
     enum hal_ring_type ring_type, enum htt_srng_ring_type *htt_ring_type,
     enum htt_srng_ring_id *htt_ring_id)
 {
+	int lmac_ring_id_offset = 0;
+
 	switch (ring_type) {
 	case HAL_RXDMA_BUF:
-		/* for WCN7850, host fills rx buffer to fw and fw fills to
+		lmac_ring_id_offset = mac_id * HAL_SRNG_RINGS_PER_LMAC;
+
+		/* for QCA6390, host fills rx buffer to fw and fw fills to
 		 * rxbuf ring for each rxdma
 		 */
 		if (!sc->hw_params.rx_mac_buf_ring) {
-			if (!(ring_id == HAL_SRNG_SW2RXDMA_BUF0 ||
-			    ring_id == HAL_SRNG_SW2RXDMA_BUF1))
+			if (!(ring_id == (HAL_SRNG_RING_ID_WMAC1_SW2RXDMA0_BUF +
+			    lmac_ring_id_offset) ||
+			    ring_id == (HAL_SRNG_RING_ID_WMAC1_SW2RXDMA1_BUF +
+			    lmac_ring_id_offset)))
 				return EINVAL;
 			*htt_ring_id = HTT_RXDMA_HOST_BUF_RING;
 			*htt_ring_type = HTT_SW_TO_HW_RING;
 		} else {
-			if (ring_id == HAL_SRNG_SW2RXDMA_BUF0) {
+			if (ring_id == HAL_SRNG_RING_ID_WMAC1_SW2RXDMA0_BUF) {
 				*htt_ring_id = HTT_HOST1_TO_FW_RXBUF_RING;
 				*htt_ring_type = HTT_SW_TO_SW_RING;
 			} else {
@@ -15501,7 +15734,7 @@ qwz_dp_tx_htt_srng_setup(struct qwz_softc *sc, uint32_t ring_id, int mac_id,
 		goto err_free;
 
 	cmd = (struct htt_srng_setup_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr));
+	    sizeof(struct ath11k_htc_hdr));
 	cmd->info0 = FIELD_PREP(HTT_SRNG_SETUP_CMD_INFO0_MSG_TYPE,
 	    HTT_H2T_MSG_TYPE_SRING_SETUP);
 	if (htt_ring_type == HTT_SW_TO_HW_RING ||
@@ -15597,7 +15830,7 @@ qwz_dp_tx_htt_h2t_ppdu_stats_req(struct qwz_softc *sc, uint32_t mask,
 			return ENOMEM;
 
 		cmd = (struct htt_ppdu_stats_cfg_cmd *)(mtod(m, uint8_t *) +
-		    sizeof(struct ath12k_htc_hdr));
+		    sizeof(struct ath11k_htc_hdr));
 		cmd->msg = FIELD_PREP(HTT_PPDU_STATS_CFG_MSG_TYPE,
 				      HTT_H2T_MSG_TYPE_PPDU_STATS_CFG);
 
@@ -15643,7 +15876,7 @@ qwz_dp_tx_htt_rx_filter_setup(struct qwz_softc *sc, uint32_t ring_id,
 		goto err_free;
 
 	cmd = (struct htt_rx_ring_selection_cfg_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr));
+	    sizeof(struct ath11k_htc_hdr));
 	cmd->info0 = FIELD_PREP(HTT_RX_RING_SELECTION_CFG_CMD_INFO0_MSG_TYPE,
 	    HTT_H2T_MSG_TYPE_RX_RING_SELECTION_CFG);
 	if (htt_ring_type == HTT_SW_TO_HW_RING ||
@@ -15662,68 +15895,14 @@ qwz_dp_tx_htt_rx_filter_setup(struct qwz_softc *sc, uint32_t ring_id,
 	    !!(params.flags & HAL_SRNG_FLAGS_MSI_SWAP));
 	cmd->info0 |= FIELD_PREP(HTT_RX_RING_SELECTION_CFG_CMD_INFO0_PS,
 	    !!(params.flags & HAL_SRNG_FLAGS_DATA_TLV_SWAP));
-	cmd->info0 |= FIELD_PREP(
-	    HTT_RX_RING_SELECTION_CFG_CMD_INFO0_OFFSET_VALID,
-	    !!tlv_filter->offset_valid);
-	/* Monitor-mode bits (zero for the station filter, as before). */
-	cmd->info0 |= FIELD_PREP(
-	    HTT_RX_RING_SELECTION_CFG_CMD_INFO0_DROP_THRES_VAL,
-	    !!tlv_filter->drop_threshold_valid);
-	cmd->info0 |= FIELD_PREP(HTT_RX_RING_SELECTION_CFG_CMD_INFO0_EN_RXMON,
-	    !!tlv_filter->en_rxmon);
 
 	cmd->info1 = FIELD_PREP(HTT_RX_RING_SELECTION_CFG_CMD_INFO1_BUF_SIZE,
 	    rx_buf_size);
-	cmd->info1 |= FIELD_PREP(HTT_RX_RING_SELECTION_CFG_CMD_INFO1_CONF_LEN_MGMT,
-	    tlv_filter->conf_len_mgmt);
-	cmd->info1 |= FIELD_PREP(HTT_RX_RING_SELECTION_CFG_CMD_INFO1_CONF_LEN_CTRL,
-	    tlv_filter->conf_len_ctrl);
-	cmd->info1 |= FIELD_PREP(HTT_RX_RING_SELECTION_CFG_CMD_INFO1_CONF_LEN_DATA,
-	    tlv_filter->conf_len_data);
-	cmd->info2 = FIELD_PREP(HTT_RX_RING_SELECTION_CFG_CMD_INFO2_DROP_THRESHOLD,
-	    tlv_filter->rx_drop_threshold);
-	cmd->info2 |= FIELD_PREP(HTT_RX_RING_SELECTION_CFG_CMD_INFO2_EN_LOG_MGMT_TYPE,
-	    !!tlv_filter->enable_log_mgmt_type);
-	cmd->info2 |= FIELD_PREP(HTT_RX_RING_SELECTION_CFG_CMD_INFO2_EN_CTRL_TYPE,
-	    !!tlv_filter->enable_log_ctrl_type);
-	cmd->info2 |= FIELD_PREP(HTT_RX_RING_SELECTION_CFG_CMD_INFO2_EN_LOG_DATA_TYPE,
-	    !!tlv_filter->enable_log_data_type);
-	cmd->info3 = FIELD_PREP(HTT_RX_RING_SELECTION_CFG_CMD_INFO3_EN_TLV_PKT_OFFSET,
-	    !!tlv_filter->enable_rx_tlv_offset);
-	cmd->info3 |= FIELD_PREP(HTT_RX_RING_SELECTION_CFG_CMD_INFO3_PKT_TLV_OFFSET,
-	    tlv_filter->rx_tlv_offset);
 	cmd->pkt_type_en_flags0 = tlv_filter->pkt_filter_flags0;
 	cmd->pkt_type_en_flags1 = tlv_filter->pkt_filter_flags1;
 	cmd->pkt_type_en_flags2 = tlv_filter->pkt_filter_flags2;
 	cmd->pkt_type_en_flags3 = tlv_filter->pkt_filter_flags3;
 	cmd->rx_filter_tlv = tlv_filter->rx_filter;
-
-	if (tlv_filter->offset_valid) {
-		cmd->rx_packet_offset = FIELD_PREP(
-		    HTT_RX_RING_SELECTION_CFG_RX_PACKET_OFFSET,
-		    tlv_filter->rx_packet_offset);
-		cmd->rx_packet_offset |= FIELD_PREP(
-		    HTT_RX_RING_SELECTION_CFG_RX_HEADER_OFFSET,
-		    tlv_filter->rx_header_offset);
-
-		cmd->rx_mpdu_offset = FIELD_PREP(
-		    HTT_RX_RING_SELECTION_CFG_RX_MPDU_END_OFFSET,
-		    tlv_filter->rx_mpdu_end_offset);
-		cmd->rx_mpdu_offset |= FIELD_PREP(
-		    HTT_RX_RING_SELECTION_CFG_RX_MPDU_START_OFFSET,
-		    tlv_filter->rx_mpdu_start_offset);
-
-		cmd->rx_msdu_offset = FIELD_PREP(
-		    HTT_RX_RING_SELECTION_CFG_RX_MSDU_END_OFFSET,
-		    tlv_filter->rx_msdu_end_offset);
-		cmd->rx_msdu_offset |= FIELD_PREP(
-		    HTT_RX_RING_SELECTION_CFG_RX_MSDU_START_OFFSET,
-		    tlv_filter->rx_msdu_start_offset);
-
-		cmd->rx_attn_offset = FIELD_PREP(
-		    HTT_RX_RING_SELECTION_CFG_RX_ATTENTION_OFFSET,
-		    tlv_filter->rx_attn_offset);
-	}
 
 	ret = qwz_htc_send(&sc->htc, sc->dp.eid, m);
 	if (ret)
@@ -15745,9 +15924,6 @@ qwz_dp_rx_pdev_alloc(struct qwz_softc *sc, int mac_id)
 	int i;
 	int ret;
 
-	if (!sc->hw_params.rxdma1_enable)
-		return 0;
-
 	ret = qwz_dp_rx_pdev_srng_alloc(sc);
 	if (ret) {
 		printf("%s: failed to setup rx srngs: %d\n",
@@ -15755,86 +15931,17 @@ qwz_dp_rx_pdev_alloc(struct qwz_softc *sc, int mac_id)
 		return ret;
 	}
 
-	for (i = 0; i < sc->hw_params.num_rxmda_per_pdev; i++) {
-		ring_id = dp->rxdma_mon_dst_ring[i].ring_id;
-		ret = qwz_dp_tx_htt_srng_setup(sc, ring_id, mac_id + i,
-		    HAL_RXDMA_MONITOR_DST);
-		if (ret) {
-			printf("%s: failed to configure "
-			    "rxdma_mon_dst_ring %d %d\n",
-			    sc->sc_dev.dv_xname, i, ret);
-			return ret;
-		}
-	}
-
-	return 0;
-}
-
-int
-qwz_dp_rxdma_ring_sel_config_wcn7850(struct qwz_softc *sc)
-{
-	struct qwz_dp *dp = &sc->dp;
-	struct htt_rx_ring_tlv_filter tlv_filter = { 0 };
-	uint32_t ring_id;
-	int i, ret = 0;
-
-	tlv_filter.rx_filter = HTT_RX_FILTER_TLV_FLAGS_MPDU_START |
-	    HTT_RX_FILTER_TLV_FLAGS_RX_PACKET |
-	    HTT_RX_FILTER_TLV_FLAGS_MSDU_END;
-	tlv_filter.pkt_filter_flags2 = HTT_RX_FP_CTRL_PKT_FILTER_TLV_FLAGS2_BAR;
-	tlv_filter.pkt_filter_flags3 = HTT_RX_FP_DATA_FILTER_FLASG3;
-
-	/*
-	 * WCN7850 FW requires explicit RX TLV offsets within our
-	 * hal_rx_desc layout.  Without these the FW DMAs the various
-	 * RX TLVs at default offsets that don't match our struct
-	 * layout, internal FW state corrupts as packets flow, and the
-	 * dlpager eventually faults at a stale function pointer.
-	 * Mirror of Linux ath12k_dp_rxdma_ring_sel_config_wcn7850.
-	 */
-	tlv_filter.offset_valid = 1;
-	/*
-	 * rx_packet_offset uses sc->hal.hal_desc_sz (=512 on WCN7850),
-	 * NOT sizeof(struct hal_rx_desc) (=472).  WCN7850 FW empirically
-	 * places the packet at offset 512 even though our struct is only
-	 * 472; using sizeof here would tell the FW to DMA the packet 40
-	 * bytes earlier than our driver reads it from, and EAPOL never
-	 * reaches net80211 -> 4-way handshake never starts.
-	 */
-	tlv_filter.rx_packet_offset = sc->hal.hal_desc_sz;
-	tlv_filter.rx_header_offset =
-	    offsetof(struct hal_rx_desc_wcn7850, pkt_hdr_tlv);
-	tlv_filter.rx_mpdu_start_offset =
-	    offsetof(struct hal_rx_desc_wcn7850, mpdu_start_tag);
-	tlv_filter.rx_msdu_end_offset =
-	    offsetof(struct hal_rx_desc_wcn7850, msdu_end_tag);
-
-	for (i = 0; i < sc->hw_params.num_rxmda_per_pdev; i++) {
-		ring_id = dp->rx_mac_buf_ring[i].ring_id;
-		ret = qwz_dp_tx_htt_rx_filter_setup(sc, ring_id, i,
-		    HAL_RXDMA_BUF, DP_RXDMA_REFILL_RING_SIZE, &tlv_filter);
-		if (ret) {
-			printf("%s: failed to configure rx_mac_buf_ring%d "
-			    "filter %d\n", sc->sc_dev.dv_xname, i, ret);
-			return ret;
-		}
-	}
-
-	return ret;
-}
-
-int
-qwz_dp_rx_htt_setup(struct qwz_softc *sc)
-{
-	struct qwz_dp *dp = &sc->dp;
-	uint32_t ring_id;
-	int i, ret;
-
-	/* TODO: Need to verify the HTT setup for QCN9224 */
-	ring_id = dp->rx_refill_buf_ring.refill_buf_ring.ring_id;
-	ret = qwz_dp_tx_htt_srng_setup(sc, ring_id, 0, HAL_RXDMA_BUF);
+	ret = qwz_dp_rxdma_pdev_buf_setup(sc);
 	if (ret) {
-		printf("%s: failed to configure rx_refill_buf_ring %d\n",
+		printf("%s: failed to setup rxdma ring: %d\n",
+		    sc->sc_dev.dv_xname, ret);
+		return ret;
+	}
+
+	ring_id = dp->rx_refill_buf_ring.refill_buf_ring.ring_id;
+	ret = qwz_dp_tx_htt_srng_setup(sc, ring_id, mac_id, HAL_RXDMA_BUF);
+	if (ret) {
+		printf("%s: failed to configure rx_refill_buf_ring: %d\n",
 		    sc->sc_dev.dv_xname, ret);
 		return ret;
 	}
@@ -15842,27 +15949,82 @@ qwz_dp_rx_htt_setup(struct qwz_softc *sc)
 	if (sc->hw_params.rx_mac_buf_ring) {
 		for (i = 0; i < sc->hw_params.num_rxmda_per_pdev; i++) {
 			ring_id = dp->rx_mac_buf_ring[i].ring_id;
-			ret = qwz_dp_tx_htt_srng_setup(sc, ring_id, i,
-			    HAL_RXDMA_BUF);
+			ret = qwz_dp_tx_htt_srng_setup(sc, ring_id,
+			    mac_id + i, HAL_RXDMA_BUF);
 			if (ret) {
-				printf("%s: failed to configure rx_mac_buf_ring"
-				    "%d %d\n", sc->sc_dev.dv_xname, i, ret);
+				printf("%s: failed to configure "
+				    "rx_mac_buf_ring%d: %d\n",
+				    sc->sc_dev.dv_xname, i, ret);
 				return ret;
 			}
 		}
 	}
 
-	for (i = 0; i < sc->hw_params.num_rxdma_dst_ring; i++) {
+	for (i = 0; i < sc->hw_params.num_rxmda_per_pdev; i++) {
 		ring_id = dp->rxdma_err_dst_ring[i].ring_id;
-		ret = qwz_dp_tx_htt_srng_setup(sc, ring_id, i, HAL_RXDMA_DST);
+		ret = qwz_dp_tx_htt_srng_setup(sc, ring_id, mac_id + i,
+		    HAL_RXDMA_DST);
 		if (ret) {
-			printf("%s: failed to configure rxdma_err_dst_ring"
-			    "%d %d\n", sc->sc_dev.dv_xname, i, ret);
+			printf("%s: failed to configure "
+			    "rxdma_err_dest_ring%d %d\n",
+			    sc->sc_dev.dv_xname, i, ret);
 			return ret;
 		}
 	}
 
-	return qwz_dp_rxdma_ring_sel_config_wcn7850(sc);
+	if (!sc->hw_params.rxdma1_enable)
+		goto config_refill_ring;
+#if 0
+	ring_id = dp->rxdma_mon_buf_ring.refill_buf_ring.ring_id;
+	ret = ath11k_dp_tx_htt_srng_setup(ab, ring_id,
+					  mac_id, HAL_RXDMA_MONITOR_BUF);
+	if (ret) {
+		ath11k_warn(ab, "failed to configure rxdma_mon_buf_ring %d\n",
+			    ret);
+		return ret;
+	}
+	ret = ath11k_dp_tx_htt_srng_setup(ab,
+					  dp->rxdma_mon_dst_ring.ring_id,
+					  mac_id, HAL_RXDMA_MONITOR_DST);
+	if (ret) {
+		ath11k_warn(ab, "failed to configure rxdma_mon_dst_ring %d\n",
+			    ret);
+		return ret;
+	}
+	ret = ath11k_dp_tx_htt_srng_setup(ab,
+					  dp->rxdma_mon_desc_ring.ring_id,
+					  mac_id, HAL_RXDMA_MONITOR_DESC);
+	if (ret) {
+		ath11k_warn(ab, "failed to configure rxdma_mon_dst_ring %d\n",
+			    ret);
+		return ret;
+	}
+#endif
+config_refill_ring:
+#if 0
+	for (i = 0; i < sc->hw_params.num_rxmda_per_pdev; i++) {
+		ret = qwz_dp_tx_htt_srng_setup(sc,
+		    dp->rx_mon_status_refill_ring[i].refill_buf_ring.ring_id,
+		    mac_id + i, HAL_RXDMA_MONITOR_STATUS);
+		if (ret) {
+			printf("%s: failed to configure "
+			    "mon_status_refill_ring%d %d\n",
+			    sc->sc_dev.dv_xname, i, ret);
+			return ret;
+		}
+	}
+#endif
+	return 0;
+}
+
+void
+qwz_dp_mon_link_free(struct qwz_softc *sc)
+{
+	struct qwz_pdev_dp *dp = &sc->pdev_dp;
+	struct qwz_mon_data *pmon = &dp->mon_data;
+
+	qwz_dp_link_desc_cleanup(sc, pmon->link_desc_banks,
+	    HAL_RXDMA_MONITOR_DESC, &dp->rxdma_mon_desc_ring);
 }
 
 void
@@ -15874,6 +16036,8 @@ qwz_dp_pdev_free(struct qwz_softc *sc)
 
 	for (i = 0; i < sc->num_radios; i++)
 		qwz_dp_rx_pdev_free(sc, i);
+	
+	qwz_dp_mon_link_free(sc);
 }
 
 int
@@ -15891,17 +16055,9 @@ qwz_dp_pdev_alloc(struct qwz_softc *sc)
 		}
 	}
 
-	ret = qwz_dp_rx_htt_setup(sc);
-	if (ret) {
-		printf("%s: failed to setup rx htt %d\n",
-		    sc->sc_dev.dv_xname, ret);
-		goto err;
-	}
-
 	return 0;
 
 err:
-	qwz_power_down(sc);
 	qwz_dp_pdev_free(sc);
 
 	return ret;
@@ -15923,7 +16079,7 @@ qwz_dp_tx_htt_h2t_ver_req_msg(struct qwz_softc *sc)
 		return ENOMEM;
 
 	cmd = (struct htt_ver_req_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr));
+	    sizeof(struct ath11k_htc_hdr));
 	cmd->ver_reg_info = FIELD_PREP(HTT_VER_REQ_INFO_MSG_ID,
 	    HTT_H2T_MSG_TYPE_VERSION_REQ);
 
@@ -15979,97 +16135,6 @@ qwz_dp_update_vdev_search(struct qwz_softc *sc, struct qwz_vif *arvif)
 	}
 }
 
-/*
- * Compute the 32-bit TX bank config for this VDEV. Mirror of Linux
- * ath12k_wifi7_dp_tx_get_vdev_bank_config().
- */
-uint32_t
-qwz_dp_tx_get_vdev_bank_config(struct qwz_softc *sc, struct qwz_vif *arvif)
-{
-	uint32_t bank_config = 0;
-	enum hal_tcl_encap_type encap_type;
-
-	if (test_bit(ATH12K_FLAG_RAW_MODE, sc->sc_flags))
-		encap_type = HAL_TCL_ENCAP_TYPE_RAW;
-	else
-		encap_type = HAL_TCL_ENCAP_TYPE_NATIVE_WIFI;
-
-	bank_config |= FIELD_PREP(HAL_TX_BANK_CONFIG_ENCAP_TYPE, encap_type);
-	bank_config |= FIELD_PREP(HAL_TX_BANK_CONFIG_SRC_BUFFER_SWAP, 0) |
-	    FIELD_PREP(HAL_TX_BANK_CONFIG_LINK_META_SWAP, 0) |
-	    FIELD_PREP(HAL_TX_BANK_CONFIG_EPD, 0);
-
-	if (arvif->vdev_type == WMI_VDEV_TYPE_STA)
-		bank_config |= FIELD_PREP(HAL_TX_BANK_CONFIG_INDEX_LOOKUP_EN, 1);
-
-	bank_config |= FIELD_PREP(HAL_TX_BANK_CONFIG_ADDRX_EN,
-	    !!(arvif->hal_addr_search_flags & HAL_TX_ADDRX_EN)) |
-	    FIELD_PREP(HAL_TX_BANK_CONFIG_ADDRY_EN,
-	    !!(arvif->hal_addr_search_flags & HAL_TX_ADDRY_EN));
-
-	bank_config |= FIELD_PREP(HAL_TX_BANK_CONFIG_MESH_EN, 0) |
-	    FIELD_PREP(HAL_TX_BANK_CONFIG_VDEV_ID_CHECK_EN, 1);
-	bank_config |= FIELD_PREP(HAL_TX_BANK_CONFIG_DSCP_TIP_MAP_ID, 0);
-
-	return bank_config;
-}
-
-/*
- * Write the per-bank TX config register so the FW picks up the encap/
- * encrypt/search settings when it processes a tcl_data_cmd with this
- * bank_id. Mirror of Linux ath12k_wifi7_hal_tx_configure_bank_register().
- */
-void
-qwz_hal_tx_configure_bank_register(struct qwz_softc *sc, uint32_t bank_config,
-    uint8_t bank_id)
-{
-	sc->ops.write32(sc, HAL_TCL_SW_CONFIG_BANK_ADDR + 4 * bank_id,
-	    bank_config);
-}
-
-/*
- * Allocate (or reuse) a TX bank profile that matches the requested
- * bank_config. Configures the FW register on first use of a bank.
- * Returns -1 if no bank slot is available.
- */
-int
-qwz_dp_tx_get_bank_profile(struct qwz_softc *sc, struct qwz_vif *arvif)
-{
-	struct qwz_dp *dp = &sc->dp;
-	uint32_t bank_config = qwz_dp_tx_get_vdev_bank_config(sc, arvif);
-	int i, bank_id = -1, configure_register = 0;
-
-	for (i = 0; i < dp->num_bank_profiles; i++) {
-		if (dp->bank_profiles[i].is_configured &&
-		    dp->bank_profiles[i].bank_config == bank_config) {
-			bank_id = i;
-			goto inc_ref_and_return;
-		}
-		if (!dp->bank_profiles[i].is_configured ||
-		    dp->bank_profiles[i].num_users == 0) {
-			bank_id = i;
-			goto configure_and_return;
-		}
-	}
-
-	if (bank_id == -1) {
-		printf("%s: out of TX bank slots\n", sc->sc_dev.dv_xname);
-		return -1;
-	}
-
-configure_and_return:
-	dp->bank_profiles[bank_id].is_configured = 1;
-	dp->bank_profiles[bank_id].bank_config = bank_config;
-	configure_register = 1;
-inc_ref_and_return:
-	dp->bank_profiles[bank_id].num_users++;
-
-	if (configure_register)
-		qwz_hal_tx_configure_bank_register(sc, bank_config, bank_id);
-
-	return bank_id;
-}
-
 void
 qwz_dp_vdev_tx_attach(struct qwz_softc *sc, struct qwz_pdev *pdev,
     struct qwz_vif *arvif)
@@ -16082,23 +16147,14 @@ qwz_dp_vdev_tx_attach(struct qwz_softc *sc, struct qwz_pdev *pdev,
 	arvif->tcl_metadata &= ~HTT_TCL_META_DATA_VALID_HTT;
 
 	qwz_dp_update_vdev_search(sc, arvif);
-
-	/*
-	 * Allocate and configure a TX bank for this VDEV. The bank
-	 * register holds encap_type, encrypt_type, addrx/y_en, etc., and
-	 * the per-frame tcl_data_cmd descriptor only references it by
-	 * bank_id. WCN7850 (WiFi7) requires this; the older inline
-	 * encoding crashes the FW.
-	 */
-	arvif->bank_id = qwz_dp_tx_get_bank_profile(sc, arvif);
 }
 
 void
 qwz_dp_tx_status_parse(struct qwz_softc *sc, struct hal_wbm_release_ring *desc,
     struct hal_tx_status *ts)
 {
-	ts->buf_rel_source = (enum hal_wbm_rel_src_module)(FIELD_GET(HAL_WBM_RELEASE_INFO0_REL_SRC_MODULE,
-	    desc->info0));
+	ts->buf_rel_source = FIELD_GET(HAL_WBM_RELEASE_INFO0_REL_SRC_MODULE,
+	    desc->info0);
 	if (ts->buf_rel_source != HAL_WBM_REL_SRC_MODULE_FW &&
 	    ts->buf_rel_source != HAL_WBM_REL_SRC_MODULE_TQM)
 		return;
@@ -16106,8 +16162,8 @@ qwz_dp_tx_status_parse(struct qwz_softc *sc, struct hal_wbm_release_ring *desc,
 	if (ts->buf_rel_source == HAL_WBM_REL_SRC_MODULE_FW)
 		return;
 
-	ts->status = (enum hal_wbm_tqm_rel_reason)(FIELD_GET(HAL_WBM_RELEASE_INFO0_TQM_RELEASE_REASON,
-	    desc->info0));
+	ts->status = FIELD_GET(HAL_WBM_RELEASE_INFO0_TQM_RELEASE_REASON,
+	    desc->info0);
 	ts->ppdu_id = FIELD_GET(HAL_WBM_RELEASE_INFO1_TQM_STATUS_NUMBER,
 	    desc->info1);
 	ts->try_cnt = FIELD_GET(HAL_WBM_RELEASE_INFO1_TRANSMIT_COUNT,
@@ -16124,49 +16180,6 @@ qwz_dp_tx_status_parse(struct qwz_softc *sc, struct hal_wbm_release_ring *desc,
 		ts->rate_stats = 0;
 }
 
-/*
- * JL (join lifecycle), evidence only: whether a key-handshake frame was acknowledged. The stack logs that it queued
- * one (airport: rsn: eapol-key tx queued); this is the radio's answer. Only the status is printed, never the frame.
- */
-static int
-qwz_frame_is_eapol(struct mbuf *m)
-{
-	const struct ieee80211_frame *wh;
-	const uint8_t *p;
-	int hdrlen;
-
-	if (m == NULL || M_LEN(m) < (int)sizeof(*wh))
-		return 0;
-	wh = mtod(m, const struct ieee80211_frame *);
-	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_DATA)
-		return 0;
-	hdrlen = ieee80211_get_hdrlen(wh);
-	if (M_LEN(m) < hdrlen + 8)
-		return 0;
-	p = mtod(m, const uint8_t *) + hdrlen;
-	return p[0] == 0xaa && p[1] == 0xaa && p[2] == 0x03 && p[6] == 0x88 && p[7] == 0x8e;
-}
-
-/* status: a TQM release reason (0 = acknowledged), -1 = released with no verdict, -2 = the firmware's own completion says acknowledged, -3 = it says dropped or expired */
-static void
-qwz_eapol_tx_done(struct qwz_tx_data *tx_data, int status)
-{
-	static unsigned int lines;
-
-	if (!(tx_data->flags & QWZ_TXF_EAPOL))
-		return;
-	tx_data->flags &= ~QWZ_TXF_EAPOL;
-	if (!qwz_log_ratelimit(&lines, 96, 8))
-		return;
-	if (status == -1)
-		qwz_log("airport: rsn: eapol frame tx done: released by the firmware without a transmit status\n");
-	else if (status < -1)
-		qwz_log("airport: rsn: eapol frame tx done: firmware completion (%s)\n", status == -2 ? "acknowledged" : "not acknowledged: dropped or expired");
-	else
-		qwz_log("airport: rsn: eapol frame tx done: status %d (%s)\n", status,
-		    status == HAL_WBM_TQM_REL_REASON_FRAME_ACKED ? "acknowledged" : "not acknowledged");
-}
-
 void
 qwz_dp_tx_free_txbuf(struct qwz_softc *sc, int msdu_id,
     struct dp_tx_ring *tx_ring)
@@ -16180,25 +16193,17 @@ qwz_dp_tx_free_txbuf(struct qwz_softc *sc, int msdu_id,
 	tx_data = &tx_ring->data[msdu_id];
 
 	if (tx_data->m) {
-		bus_dmamap_sync(sc->sc_dmat, tx_data->map, 0,
-		    tx_data->map->dm_mapsize, BUS_DMASYNC_POSTWRITE);
 		bus_dmamap_unload(sc->sc_dmat, tx_data->map);
 		m_freem(tx_data->m);
 		tx_data->m = NULL;
 
-		if (tx_ring->queued > 0)
+		if (tx_ring->queued > 0) {
 			tx_ring->queued--;
-		if (tx_data->flags & QWZ_TXF_AWDL) {	/* M0 (C20): the AWDL in-flight tag goes with the slot */
-			tx_data->flags &= ~QWZ_TXF_AWDL;
-			if (sc->sc_awdl_inflight > 0)
-				sc->sc_awdl_inflight--;
-			sc->sc_stat[QWZ_STAT_AWDL_DONE]++;
+			if (tx_ring->queued == 0)
+				wakeup(&tx_ring->queued);
 		}
-		qwz_eapol_tx_done(tx_data, -1);	/* JL: released through an HTT completion, no TQM status */
 	}
 
-	if (tx_data->ni != NULL && tx_data->ni == sc->mon_dp_ni)	/* W5 probe: no status on this path: counted as not acknowledged */
-		qwz_mon_dp_done(sc, tx_data, msdu_id, NULL);
 	if (tx_data->ni) {
 		ieee80211_release_node(ic, tx_data->ni);
 		tx_data->ni = NULL;
@@ -16210,8 +16215,6 @@ qwz_dp_tx_htt_tx_complete_buf(struct qwz_softc *sc, struct dp_tx_ring *tx_ring,
     struct qwz_dp_htt_wbm_tx_status *ts)
 {
 	/* Not using Tx status info for now. Just free the buffer. */
-	if (ts->msdu_id < sc->hw_params.tx_ring_size)	/* JL: the verdict for a key-handshake frame, before the slot is freed */
-		qwz_eapol_tx_done(&tx_ring->data[ts->msdu_id], ts->acked ? -2 : -3);
 	qwz_dp_tx_free_txbuf(sc, ts->msdu_id, tx_ring);
 }
 
@@ -16223,13 +16226,10 @@ qwz_dp_tx_process_htt_tx_complete(struct qwz_softc *sc, void *desc,
 	struct qwz_dp_htt_wbm_tx_status ts = {0};
 	enum hal_wbm_htt_tx_comp_status wbm_status;
 
-	status_desc = (decltype(status_desc))(((uint8_t *)desc) + HTT_TX_WBM_COMP_STATUS_OFFSET);
+	status_desc = desc + HTT_TX_WBM_COMP_STATUS_OFFSET;
 
-	wbm_status = (enum hal_wbm_htt_tx_comp_status)(FIELD_GET(HTT_TX_WBM_COMP_INFO0_STATUS,
-	    status_desc->info0));
-
-	/* M0 (C19): the histogram of firmware-source completion statuses, slot 7 = anything above 6 */
-	sc->sc_stat[QWZ_STAT_HTT0 + (wbm_status < 7 ? wbm_status : 7)]++;
+	wbm_status = FIELD_GET(HTT_TX_WBM_COMP_INFO0_STATUS,
+	    status_desc->info0);
 
 	switch (wbm_status) {
 	case HAL_WBM_REL_HTT_TX_COMP_STATUS_OK:
@@ -16237,9 +16237,14 @@ qwz_dp_tx_process_htt_tx_complete(struct qwz_softc *sc, void *desc,
 	case HAL_WBM_REL_HTT_TX_COMP_STATUS_TTL:
 		ts.acked = (wbm_status == HAL_WBM_REL_HTT_TX_COMP_STATUS_OK);
 		ts.msdu_id = msdu_id;
-		ts.ack_rssi = FIELD_GET(HTT_TX_WBM_COMP_INFO2_ACK_RSSI,
-		    status_desc->info2);
-		ts.peer_id = HTT_INVALID_PEER_ID;
+		ts.ack_rssi = FIELD_GET(HTT_TX_WBM_COMP_INFO1_ACK_RSSI,
+		    status_desc->info1);
+
+		if (FIELD_GET(HTT_TX_WBM_COMP_INFO2_VALID, status_desc->info2))
+			ts.peer_id = FIELD_GET(HTT_TX_WBM_COMP_INFO2_SW_PEER_ID,
+			    status_desc->info2);
+		else
+			ts.peer_id = HTT_INVALID_PEER_ID;
 
 		qwz_dp_tx_htt_tx_complete_buf(sc, tx_ring, &ts);
 		break;
@@ -16252,18 +16257,9 @@ qwz_dp_tx_process_htt_tx_complete(struct qwz_softc *sc, void *desc,
 		 * use WDS offload functionality.
 		 */
 		break;
-	case HAL_WBM_REL_HTT_TX_COMP_STATUS_VDEVID_MISMATCH:	/* M0 (C19): new enum value, qwzreg.h after MEC_NOTIFY */
 	default:
-		/*
-		 * M0 (C19): the buffer came back from the firmware, so free the
-		 * slot (the mbuf, the DMA map, `queued` and the node reference
-		 * used to leak here). The status is printed as a number: the
-		 * value of VDEVID_MISMATCH is UNVERIFIED.
-		 */
-		if (qwz_log_ratelimit(&sc->sc_log_htt, 8, 256))
-			printf("%s: Unknown htt tx status %d (msdu %u): slot freed\n",
-			    sc->sc_dev.dv_xname, (int)wbm_status, msdu_id);
-		qwz_dp_tx_free_txbuf(sc, (int)msdu_id, tx_ring);
+		printf("%s: Unknown htt tx status %d\n",
+		    sc->sc_dev.dv_xname, wbm_status);
 		break;
 	}
 }
@@ -16276,21 +16272,21 @@ qwz_mac_hw_ratecode_to_legacy_rate(struct ieee80211_node *ni, uint8_t hw_rc,
 	int i;
 
 	if (preamble == WMI_RATE_PREAMBLE_CCK) {
-		hw_rc &= ~ATH12k_HW_RATECODE_CCK_SHORT_PREAM_MASK;
+		hw_rc &= ~ATH11k_HW_RATECODE_CCK_SHORT_PREAM_MASK;
 		switch (hw_rc) {
-			case ATH12K_HW_RATE_CCK_LP_1M:
+			case ATH11K_HW_RATE_CCK_LP_1M:
 				*rate = 2;
 				break;
-			case ATH12K_HW_RATE_CCK_LP_2M:
-			case ATH12K_HW_RATE_CCK_SP_2M:
+			case ATH11K_HW_RATE_CCK_LP_2M:
+			case ATH11K_HW_RATE_CCK_SP_2M:
 				*rate = 4;
 				break;
-			case ATH12K_HW_RATE_CCK_LP_5_5M:
-			case ATH12K_HW_RATE_CCK_SP_5_5M:
+			case ATH11K_HW_RATE_CCK_LP_5_5M:
+			case ATH11K_HW_RATE_CCK_SP_5_5M:
 				*rate = 11;
 				break;
-			case ATH12K_HW_RATE_CCK_LP_11M:
-			case ATH12K_HW_RATE_CCK_SP_11M:
+			case ATH11K_HW_RATE_CCK_LP_11M:
+			case ATH11K_HW_RATE_CCK_SP_11M:
 				*rate = 22;
 				break;
 			default:
@@ -16298,29 +16294,29 @@ qwz_mac_hw_ratecode_to_legacy_rate(struct ieee80211_node *ni, uint8_t hw_rc,
 		}
 	} else {
 		switch (hw_rc) {
-			case ATH12K_HW_RATE_OFDM_6M:
+			case ATH11K_HW_RATE_OFDM_6M:
 				*rate = 12;
 				break;
-			case ATH12K_HW_RATE_OFDM_9M:
+			case ATH11K_HW_RATE_OFDM_9M:
 				*rate = 18;
 				break;
-			case ATH12K_HW_RATE_OFDM_12M:
+			case ATH11K_HW_RATE_OFDM_12M:
 				*rate = 24;
 				break;
-			case ATH12K_HW_RATE_OFDM_18M:
+			case ATH11K_HW_RATE_OFDM_18M:
 				*rate = 36;
 				break;
-			case ATH12K_HW_RATE_OFDM_24M:
+			case ATH11K_HW_RATE_OFDM_24M:
 				*rate = 48;
 				break;
-			case ATH12K_HW_RATE_OFDM_36M:
+			case ATH11K_HW_RATE_OFDM_36M:
 				*rate = 72;
 				break;
-			case ATH12K_HW_RATE_OFDM_48M:
+			case ATH11K_HW_RATE_OFDM_48M:
 				*rate = 96;
 				break;
-			case ATH12K_HW_RATE_OFDM_54M:
-				*rate = 108;
+			case ATH11K_HW_RATE_OFDM_54M:
+				*rate = 104;
 				break;
 			default:
 				return EINVAL;
@@ -16352,33 +16348,21 @@ qwz_dp_tx_complete_msdu(struct qwz_softc *sc, struct dp_tx_ring *tx_ring,
 		return;
 	}
 
-	/* M0 (C19): the histogram of TQM release reasons, slot 7 = anything above 6 */
-	sc->sc_stat[QWZ_STAT_TQM0 + (ts->status < 7 ? ts->status : 7)]++;
-
 	if (tx_data->m) {
-		bus_dmamap_sync(sc->sc_dmat, tx_data->map, 0,
-		    tx_data->map->dm_mapsize, BUS_DMASYNC_POSTWRITE);
 		bus_dmamap_unload(sc->sc_dmat, tx_data->map);
 		m_freem(tx_data->m);
 		tx_data->m = NULL;
-
-		if (tx_ring->queued > 0)
+	
+		if (tx_ring->queued > 0) {
 			tx_ring->queued--;
-		if (tx_data->flags & QWZ_TXF_AWDL) {	/* M0 (C20): the AWDL in-flight tag goes with the slot */
-			tx_data->flags &= ~QWZ_TXF_AWDL;
-			if (sc->sc_awdl_inflight > 0)
-				sc->sc_awdl_inflight--;
-			sc->sc_stat[QWZ_STAT_AWDL_DONE]++;
+			if (tx_ring->queued == 0)
+				wakeup(&tx_ring->queued);
 		}
-		qwz_eapol_tx_done(tx_data, (int)ts->status);	/* JL */
 	}
 
 	if (tx_data->ni == NULL)
 		return;
 
-	qwz_awdl_tx_done_note(sc, tx_data, ts);
-	if (tx_data->ni == sc->mon_dp_ni)	/* W4 probe: a frame of the AirDrop cell's data path */
-		qwz_mon_dp_done(sc, tx_data, (int)msdu_id, ts);
 	pkt_type = FIELD_GET(HAL_TX_RATE_STATS_INFO0_PKT_TYPE, ts->rate_stats);
 	mcs = FIELD_GET(HAL_TX_RATE_STATS_INFO0_MCS, ts->rate_stats);
 	if (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11A ||
@@ -16386,25 +16370,22 @@ qwz_dp_tx_complete_msdu(struct qwz_softc *sc, struct dp_tx_ring *tx_ring,
 		if (qwz_mac_hw_ratecode_to_legacy_rate(tx_data->ni, mcs, pkt_type,
 		    &rateidx, &rate) == 0)
 			tx_data->ni->ni_txrate = rateidx;
-	} else if (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11N ||
-	    pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11AC)
+	} else if (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11N)
 		tx_data->ni->ni_txmcs = mcs;
 
+	/*
+	 * Update RSSI from ACK frames. The ack_rssi field contains
+	 * the signal strength of received ACK frames. If hardware
+	 * supports dB to dBm conversion, the value is already in dBm.
+	 * Otherwise, add the noise floor to convert from dB to dBm.
+	 */
 	if (ts->status == HAL_WBM_TQM_REL_REASON_FRAME_ACKED &&
 	    ts->ack_rssi != 0) {
 		int8_t rssi_dbm = (int8_t)ts->ack_rssi;
-
 		if (!isset(sc->wmi.svc_map,
 		    WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT))
-			rssi_dbm += ATH12K_DEFAULT_NOISE_FLOOR;
-		/*
-		 * Not ni_rssi: the RSSI of an ACK is measured on a different
-		 * frame class from the beacons and data that ni_rssi (and the
-		 * smoothed BSS RSSI macOS reads) come from, and writing it
-		 * there made the reported value alternate between sources.
-		 * Kept for the rx-probe summary line only.
-		 */
-		sc->sc_tx_ack_rssi = rssi_dbm;
+			rssi_dbm += ATH11K_DEFAULT_NOISE_FLOOR;
+		tx_data->ni->ni_rssi = rssi_dbm;
 	}
 
 	ieee80211_release_node(ic, tx_data->ni);
@@ -16421,7 +16402,7 @@ qwz_dp_tx_completion_handler(struct qwz_softc *sc, int ring_id)
 	struct qwz_dp *dp = &sc->dp;
 	int hal_ring_id = dp->tx_ring[ring_id].tcl_comp_ring.ring_id;
 	struct hal_srng *status_ring = &sc->hal.srng_list[hal_ring_id];
-	struct hal_tx_status ts = { (enum hal_wbm_rel_src_module)(0) };
+	struct hal_tx_status ts = { 0 };
 	struct dp_tx_ring *tx_ring = &dp->tx_ring[ring_id];
 	uint32_t *desc;
 	uint32_t msdu_id;
@@ -16440,11 +16421,11 @@ qwz_dp_tx_completion_handler(struct qwz_softc *sc, int ring_id)
 		    QWZ_TX_COMPL_NEXT(tx_ring->tx_status_head);
 	}
 #if 0
-	if (unlikely((qwz_hal_srng_dst_peek(ab, status_ring) != NULL) &&
-		     (QWZ_TX_COMPL_NEXT(tx_ring->tx_status_head) ==
+	if (unlikely((ath11k_hal_srng_dst_peek(ab, status_ring) != NULL) &&
+		     (ATH11K_TX_COMPL_NEXT(tx_ring->tx_status_head) ==
 		      tx_ring->tx_status_tail))) {
 		/* TODO: Process pending tx_status messages when kfifo_is_full() */
-		ath12k_warn(ab, "Unable to process some of the tx_status ring desc because status_fifo is full\n");
+		ath11k_warn(ab, "Unable to process some of the tx_status ring desc because status_fifo is full\n");
 	}
 #endif
 	qwz_hal_srng_access_end(sc, status_ring);
@@ -16479,7 +16460,7 @@ qwz_dp_tx_completion_handler(struct qwz_softc *sc, int ring_id)
 		spin_lock(&tx_ring->tx_idr_lock);
 		msdu = idr_remove(&tx_ring->txbuf_idr, msdu_id);
 		if (unlikely(!msdu)) {
-			ath12k_warn(ab, "tx completion for unknown msdu_id %d\n",
+			ath11k_warn(ab, "tx completion for unknown msdu_id %d\n",
 				    msdu_id);
 			spin_unlock(&tx_ring->tx_idr_lock);
 			continue;
@@ -16509,14 +16490,13 @@ void
 qwz_hal_rx_reo_ent_paddr_get(struct qwz_softc *sc, void *desc, uint64_t *paddr,
     uint32_t *desc_bank)
 {
-	struct ath12k_buffer_addr *buff_addr = (struct ath12k_buffer_addr *)(desc);
+	struct ath11k_buffer_addr *buff_addr = desc;
 
 	*paddr = ((uint64_t)(FIELD_GET(BUFFER_ADDR_INFO1_ADDR,
-	    le32toh(buff_addr->info1))) << 32) |
-	    FIELD_GET(BUFFER_ADDR_INFO0_ADDR, le32toh(buff_addr->info0));
+	    buff_addr->info1)) << 32) |
+	    FIELD_GET(BUFFER_ADDR_INFO0_ADDR, buff_addr->info0);
 
-	*desc_bank = FIELD_GET(BUFFER_ADDR_INFO1_SW_COOKIE,
-	    le32toh(buff_addr->info1));
+	*desc_bank = FIELD_GET(BUFFER_ADDR_INFO1_SW_COOKIE, buff_addr->info1);
 }
 
 int
@@ -16525,9 +16505,15 @@ qwz_hal_desc_reo_parse_err(struct qwz_softc *sc, uint32_t *rx_desc,
 {
 	struct hal_reo_dest_ring *desc = (struct hal_reo_dest_ring *)rx_desc;
 	enum hal_reo_dest_ring_push_reason push_reason;
+	enum hal_reo_dest_ring_error_code err_code;
 
-	push_reason = (enum hal_reo_dest_ring_push_reason)(FIELD_GET(HAL_REO_DEST_RING_INFO0_PUSH_REASON,
-	    le32toh(desc->info0)));
+	push_reason = FIELD_GET(HAL_REO_DEST_RING_INFO0_PUSH_REASON,
+	    desc->info0);
+	err_code = FIELD_GET(HAL_REO_DEST_RING_INFO0_ERROR_CODE,
+	    desc->info0);
+#if 0
+	ab->soc_stats.reo_error[err_code]++;
+#endif
 	if (push_reason != HAL_REO_DEST_RING_PUSH_REASON_ERR_DETECTED &&
 	    push_reason != HAL_REO_DEST_RING_PUSH_REASON_ROUTING_INSTRUCTION) {
 		printf("%s: expected error push reason code, received %d\n",
@@ -16535,8 +16521,7 @@ qwz_hal_desc_reo_parse_err(struct qwz_softc *sc, uint32_t *rx_desc,
 		return EINVAL;
 	}
 
-	if (FIELD_GET(HAL_REO_DEST_RING_INFO0_BUFFER_TYPE,
-	    le32toh(desc->info0)) !=
+	if (FIELD_GET(HAL_REO_DEST_RING_INFO0_BUFFER_TYPE, desc->info0) !=
 	    HAL_REO_DEST_RING_BUFFER_TYPE_LINK_DESC) {
 		printf("%s: expected buffer type link_desc",
 		    sc->sc_dev.dv_xname);
@@ -16544,7 +16529,6 @@ qwz_hal_desc_reo_parse_err(struct qwz_softc *sc, uint32_t *rx_desc,
 	}
 
 	qwz_hal_rx_reo_ent_paddr_get(sc, rx_desc, paddr, desc_bank);
-	*desc_bank = FIELD_GET(DP_LINK_DESC_BANK_MASK, *desc_bank);
 
 	return 0;
 }
@@ -16560,19 +16544,19 @@ qwz_hal_rx_msdu_link_info_get(void *link_desc, uint32_t *num_msdus,
 	*num_msdus = HAL_NUM_RX_MSDUS_PER_LINK_DESC;
 
 	msdu = &link->msdu_link[0];
-	*rbm = (enum hal_rx_buf_return_buf_manager)(FIELD_GET(BUFFER_ADDR_INFO1_RET_BUF_MGR,
-	    le32toh(msdu->buf_addr_info.info1)));
+	*rbm = FIELD_GET(BUFFER_ADDR_INFO1_RET_BUF_MGR,
+	    msdu->buf_addr_info.info1);
 
 	for (i = 0; i < *num_msdus; i++) {
 		msdu = &link->msdu_link[i];
 
 		if (!FIELD_GET(BUFFER_ADDR_INFO0_ADDR,
-		    le32toh(msdu->buf_addr_info.info0))) {
+		    msdu->buf_addr_info.info0)) {
 			*num_msdus = i;
 			break;
 		}
 		*msdu_cookies = FIELD_GET(BUFFER_ADDR_INFO1_SW_COOKIE,
-		    le32toh(msdu->buf_addr_info.info1));
+		    msdu->buf_addr_info.info1);
 		msdu_cookies++;
 	}
 }
@@ -16581,16 +16565,15 @@ void
 qwz_hal_rx_msdu_link_desc_set(struct qwz_softc *sc, void *desc,
     void *link_desc, enum hal_wbm_rel_bm_act action)
 {
-	struct hal_wbm_release_ring *dst_desc = (struct hal_wbm_release_ring *)(desc);
-	struct hal_wbm_release_ring *src_desc = (struct hal_wbm_release_ring *)(link_desc);
+	struct hal_wbm_release_ring *dst_desc = desc;
+	struct hal_wbm_release_ring *src_desc = link_desc;
 
-	memset(dst_desc, 0, sizeof(*dst_desc));
 	dst_desc->buf_addr_info = src_desc->buf_addr_info;
-	dst_desc->info0 = htole32(FIELD_PREP(HAL_WBM_RELEASE_INFO0_REL_SRC_MODULE,
+	dst_desc->info0 |= FIELD_PREP(HAL_WBM_RELEASE_INFO0_REL_SRC_MODULE,
 	    HAL_WBM_REL_SRC_MODULE_SW) |
 	    FIELD_PREP(HAL_WBM_RELEASE_INFO0_BM_ACTION, action) |
 	    FIELD_PREP(HAL_WBM_RELEASE_INFO0_DESC_TYPE,
-	    HAL_WBM_REL_DESC_TYPE_MSDU_LINK));
+	    HAL_WBM_REL_DESC_TYPE_MSDU_LINK);
 }
 
 int
@@ -16608,7 +16591,7 @@ qwz_dp_rx_link_desc_return(struct qwz_softc *sc, uint32_t *link_desc,
 #endif
 	qwz_hal_srng_access_begin(sc, srng);
 
-	desc = (uint32_t *)(qwz_hal_srng_src_get_next_entry(sc, srng));
+	desc = qwz_hal_srng_src_get_next_entry(sc, srng);
 	if (!desc) {
 		ret = ENOBUFS;
 		goto exit;
@@ -16636,178 +16619,235 @@ qwz_dp_rx_frag_h_mpdu(struct qwz_softc *sc, struct mbuf *m,
 static inline uint16_t
 qwz_dp_rx_h_msdu_start_msdu_len(struct qwz_softc *sc, struct hal_rx_desc *desc)
 {
-	return sc->hal_rx_ops->rx_desc_get_msdu_len(desc);
+	return sc->hw_params.hw_ops->rx_desc_get_msdu_len(desc);
 }
 
-int
-qwz_dp_process_rx_err_buf(struct qwz_softc *sc, uint32_t cookie, void *list)
+static inline uint8_t
+qwz_dp_rx_h_msdu_start_sgi(struct qwz_softc *sc, struct hal_rx_desc *desc)
 {
-	struct qwz_rx_msdu *msdu;
-
-	msdu = qwz_dp_rx_reap_desc(sc, cookie, list);
-	if (msdu == NULL)
-		return 0;
-
-	m_freem(msdu->m);
-	msdu->m = NULL;
-	return 1;
+	return sc->hw_params.hw_ops->rx_desc_get_msdu_sgi(desc);
 }
 
-int
-qwz_dp_process_rx_err(struct qwz_softc *sc)
+static inline uint8_t
+qwz_dp_rx_h_msdu_start_rate_mcs(struct qwz_softc *sc, struct hal_rx_desc *desc)
 {
-	struct ifnet *ifp = &sc->sc_ic.ic_if;
-	struct qwz_dp *dp = &sc->dp;
-	TAILQ_HEAD(, ath12k_rx_desc_info) used_list;
-	struct hal_srng *srng, *release_srng;
-	struct hal_reo_dest_ring *reo_desc;
-	struct dp_link_desc_bank *bank;
-	struct hal_rx_msdu_link *link;
-	enum hal_rx_buf_return_buf_manager rbm;
-	enum hal_wbm_rel_bm_act action;
-	uint32_t cookies[HAL_NUM_RX_MSDUS_PER_LINK_DESC];
-	uint32_t desc_bank, num_msdus, cookie;
-	uint64_t paddr;
-	bus_size_t offset;
-	void *release_desc;
-	int num_buffs_reaped = 0;
-	int n, i;
+	return sc->hw_params.hw_ops->rx_desc_get_msdu_rate_mcs(desc);
+}
 
-	TAILQ_INIT(&used_list);
-	srng = &sc->hal.srng_list[dp->reo_except_ring.ring_id];
-	release_srng = &sc->hal.srng_list[dp->wbm_desc_rel_ring.ring_id];
-	qwz_hal_srng_access_begin(sc, srng);
-	qwz_hal_srng_access_begin(sc, release_srng);
+static inline uint8_t
+qwz_dp_rx_h_msdu_start_rx_bw(struct qwz_softc *sc, struct hal_rx_desc *desc)
+{
+	return sc->hw_params.hw_ops->rx_desc_get_msdu_rx_bw(desc);
+}
 
-	while (qwz_hal_srng_src_num_free(sc, release_srng, 1) > 0 &&
-	    (reo_desc = (struct hal_reo_dest_ring *)
-	    qwz_hal_srng_dst_get_next_entry(sc, srng))) {
-		if (FIELD_GET(HAL_REO_DEST_RING_INFO0_BUFFER_TYPE,
-		    le32toh(reo_desc->info0)) ==
-		    HAL_REO_DEST_RING_BUFFER_TYPE_MSDU) {
-			cookie = FIELD_GET(BUFFER_ADDR_INFO1_SW_COOKIE,
-			    le32toh(reo_desc->buf_addr_info.info1));
-			n = qwz_dp_process_rx_err_buf(sc, cookie, &used_list);
-			num_buffs_reaped += n;
-			if (!n)
-				ifp->if_ierrors++;
-			continue;
-		}
+void
+qwz_dp_process_rx_err_buf(struct qwz_softc *sc, uint32_t *ring_desc,
+    int buf_id, int drop)
+{
+	struct qwz_pdev_dp *dp = &sc->pdev_dp;
+	struct dp_rxdma_ring *rx_ring = &dp->rx_refill_buf_ring;
+	struct mbuf *m;
+	struct qwz_rx_data *rx_data;
+	struct hal_rx_desc *rx_desc;
+	uint16_t msdu_len;
+	uint32_t hal_rx_desc_sz = sc->hw_params.hal_desc_sz;
 
-		if (qwz_hal_desc_reo_parse_err(sc, (uint32_t *)reo_desc,
-		    &paddr, &desc_bank)) {
-			ifp->if_ierrors++;
-			continue;
-		}
-		if (desc_bank >= nitems(dp->link_desc_banks)) {
-			ifp->if_ierrors++;
-			continue;
-		}
-		bank = &dp->link_desc_banks[desc_bank];
-		if (bank->mem == NULL || bank->size < sizeof(*link) ||
-		    paddr < bank->paddr ||
-		    paddr - bank->paddr > bank->size - sizeof(*link)) {
-			ifp->if_ierrors++;
-			continue;
-		}
-		offset = paddr - bank->paddr;
-		link = (struct hal_rx_msdu_link *)
-		    ((uint8_t *)bank->vaddr + offset);
-		bus_dmamap_sync(sc->sc_dmat, bank->mem->map, offset,
-		    sizeof(*link), BUS_DMASYNC_POSTREAD);
-		qwz_hal_rx_msdu_link_info_get(link, &num_msdus, cookies, &rbm);
-		action = HAL_WBM_REL_BM_ACT_PUT_IN_IDLE;
-		if (rbm != dp->idle_link_rbm && rbm != HAL_RX_BUF_RBM_SW3_BM &&
-		    rbm != sc->hw_params.hal_params->rx_buf_rbm) {
-			action = HAL_WBM_REL_BM_ACT_REL_MSDU;
-			ifp->if_ierrors++;
-		} else {
-			/* Fragment reassembly is not implemented. */
-			for (i = 0; i < num_msdus; i++) {
-				n = qwz_dp_process_rx_err_buf(sc, cookies[i],
-				    &used_list);
-				num_buffs_reaped += n;
-				if (!n)
-					ifp->if_ierrors++;
-			}
-		}
-		bus_dmamap_sync(sc->sc_dmat, bank->mem->map, offset,
-		    sizeof(*link), BUS_DMASYNC_PREREAD);
+	if (buf_id >= rx_ring->bufs_max || isset(rx_ring->freemap, buf_id))
+		return;
 
-		release_desc = qwz_hal_srng_src_get_next_entry(sc, release_srng);
-		if (QWZ_RBAD(release_desc == NULL))
-			continue;	/* the link descriptor is not released; the loop goes on */
-		qwz_hal_rx_msdu_link_desc_set(sc, release_desc, reo_desc, action);
+	rx_data = &rx_ring->rx_data[buf_id];
+	bus_dmamap_unload(sc->sc_dmat, rx_data->map);
+	m = rx_data->m;
+	rx_data->m = NULL;
+	setbit(rx_ring->freemap, buf_id);
+
+	if (drop) {
+		m_freem(m);
+		return;
 	}
 
-	qwz_hal_srng_access_end(sc, release_srng);
-	qwz_hal_srng_access_end(sc, srng);
-	if (num_buffs_reaped)
-		qwz_dp_rxbufs_replenish(sc, &dp->rx_refill_buf_ring,
-		    &used_list, num_buffs_reaped);
-	ifp->if_ierrors += num_buffs_reaped;
-	if (sc->mon_active)
-		sc->mon_stats.reo_err += num_buffs_reaped;
-	return num_buffs_reaped;
+	rx_desc = mtod(m, struct hal_rx_desc *);
+	msdu_len = qwz_dp_rx_h_msdu_start_msdu_len(sc, rx_desc);
+	if ((msdu_len + hal_rx_desc_sz) > DP_RX_BUFFER_SIZE) {
+#if 0
+		uint8_t *hdr_status = ath11k_dp_rx_h_80211_hdr(ar->ab, rx_desc);
+		ath11k_warn(ar->ab, "invalid msdu leng %u", msdu_len);
+		ath11k_dbg_dump(ar->ab, ATH11K_DBG_DATA, NULL, "", hdr_status,
+				sizeof(struct ieee80211_hdr));
+		ath11k_dbg_dump(ar->ab, ATH11K_DBG_DATA, NULL, "", rx_desc,
+				sizeof(struct hal_rx_desc));
+#endif
+		m_freem(m);
+		return;
+	}
+
+	if (qwz_dp_rx_frag_h_mpdu(sc, m, ring_desc)) {
+		qwz_dp_rx_link_desc_return(sc, ring_desc,
+		    HAL_WBM_REL_BM_ACT_PUT_IN_IDLE);
+	}
+
+	m_freem(m);
 }
 
 int
-qwz_hal_wbm_desc_parse_err(struct qwz_softc *sc, void *desc,
-    struct hal_rx_wbm_rel_info *rel_info)
+qwz_dp_process_rx_err(struct qwz_softc *sc, int purge)
 {
-	struct hal_wbm_release_ring_rx *wbm_desc = (struct hal_wbm_release_ring_rx *)(desc);
-	struct hal_wbm_release_ring_cc_rx *cc_desc = (struct hal_wbm_release_ring_cc_rx *)(desc);
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &ic->ic_if;
+	uint32_t msdu_cookies[HAL_NUM_RX_MSDUS_PER_LINK_DESC];
+	struct dp_link_desc_bank *link_desc_banks;
+	enum hal_rx_buf_return_buf_manager rbm;
+	int tot_n_bufs_reaped, ret, i;
+	int n_bufs_reaped[MAX_RADIOS] = {0};
+	struct dp_rxdma_ring *rx_ring;
+	struct dp_srng *reo_except;
+	uint32_t desc_bank, num_msdus;
+	struct hal_srng *srng;
+	struct qwz_dp *dp;
+	void *link_desc_va;
+	int buf_id, mac_id;
+	uint64_t paddr;
+	uint32_t *desc;
+	int is_frag;
+	uint8_t drop = purge ? 1 : 0;
+
+	tot_n_bufs_reaped = 0;
+
+	dp = &sc->dp;
+	reo_except = &dp->reo_except_ring;
+	link_desc_banks = dp->link_desc_banks;
+
+	srng = &sc->hal.srng_list[reo_except->ring_id];
+#ifdef notyet
+	spin_lock_bh(&srng->lock);
+#endif
+	qwz_hal_srng_access_begin(sc, srng);
+
+	while ((desc = qwz_hal_srng_dst_get_next_entry(sc, srng))) {
+		struct hal_reo_dest_ring *reo_desc =
+		    (struct hal_reo_dest_ring *)desc;
+#if 0
+		ab->soc_stats.err_ring_pkts++;
+#endif
+		ret = qwz_hal_desc_reo_parse_err(sc, desc, &paddr, &desc_bank);
+		if (ret) {
+			printf("%s: failed to parse error reo desc %d\n",
+			    sc->sc_dev.dv_xname, ret);
+			continue;
+		}
+		link_desc_va = link_desc_banks[desc_bank].vaddr +
+		    (paddr - link_desc_banks[desc_bank].paddr);
+		qwz_hal_rx_msdu_link_info_get(link_desc_va, &num_msdus,
+		    msdu_cookies, &rbm);
+		if (rbm != HAL_RX_BUF_RBM_WBM_IDLE_DESC_LIST &&
+		    rbm != HAL_RX_BUF_RBM_SW3_BM) {
+#if 0
+			ab->soc_stats.invalid_rbm++;
+#endif
+			printf("%s: invalid return buffer manager %d\n",
+			    sc->sc_dev.dv_xname, rbm);
+			qwz_dp_rx_link_desc_return(sc, desc,
+			    HAL_WBM_REL_BM_ACT_REL_MSDU);
+			continue;
+		}
+
+		is_frag = !!(reo_desc->rx_mpdu_info.info0 &
+		    RX_MPDU_DESC_INFO0_FRAG_FLAG);
+
+		/* Process only rx fragments with one msdu per link desc below,
+		 * and drop msdu's indicated due to error reasons.
+		 */
+		if (!is_frag || num_msdus > 1) {
+			drop = 1;
+			/* Return the link desc back to wbm idle list */
+			qwz_dp_rx_link_desc_return(sc, desc,
+			   HAL_WBM_REL_BM_ACT_PUT_IN_IDLE);
+		}
+
+		for (i = 0; i < num_msdus; i++) {
+			buf_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID,
+			    msdu_cookies[i]);
+
+			mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID,
+			    msdu_cookies[i]);
+
+			qwz_dp_process_rx_err_buf(sc, desc, buf_id, drop);
+			n_bufs_reaped[mac_id]++;
+			tot_n_bufs_reaped++;
+		}
+	}
+
+	qwz_hal_srng_access_end(sc, srng);
+#ifdef notyet
+	spin_unlock_bh(&srng->lock);
+#endif
+	if (!purge) {
+		for (i = 0; i < sc->num_radios; i++) {
+			if (!n_bufs_reaped[i])
+				continue;
+
+			rx_ring = &sc->pdev_dp.rx_refill_buf_ring;
+
+			qwz_dp_rxbufs_replenish(sc, i, rx_ring,
+			    n_bufs_reaped[i],
+			    sc->hw_params.hal_params->rx_buf_rbm);
+		}
+	}
+
+	ifp->if_ierrors += tot_n_bufs_reaped;
+
+	return tot_n_bufs_reaped;
+}
+
+int
+qwz_hal_wbm_desc_parse_err(void *desc, struct hal_rx_wbm_rel_info *rel_info)
+{
+	struct hal_wbm_release_ring *wbm_desc = desc;
 	enum hal_wbm_rel_desc_type type;
 	enum hal_wbm_rel_src_module rel_src;
-	enum hal_rx_buf_return_buf_manager rbm;
-	uint32_t info0 = le32toh(wbm_desc->info0);
-	uint32_t msdu_info = le32toh(wbm_desc->rx_msdu_info.info0);
+	enum hal_rx_buf_return_buf_manager ret_buf_mgr;
 
-	type = (enum hal_wbm_rel_desc_type)(FIELD_GET(HAL_WBM_RELEASE_INFO0_DESC_TYPE, info0));
+	type = FIELD_GET(HAL_WBM_RELEASE_INFO0_DESC_TYPE, wbm_desc->info0);
+
+	/* We expect only WBM_REL buffer type */
 	if (type != HAL_WBM_REL_DESC_TYPE_REL_MSDU)
 		return EINVAL;
 
-	rel_src = (enum hal_wbm_rel_src_module)(FIELD_GET(HAL_WBM_RELEASE_INFO0_REL_SRC_MODULE, info0));
+	rel_src = FIELD_GET(HAL_WBM_RELEASE_INFO0_REL_SRC_MODULE,
+	    wbm_desc->info0);
 	if (rel_src != HAL_WBM_REL_SRC_MODULE_RXDMA &&
 	    rel_src != HAL_WBM_REL_SRC_MODULE_REO)
 		return EINVAL;
 
-	/* Cookie conversion changes both the cookie and RBM locations. */
-	if (info0 & HAL_WBM_RELEASE_RX_INFO0_CC_STATUS) {
-		rbm = (enum hal_rx_buf_return_buf_manager)(FIELD_GET(HAL_WBM_RELEASE_RX_CC_INFO0_RBM, info0));
-		rel_info->cookie = FIELD_GET(HAL_WBM_RELEASE_RX_CC_INFO1_COOKIE,
-		    le32toh(cc_desc->info1));
-	} else {
-		rbm = (enum hal_rx_buf_return_buf_manager)(FIELD_GET(BUFFER_ADDR_INFO1_RET_BUF_MGR,
-		    le32toh(wbm_desc->buf_addr_info.info1)));
-		rel_info->cookie = FIELD_GET(BUFFER_ADDR_INFO1_SW_COOKIE,
-		    le32toh(wbm_desc->buf_addr_info.info1));
-	}
-	if (rbm != HAL_RX_BUF_RBM_SW3_BM &&
-	    rbm != sc->hw_params.hal_params->rx_buf_rbm)
+	ret_buf_mgr = FIELD_GET(BUFFER_ADDR_INFO1_RET_BUF_MGR,
+	    wbm_desc->buf_addr_info.info1);
+	if (ret_buf_mgr != HAL_RX_BUF_RBM_SW3_BM) {
+#if 0
+		ab->soc_stats.invalid_rbm++;
+#endif
 		return EINVAL;
+	}
 
+	rel_info->cookie = FIELD_GET(BUFFER_ADDR_INFO1_SW_COOKIE,
+	    wbm_desc->buf_addr_info.info1);
 	rel_info->err_rel_src = rel_src;
 	if (rel_src == HAL_WBM_REL_SRC_MODULE_REO) {
-		rel_info->push_reason = (enum hal_reo_dest_ring_push_reason)(FIELD_GET(
-		    HAL_WBM_RELEASE_INFO0_REO_PUSH_REASON, info0));
+		rel_info->push_reason = FIELD_GET(
+		    HAL_WBM_RELEASE_INFO0_REO_PUSH_REASON, wbm_desc->info0);
 		rel_info->err_code = FIELD_GET(
-		    HAL_WBM_RELEASE_INFO0_REO_ERROR_CODE, info0);
+		    HAL_WBM_RELEASE_INFO0_REO_ERROR_CODE, wbm_desc->info0);
 	} else {
-		rel_info->push_reason = (enum hal_reo_dest_ring_push_reason)(FIELD_GET(
-		    HAL_WBM_RELEASE_INFO0_RXDMA_PUSH_REASON, info0));
+		rel_info->push_reason = FIELD_GET(
+		    HAL_WBM_RELEASE_INFO0_RXDMA_PUSH_REASON, wbm_desc->info0);
 		rel_info->err_code = FIELD_GET(
-		    HAL_WBM_RELEASE_INFO0_RXDMA_ERROR_CODE, info0);
+		    HAL_WBM_RELEASE_INFO0_RXDMA_ERROR_CODE, wbm_desc->info0);
 	}
 
-	rel_info->first_msdu = !!(msdu_info &
-	    RX_MSDU_DESC_INFO0_FIRST_MSDU_IN_MPDU);
-	rel_info->last_msdu = !!(msdu_info &
-	    RX_MSDU_DESC_INFO0_LAST_MSDU_IN_MPDU);
-	rel_info->continuation = !!(msdu_info &
-	    RX_MSDU_DESC_INFO0_MSDU_CONTINUATION);
-	rel_info->peer_id = FIELD_GET(RX_MPDU_DESC_META_DATA_PEER_ID,
-	    le32toh(wbm_desc->rx_mpdu_info.meta_data));
+	rel_info->first_msdu = FIELD_GET(HAL_WBM_RELEASE_INFO2_FIRST_MSDU,
+	    wbm_desc->info2);
+	rel_info->last_msdu = FIELD_GET(HAL_WBM_RELEASE_INFO2_LAST_MSDU,
+	    wbm_desc->info2);
+
 	return 0;
 }
 
@@ -16854,6 +16894,10 @@ qwz_dp_rx_h_rxdma_err(struct qwz_softc *sc, struct qwz_rx_msdu *msdu)
 		ic->ic_stats.is_rx_locmicfail++;
 		drop = 1;
 		break;
+	case HAL_REO_ENTR_RING_RXDMA_ECODE_DECRYPT_ERR:
+		ic->ic_stats.is_rx_wepfail++;
+		drop = 1;
+		break;
 	default:
 		/* TODO: Review other rxdma error code to check if anything is
 		 * worth reporting to mac80211
@@ -16869,6 +16913,8 @@ void
 qwz_dp_rx_wbm_err(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
     struct qwz_rx_msdu_list *msdu_list)
 {
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &ic->ic_if;
 	int drop = 1;
 
 	switch (msdu->err_rel_src) {
@@ -16883,29 +16929,10 @@ qwz_dp_rx_wbm_err(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
 		break;
 	}
 
-	if (drop && sc->mon_active && sc->mon_coex)	/* K6 (K6-1): beside the station the cell's peer-less data frames are copied to the capture first; the mbuf is freed below as before */
-		(void)qwz_mon_capture_wbm_msdu(sc, msdu);
 	if (drop) {
-		qwz_awdl_rx_err_note(sc, msdu);
 		m_freem(msdu->m);
 		msdu->m = NULL;
-		sc->sc_ic.ic_if.if_ierrors++;
-		return;
-	}
-
-	if (sc->mon_active && sc->mon_coex && qwz_moncoexwbm && (qwz_mon_flags & QWZ_MON_F_REO) && msdu->m != NULL && M_LEN(msdu->m) >= 24 &&
-	    qwz_mon_claims_data(sc, mtod(msdu->m, const uint8_t *) + 4, mtod(msdu->m, const uint8_t *) + 10, mtod(msdu->m, const uint8_t *) + 16)) {
-		/*
-		 * K6 (K6-1b): the frame was processed (undecapped, header rebuilt) and would be delivered to the station, which discards it; it is the cell's,
-		 * so it goes to the capture exactly as the K5 REO tap does.
-		 */
-		sc->mon_stats.coex_cell_data++;
-		if (++sc->mon_stats.coex_wbm_taken == 1)
-			qwz_log("qwz: mon: coex: wbm tap: first frame taken on the delivery path (src %u code %u peer %u)\n",
-			    msdu->err_rel_src, msdu->err_code, msdu->peer_id);
-		qwz_mon_capture_reo_mbuf(sc, msdu->m);
-		m_freem(msdu->m);
-		msdu->m = NULL;
+		ifp->if_ierrors++;
 		return;
 	}
 
@@ -16914,71 +16941,119 @@ qwz_dp_rx_wbm_err(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
 }
 
 int
-qwz_dp_rx_process_wbm_err(struct qwz_softc *sc)
+qwz_dp_rx_process_wbm_err(struct qwz_softc *sc, int purge)
 {
-	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &ic->ic_if;
 	struct qwz_dp *dp = &sc->dp;
+	struct dp_rxdma_ring *rx_ring;
 	struct hal_rx_wbm_rel_info err_info;
 	struct hal_srng *srng;
-	struct qwz_rx_msdu_list msdu_list;
-	TAILQ_HEAD(, ath12k_rx_desc_info) used_list;
+	struct qwz_rx_msdu_list msdu_list[MAX_RADIOS];
 	struct qwz_rx_msdu *msdu;
-	void *rx_desc;
-	int num_buffs_reaped = 0;
+	struct mbuf *m;
+	struct qwz_rx_data *rx_data;
+	uint32_t *rx_desc;
+	int idx, mac_id;
+	int num_buffs_reaped[MAX_RADIOS] = {0};
+	int total_num_buffs_reaped = 0;
+	int ret, i;
 
-	TAILQ_INIT(&msdu_list);
-	TAILQ_INIT(&used_list);
+	for (i = 0; i < sc->num_radios; i++)
+		TAILQ_INIT(&msdu_list[i]);
+
 	srng = &sc->hal.srng_list[dp->rx_rel_ring.ring_id];
+#ifdef notyet
+	spin_lock_bh(&srng->lock);
+#endif
 	qwz_hal_srng_access_begin(sc, srng);
 
 	while ((rx_desc = qwz_hal_srng_dst_get_next_entry(sc, srng))) {
-		if (qwz_hal_wbm_desc_parse_err(sc, rx_desc, &err_info)) {
-			ifp->if_ierrors++;
+		ret = qwz_hal_wbm_desc_parse_err(rx_desc, &err_info);
+		if (ret) {
+			printf("%s: failed to parse rx error in wbm_rel "
+			    "ring desc %d\n", sc->sc_dev.dv_xname, ret);
 			continue;
 		}
 
-		msdu = qwz_dp_rx_reap_desc(sc, err_info.cookie, &used_list);
-		if (msdu == NULL) {
-			ifp->if_ierrors++;
+		idx = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID, err_info.cookie);
+		mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, err_info.cookie);
+
+		if (mac_id >= MAX_RADIOS)
 			continue;
-		}
-		num_buffs_reaped++;
+	
+		rx_ring = &sc->pdev_dp.rx_refill_buf_ring;
+		if (idx >= rx_ring->bufs_max || isset(rx_ring->freemap, idx))
+			continue;
+
+		rx_data = &rx_ring->rx_data[idx];
+		bus_dmamap_unload(sc->sc_dmat, rx_data->map);
+		m = rx_data->m;
+		rx_data->m = NULL;
+		setbit(rx_ring->freemap, idx);
+
+		num_buffs_reaped[mac_id]++;
+		total_num_buffs_reaped++;
 
 		if (err_info.push_reason !=
-		    HAL_REO_DEST_RING_PUSH_REASON_ERR_DETECTED ||
-		    test_bit(ATH12K_CAC_RUNNING, sc->sc_flags)) {
-			m_freem(msdu->m);
-			msdu->m = NULL;
-			ifp->if_ierrors++;
+		    HAL_REO_DEST_RING_PUSH_REASON_ERR_DETECTED) {
+			m_freem(m);
 			continue;
 		}
 
+		msdu = &rx_data->rx_msdu;
+		memset(&msdu->rxi, 0, sizeof(msdu->rxi));
+		msdu->m = m;
 		msdu->err_rel_src = err_info.err_rel_src;
 		msdu->err_code = err_info.err_code;
-		msdu->is_first_msdu = err_info.first_msdu;
-		msdu->is_last_msdu = err_info.last_msdu;
-		msdu->is_continuation = err_info.continuation;
-		msdu->peer_id = err_info.peer_id;
-		msdu->seq_no = sc->hal_rx_ops->rx_desc_get_mpdu_start_seq_no(
-		    msdu->rx_desc);
-		msdu->tid = sc->hal_rx_ops->rx_desc_get_mpdu_tid(msdu->rx_desc);
-		TAILQ_INSERT_TAIL(&msdu_list, msdu, entry);
+		msdu->rx_desc = mtod(m, struct hal_rx_desc *);
+		TAILQ_INSERT_TAIL(&msdu_list[mac_id], msdu, entry);
 	}
 
 	qwz_hal_srng_access_end(sc, srng);
+#ifdef notyet
+	spin_unlock_bh(&srng->lock);
+#endif
+	if (!total_num_buffs_reaped)
+		goto done;
 
-	while ((msdu = TAILQ_FIRST(&msdu_list))) {
-		TAILQ_REMOVE(&msdu_list, msdu, entry);
-		qwz_dp_rx_wbm_err(sc, msdu, &msdu_list);
+	if (purge) {
+		for (i = 0; i < sc->num_radios; i++) {
+			while ((msdu = TAILQ_FIRST(&msdu_list[i]))) {
+				TAILQ_REMOVE(&msdu_list[i], msdu, entry);
+				m_freem(msdu->m);
+				msdu->m = NULL;
+			}
+		}
+
+		goto done;
 	}
 
-	if (num_buffs_reaped)
-		qwz_dp_rxbufs_replenish(sc, &dp->rx_refill_buf_ring,
-		    &used_list, num_buffs_reaped);
-	if (sc->mon_active)
-		sc->mon_stats.wbm_err += num_buffs_reaped;
+	for (i = 0; i < sc->num_radios; i++) {
+		if (!num_buffs_reaped[i])
+			continue;
 
-	return num_buffs_reaped;
+		rx_ring = &sc->pdev_dp.rx_refill_buf_ring;
+		qwz_dp_rxbufs_replenish(sc, i, rx_ring, num_buffs_reaped[i],
+		    sc->hw_params.hal_params->rx_buf_rbm);
+	}
+
+	for (i = 0; i < sc->num_radios; i++) {
+		while ((msdu = TAILQ_FIRST(&msdu_list[i]))) {
+			TAILQ_REMOVE(&msdu_list[i], msdu, entry);
+			if (test_bit(ATH11K_CAC_RUNNING, sc->sc_flags)) {
+				m_freem(msdu->m);
+				msdu->m = NULL;
+				continue;
+			}
+			qwz_dp_rx_wbm_err(sc, msdu, &msdu_list[i]);
+			msdu->m = NULL;
+		}
+	}
+done:
+	ifp->if_ierrors += total_num_buffs_reaped;
+
+	return total_num_buffs_reaped;
 }
 
 struct qwz_rx_msdu *
@@ -16998,47 +17073,117 @@ qwz_dp_rx_get_msdu_last_buf(struct qwz_rx_msdu_list *msdu_list,
 	return NULL;
 }
 
-int
-qwz_dp_rx_h_msdu_end_first_msdu(struct qwz_softc *sc, struct hal_rx_desc *desc)
+static inline uint16_t
+qwz_dp_rx_h_mpdu_start_seq_no(struct qwz_softc *sc, struct hal_rx_desc *desc)
 {
-	return sc->hal_rx_ops->rx_desc_get_first_msdu(desc);
+	return sc->hw_params.hw_ops->rx_desc_get_mpdu_start_seq_no(desc);
+}
+
+static inline void *
+qwz_dp_rx_get_attention(struct qwz_softc *sc, struct hal_rx_desc *desc)
+{
+	return sc->hw_params.hw_ops->rx_desc_get_attention(desc);
 }
 
 int
-qwz_dp_rx_h_is_da_mcbc(struct qwz_softc *sc, struct hal_rx_desc *desc)
+qwz_dp_rx_h_attn_is_mcbc(struct qwz_softc *sc, struct hal_rx_desc *desc)
 {
+	struct rx_attention *attn = qwz_dp_rx_get_attention(sc, desc);
+
 	return qwz_dp_rx_h_msdu_end_first_msdu(sc, desc) &&
-		sc->hal_rx_ops->rx_desc_is_da_mcbc(desc);
+		(!!FIELD_GET(RX_ATTENTION_INFO1_MCAST_BCAST,
+		 le32toh(attn->info1)));
+}
+
+static inline uint16_t
+qwz_dp_rx_h_mpdu_start_peer_id(struct qwz_softc *sc, struct hal_rx_desc *desc)
+{
+	return sc->hw_params.hw_ops->rx_desc_get_mpdu_peer_id(desc);
 }
 
 static inline uint8_t
 qwz_dp_rx_h_msdu_end_l3pad(struct qwz_softc *sc, struct hal_rx_desc *desc)
 {
-	return sc->hal_rx_ops->rx_desc_get_l3_pad_bytes(desc);
+	return sc->hw_params.hw_ops->rx_desc_get_l3_pad_bytes(desc);
 }
 
 static inline int
-qwz_dp_rx_h_msdu_done(struct qwz_softc *sc, struct hal_rx_desc *desc)
+qwz_dp_rx_h_attn_msdu_done(struct rx_attention *attn)
 {
-	return sc->hal_rx_ops->dp_rx_h_msdu_done(desc);
+	return !!FIELD_GET(RX_ATTENTION_INFO2_MSDU_DONE, le32toh(attn->info2));
 }
 
 static inline uint32_t
 qwz_dp_rx_h_msdu_start_freq(struct qwz_softc *sc, struct hal_rx_desc *desc)
 {
-	return sc->hal_rx_ops->rx_desc_get_msdu_freq(desc);
+	return sc->hw_params.hw_ops->rx_desc_get_msdu_freq(desc);
 }
 
-int
-qwz_dp_rx_h_is_decrypted(struct qwz_softc *sc, struct hal_rx_desc *desc)
+static inline uint8_t
+qwz_dp_rx_h_msdu_start_pkt_type(struct qwz_softc *sc, struct hal_rx_desc *desc)
 {
-	return sc->hal_rx_ops->dp_rx_h_is_decrypted(desc);
+	return sc->hw_params.hw_ops->rx_desc_get_msdu_pkt_type(desc);
+}
+
+static inline uint8_t
+qwz_dp_rx_h_msdu_start_nss(struct qwz_softc *sc, struct hal_rx_desc *desc)
+{
+	return hweight8(sc->hw_params.hw_ops->rx_desc_get_msdu_nss(desc));
+}
+
+static inline uint8_t
+qwz_dp_rx_h_mpdu_start_tid(struct qwz_softc *sc, struct hal_rx_desc *desc)
+{
+	return sc->hw_params.hw_ops->rx_desc_get_mpdu_tid(desc);
 }
 
 uint32_t
-qwz_dp_rx_h_h_mpdu_err(struct qwz_softc *sc, struct hal_rx_desc *desc)
+qwz_dp_rx_h_attn_mpdu_err(struct rx_attention *attn)
 {
-	return sc->hal_rx_ops->dp_rx_h_mpdu_err(desc);
+	uint32_t info = le32toh(attn->info1);
+	uint32_t errmap = 0;
+
+	if (info & RX_ATTENTION_INFO1_FCS_ERR)
+		errmap |= DP_RX_MPDU_ERR_FCS;
+
+	if (info & RX_ATTENTION_INFO1_DECRYPT_ERR)
+		errmap |= DP_RX_MPDU_ERR_DECRYPT;
+
+	if (info & RX_ATTENTION_INFO1_TKIP_MIC_ERR)
+		errmap |= DP_RX_MPDU_ERR_TKIP_MIC;
+
+	if (info & RX_ATTENTION_INFO1_A_MSDU_ERROR)
+		errmap |= DP_RX_MPDU_ERR_AMSDU_ERR;
+
+	if (info & RX_ATTENTION_INFO1_OVERFLOW_ERR)
+		errmap |= DP_RX_MPDU_ERR_OVERFLOW;
+
+	if (info & RX_ATTENTION_INFO1_MSDU_LEN_ERR)
+		errmap |= DP_RX_MPDU_ERR_MSDU_LEN;
+
+	if (info & RX_ATTENTION_INFO1_MPDU_LEN_ERR)
+		errmap |= DP_RX_MPDU_ERR_MPDU_LEN;
+
+	return errmap;
+}
+
+int
+qwz_dp_rx_h_attn_msdu_len_err(struct qwz_softc *sc, struct hal_rx_desc *desc)
+{
+	struct rx_attention *rx_attention;
+	uint32_t errmap;
+
+	rx_attention = qwz_dp_rx_get_attention(sc, desc);
+	errmap = qwz_dp_rx_h_attn_mpdu_err(rx_attention);
+
+	return errmap & DP_RX_MPDU_ERR_MSDU_LEN;
+}
+
+int
+qwz_dp_rx_h_attn_is_decrypted(struct rx_attention *attn)
+{
+	return (FIELD_GET(RX_ATTENTION_INFO2_DCRYPT_STATUS_CODE,
+	    le32toh(attn->info2)) == RX_DESC_DECRYPT_STATUS_CODE_OK);
 }
 
 int
@@ -17050,112 +17195,11 @@ qwz_dp_rx_msdu_coalesce(struct qwz_softc *sc, struct qwz_rx_msdu_list *msdu_list
 	return ENOTSUP;
 }
 
-/*
- * RSSI and rate of a received frame, from its RX descriptor. The RSSI goes
- * to net80211 through rxi (ni_rssi holds dBm in this driver); the rate of
- * the last unicast data frame stays in the softc for the HAL's link
- * display, as the firmware reports no TX rate.
- */
 void
 qwz_dp_rx_h_rate(struct qwz_softc *sc, struct hal_rx_desc *rx_desc,
     struct ieee80211_rxinfo *rxi)
 {
-	/* MCS 0-9 at 20 MHz, one stream, long GI, in kbit/s. */
-	static const uint32_t mcs_kbps[] = { 6500, 13000, 19500, 26000,
-	    39000, 52000, 58500, 65000, 78000, 86700 };
-	/* Data subcarriers at 20/40/80/160 MHz. */
-	static const uint16_t bw_nsd[] = { 52, 108, 234, 468 };
-	struct rx_mpdu_start_qcn9274 *mpdu = &rx_desc->u.wcn7850.mpdu_start;
-	uint8_t pkt_type, mcs, nss, bw, sgi, rssi;
-	int8_t rssi_dbm;
-	uint32_t kbps;
-
-	rssi = sc->hal_rx_ops->rx_desc_get_msdu_rssi(rx_desc);
-	sc->sc_rx_rssi_fresh = (rssi != 0);	/* qwz_rx_observe_data: a real sample? */
-	if (rssi != 0) {
-		rssi_dbm = (int8_t)rssi;
-		if (!isset(sc->wmi.svc_map,
-		    WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT))
-			rssi_dbm += ATH12K_DEFAULT_NOISE_FLOOR;
-		sc->sc_rx_rssi = rssi_dbm;
-	}
-	/* A descriptor without one keeps the last value instead of zeroing ni_rssi. */
-	rxi->rxi_rssi = sc->sc_rx_rssi;
-
-	/* Group-addressed frames come at legacy rates: not the link rate. */
-	if (mpdu->addr1[0] & 0x01)
-		return;
-
-	pkt_type = sc->hal_rx_ops->rx_desc_get_msdu_pkt_type(rx_desc);
-	mcs = sc->hal_rx_ops->rx_desc_get_msdu_rate_mcs(rx_desc);
-	nss = hweight8(sc->hal_rx_ops->rx_desc_get_msdu_nss(rx_desc));
-	bw = sc->hal_rx_ops->rx_desc_get_msdu_rx_bw(rx_desc);
-	sgi = sc->hal_rx_ops->rx_desc_get_msdu_sgi(rx_desc);
-
-	switch (pkt_type) {
-	case HAL_TX_RATE_STATS_PKT_TYPE_11A:
-	case HAL_TX_RATE_STATS_PKT_TYPE_11B: {
-		uint8_t rateidx;
-		uint16_t rate = 0;
-
-		/* The rate is set for every known code, in the rate set or not. */
-		if (sc->sc_ic.ic_bss == NULL)
-			return;
-		qwz_mac_hw_ratecode_to_legacy_rate(sc->sc_ic.ic_bss, mcs,
-		    pkt_type, &rateidx, &rate);
-		if (rate == 0)
-			return;
-		sc->sc_rx_rate_kbps = rate * 500;
-		sc->sc_rx_rate_mcs = -1;
-		sc->sc_rx_rate_nss = 1;
-		sc->sc_rx_rate_sgi = 0;
-		return;
-	}
-	case HAL_TX_RATE_STATS_PKT_TYPE_11N:
-		/* HT: MCS 0-7 per stream; the MCS index counts the streams. */
-		if (mcs > 7 || nss == 0 || bw > RX_MSDU_START_RECV_BW_40MHZ)
-			return;
-		sc->sc_rx_rate_mcs = mcs + 8 * (nss - 1);
-		break;
-	case HAL_TX_RATE_STATS_PKT_TYPE_11AC:
-		if (mcs > 9 || nss == 0 || bw > RX_MSDU_START_RECV_BW_160MHZ)
-			return;
-		sc->sc_rx_rate_mcs = mcs;
-		break;
-	case HAL_TX_RATE_STATS_PKT_TYPE_11AX: {
-		/* HE: MCS 0-11, NSD differs from VHT (more subcarriers). */
-		static const uint32_t he_mcs_kbps[] = { 8600, 17200, 25800,
-		    34400, 51600, 68800, 77400, 86000, 103200, 114700,
-		    129000, 143400 };
-		static const uint16_t he_bw_nsd[] = { 234, 468, 980, 1960 };
-		if (mcs > 11 || nss == 0 ||
-		    bw > RX_MSDU_START_RECV_BW_160MHZ)
-			return;
-		sc->sc_rx_rate_mcs = mcs;
-		kbps = he_mcs_kbps[mcs] * nss * he_bw_nsd[bw] / 234;
-		/*
-		 * The table is the 0.8us GI rate (symbol 12.8 + 0.8 = 13.6us);
-		 * 1.6us GI is a 14.4us symbol (x 17/18), 3.2us GI a 16us one
-		 * (x 17/20).
-		 */
-		if (sgi == RX_MSDU_START_SGI_1_6_US)
-			kbps = kbps * 17 / 18;
-		else if (sgi == RX_MSDU_START_SGI_3_2_US)
-			kbps = kbps * 17 / 20;
-		sc->sc_rx_rate_kbps = kbps;
-		sc->sc_rx_rate_nss = nss;
-		sc->sc_rx_rate_sgi = (sgi == RX_MSDU_START_SGI_0_8_US);
-		return;
-	}
-	default:
-		return;	/* 11be not yet driven */
-	}
-	kbps = mcs_kbps[mcs] * nss * bw_nsd[bw] / 52;
-	if (sgi == RX_MSDU_START_SGI_0_4_US)
-		kbps = kbps * 10 / 9;
-	sc->sc_rx_rate_kbps = kbps;
-	sc->sc_rx_rate_nss = nss;
-	sc->sc_rx_rate_sgi = (sgi == RX_MSDU_START_SGI_0_4_US);
+	/* TODO */
 }
 
 void
@@ -17177,68 +17221,133 @@ int
 qwz_dp_rx_h_undecap_nwifi(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
     uint8_t *first_hdr, enum hal_encrypt_type enctype)
 {
-	struct rx_mpdu_start_qcn9274 *mpdu;
 	struct ieee80211_frame *wh;
-	struct mbuf *m = msdu->m;
+	struct ieee80211_qosframe *qwh;
 	uint8_t decap_hdr[IEEE80211_MAX_FRAME_HDR_LEN];
-	size_t hdrlen;
-	uint16_t qos_ctl;
+	uint8_t da[IEEE80211_ADDR_LEN];
+	uint8_t sa[IEEE80211_ADDR_LEN];
+	u_int hdr_len;
+	struct mbuf *m;
+	int off;
 
-	if (m == NULL)
-		return ENOBUFS;
-
-	if (M_LEN(m) < sizeof(*wh) &&
-	    (m = m_pullup(m, sizeof(*wh))) == NULL) {
-		msdu->m = NULL;
-		return ENOBUFS;
+	/* copy SA & DA and pull decapped header */
+	wh = mtod(msdu->m, struct ieee80211_frame *);
+	hdr_len = ieee80211_get_hdrlen(wh);
+	switch (wh->i_fc[1] & IEEE80211_FC1_DIR_MASK) {
+	case IEEE80211_FC1_DIR_NODS:
+		IEEE80211_ADDR_COPY(da, wh->i_addr1);
+		IEEE80211_ADDR_COPY(sa, wh->i_addr2);
+		break;
+	case IEEE80211_FC1_DIR_TODS:
+		IEEE80211_ADDR_COPY(da, wh->i_addr3);
+		IEEE80211_ADDR_COPY(sa, wh->i_addr2);
+		break;
+	case IEEE80211_FC1_DIR_FROMDS:
+		IEEE80211_ADDR_COPY(da, wh->i_addr1);
+		IEEE80211_ADDR_COPY(sa, wh->i_addr3);
+		break;
+	case IEEE80211_FC1_DIR_DSTODS:
+		IEEE80211_ADDR_COPY(da, wh->i_addr3);
+		IEEE80211_ADDR_COPY(sa,
+		    ((struct ieee80211_frame_addr4 *)wh)->i_addr4);
+		break;
 	}
+	m_adj(msdu->m, hdr_len);
+
+	if (msdu->is_first_msdu) {
+		/*
+		 * The original 802.11 header is valid for the first msdu
+		 * hence we can reuse the same header.
+		 */
+		wh = (struct ieee80211_frame *)first_hdr;
+		hdr_len = ieee80211_get_hdrlen(wh);
+
+		/*
+		 * Each A-MSDU subframe will be reported as a separate MSDU,
+		 * so strip the A-MSDU bit from QoS Ctl.
+		 */
+		if (ieee80211_has_qos(wh)) {
+			qwh = (struct ieee80211_qosframe *)wh;
+			qwh->i_qos[0] &= ~IEEE80211_QOS_AMSDU;
+		}
+#if 0
+		if (!(status->flag & RX_FLAG_IV_STRIPPED)) {
+			memcpy(skb_push(msdu,
+					ath11k_dp_rx_crypto_param_len(ar, enctype)),
+			       (void *)hdr + hdr_len,
+			       ath11k_dp_rx_crypto_param_len(ar, enctype));
+		}
+#endif
+		m = m_makespace(msdu->m, 0, hdr_len, &off);
+		if (m == NULL)
+			return ENOMEM;
+
+		memcpy(mtod(m, void *) + off, wh, hdr_len);
+
+		/*
+		 * Original 802.11 header has a different DA and in
+		 * case of 4addr it may also have different SA.
+		 */
+		wh = mtod(m, struct ieee80211_frame *);
+		switch (wh->i_fc[1] & IEEE80211_FC1_DIR_MASK) {
+		case IEEE80211_FC1_DIR_NODS:
+			IEEE80211_ADDR_COPY(wh->i_addr1, da);
+			IEEE80211_ADDR_COPY(wh->i_addr2, sa);
+			break;
+		case IEEE80211_FC1_DIR_TODS:
+			IEEE80211_ADDR_COPY(wh->i_addr3, da);
+			IEEE80211_ADDR_COPY( wh->i_addr2, sa);
+			break;
+		case IEEE80211_FC1_DIR_FROMDS:
+			IEEE80211_ADDR_COPY(wh->i_addr1, da);
+			IEEE80211_ADDR_COPY(wh->i_addr3, sa);
+			break;
+		case IEEE80211_FC1_DIR_DSTODS:
+			IEEE80211_ADDR_COPY(wh->i_addr3, da);
+			IEEE80211_ADDR_COPY(
+			    ((struct ieee80211_frame_addr4 *)wh)->i_addr4, sa);
+			break;
+		}
+	} else {
+		uint16_t qos_ctl = msdu->tid & IEEE80211_QOS_TID;
+
+		/*  Rebuild QoS header if this is a middle/last msdu */
+		wh->i_fc[0] |= htole16(IEEE80211_FC0_SUBTYPE_QOS);
+
+		/* Reset the order bit as the HT_Control header is stripped */
+		wh->i_fc[1] &= ~(htole16(IEEE80211_FC1_ORDER));
+#if 0
+		if (ath11k_dp_rx_h_msdu_start_mesh_ctl_present(ar->ab, rxcb->rx_desc))
+			qos_ctl |= IEEE80211_QOS_CTL_MESH_CONTROL_PRESENT;
+#endif
+		/* TODO Add other QoS ctl fields when required */
+
+		/* copy decap header before overwriting for reuse below */
+		memcpy(decap_hdr, (uint8_t *)wh, hdr_len);
+#if 0
+		if (!(status->flag & RX_FLAG_IV_STRIPPED)) {
+			memcpy(skb_push(msdu,
+					ath11k_dp_rx_crypto_param_len(ar, enctype)),
+			       (void *)hdr + hdr_len,
+			       ath11k_dp_rx_crypto_param_len(ar, enctype));
+		}
+#endif
+		m = m_makespace(msdu->m, 0, hdr_len + sizeof(qos_ctl), &off);
+		if (m == NULL)
+			return ENOMEM;
+
+		memcpy(mtod(m, void *) + off, decap_hdr, hdr_len);
+		qwh = mtod(m, struct ieee80211_qosframe *);
+		*(u_int16_t *)qwh->i_qos = htole16(qos_ctl);
+	
+		/* A-MSDU subframes cause duplicate sequence numbers. */
+		msdu->rxi.rxi_flags |= IEEE80211_RXI_SAME_SEQ;
+	}
+
+	/* Hardware has already reordered A-MPDU subframes. */
+	msdu->rxi.rxi_flags |= IEEE80211_RXI_AMPDU_DONE;
+
 	msdu->m = m;
-
-	mpdu = &msdu->rx_desc->u.wcn7850.mpdu_start;
-	wh = mtod(m, struct ieee80211_frame *);
-	if ((le32toh(mpdu->info6) & RX_MPDU_START_INFO6_NON_QOS) ||
-	    ieee80211_has_qos(wh))
-		return 0;
-
-	hdrlen = ieee80211_get_hdrlen(wh);
-	if (hdrlen > sizeof(decap_hdr))
-		return EINVAL;
-
-	if (M_LEN(m) < hdrlen &&
-	    (m = m_pullup(m, hdrlen)) == NULL) {
-		msdu->m = NULL;
-		return ENOBUFS;
-	}
-	msdu->m = m;
-
-	wh = mtod(m, struct ieee80211_frame *);
-	hdrlen = ieee80211_get_hdrlen(wh);
-	if (hdrlen > sizeof(decap_hdr))
-		return EINVAL;
-
-	memcpy(decap_hdr, wh, hdrlen);
-	wh = (struct ieee80211_frame *)decap_hdr;
-	wh->i_fc[0] |= IEEE80211_FC0_SUBTYPE_QOS;
-	wh->i_fc[1] &= ~IEEE80211_FC1_ORDER;
-	qos_ctl = htole16(sc->hal_rx_ops->rx_desc_get_mpdu_tid(msdu->rx_desc) &
-	    IEEE80211_QOS_TID);
-
-	m_adj(m, hdrlen);
-
-	M_PREPEND(m, sizeof(qos_ctl), M_DONTWAIT);
-	if (m == NULL) {
-		msdu->m = NULL;
-		return ENOBUFS;
-	}
-	memcpy(mtod(m, void *), &qos_ctl, sizeof(qos_ctl));
-
-	M_PREPEND(m, hdrlen, M_DONTWAIT);
-	if (m == NULL) {
-		msdu->m = NULL;
-		return ENOBUFS;
-	}
-	msdu->m = m;
-	memcpy(mtod(m, void *), decap_hdr, hdrlen);
 	return 0;
 }
 
@@ -17266,20 +17375,20 @@ qwz_dp_rx_h_undecap_raw(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
 	/* Tail */
 	if (status->flag & RX_FLAG_IV_STRIPPED) {
 		skb_trim(msdu, msdu->len -
-			 ath12k_dp_rx_crypto_mic_len(ar, enctype));
+			 ath11k_dp_rx_crypto_mic_len(ar, enctype));
 
 		skb_trim(msdu, msdu->len -
-			 ath12k_dp_rx_crypto_icv_len(ar, enctype));
+			 ath11k_dp_rx_crypto_icv_len(ar, enctype));
 	} else {
 		/* MIC */
 		if (status->flag & RX_FLAG_MIC_STRIPPED)
 			skb_trim(msdu, msdu->len -
-				 ath12k_dp_rx_crypto_mic_len(ar, enctype));
+				 ath11k_dp_rx_crypto_mic_len(ar, enctype));
 
 		/* ICV */
 		if (status->flag & RX_FLAG_ICV_STRIPPED)
 			skb_trim(msdu, msdu->len -
-				 ath12k_dp_rx_crypto_icv_len(ar, enctype));
+				 ath11k_dp_rx_crypto_icv_len(ar, enctype));
 	}
 
 	/* MMIC */
@@ -17291,7 +17400,7 @@ qwz_dp_rx_h_undecap_raw(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
 	/* Head */
 	if (status->flag & RX_FLAG_IV_STRIPPED) {
 		hdr_len = ieee80211_hdrlen(hdr->frame_control);
-		crypto_len = ath12k_dp_rx_crypto_param_len(ar, enctype);
+		crypto_len = ath11k_dp_rx_crypto_param_len(ar, enctype);
 
 		memmove((void *)msdu->data + crypto_len,
 			(void *)msdu->data, hdr_len);
@@ -17300,92 +17409,25 @@ qwz_dp_rx_h_undecap_raw(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
 #endif
 }
 
+static inline uint8_t *
+qwz_dp_rx_h_80211_hdr(struct qwz_softc *sc, struct hal_rx_desc *desc)
+{
+	return sc->hw_params.hw_ops->rx_desc_get_hdr_status(desc);
+}
 
 static inline enum hal_encrypt_type
-qwz_dp_rx_h_enctype(struct qwz_softc *sc, struct hal_rx_desc *desc)
+qwz_dp_rx_h_mpdu_start_enctype(struct qwz_softc *sc, struct hal_rx_desc *desc)
 {
-	if (!sc->hal_rx_ops->rx_desc_encrypt_valid(desc))
+	if (!sc->hw_params.hw_ops->rx_desc_encrypt_valid(desc))
 		return HAL_ENCRYPT_TYPE_OPEN;
 
-	return (enum hal_encrypt_type)sc->hal_rx_ops->rx_desc_get_encrypt_type(desc);
+	return sc->hw_params.hw_ops->rx_desc_get_encrypt_type(desc);
 }
 
 static inline uint8_t
 qwz_dp_rx_h_msdu_start_decap_type(struct qwz_softc *sc, struct hal_rx_desc *desc)
 {
-	return sc->hal_rx_ops->rx_desc_get_decap_type(desc);
-}
-
-int
-qwz_dp_rx_h_undecap_eth(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
-    struct hal_rx_desc *rx_desc)
-{
-	struct rx_mpdu_start_qcn9274 *mpdu = &rx_desc->u.wcn7850.mpdu_start;
-	struct ether_header *eth;
-	uint8_t da[IEEE80211_ADDR_LEN], sa[IEEE80211_ADDR_LEN];
-	uint8_t llc[8] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00 };
-	struct ieee80211_frame tmpwh;
-	int hdrlen;
-	uint8_t *p;
-	struct mbuf *m = msdu->m;
-
-	if (M_PKTLEN(m) < ETHER_HDR_LEN)
-		return EINVAL;
-
-	eth = mtod(m, struct ether_header *);
-	memcpy(da, eth->ether_dhost, IEEE80211_ADDR_LEN);
-	memcpy(sa, eth->ether_shost, IEEE80211_ADDR_LEN);
-	memcpy(&llc[6], &eth->ether_type, 2); /* SNAP type = ethertype (BE) */
-
-	/* Determine 802.11 header length from mpdu_start frame_ctrl. */
-	tmpwh.i_fc[0] = le16toh(mpdu->frame_ctrl) & 0xff;
-	tmpwh.i_fc[1] = (le16toh(mpdu->frame_ctrl) >> 8) & 0xff;
-	hdrlen = sizeof(struct ieee80211_frame);
-	if (ieee80211_has_addr4(&tmpwh))
-		hdrlen += IEEE80211_ADDR_LEN;
-	if (ieee80211_has_qos(&tmpwh))
-		hdrlen += 2;
-
-	/* Strip Ethernet header. */
-	m_adj(m, ETHER_HDR_LEN);
-
-	/* Prepend LLC/SNAP header. */
-	M_PREPEND(m, 8, M_DONTWAIT);
-	if (m == NULL) {
-		msdu->m = NULL;
-		return ENOBUFS;
-	}
-	msdu->m = m;
-	memcpy(mtod(m, void *), llc, 8);
-
-	/* Prepend 802.11 header. */
-	M_PREPEND(m, hdrlen, M_DONTWAIT);
-	if (m == NULL) {
-		msdu->m = NULL;
-		return ENOBUFS;
-	}
-	msdu->m = m;
-	p = mtod(m, uint8_t *);
-	memset(p, 0, hdrlen);
-	p[0] = tmpwh.i_fc[0];
-	p[1] = tmpwh.i_fc[1];
-	memcpy(p + 2, &mpdu->duration, 2);
-	memcpy(p + 4, mpdu->addr1, IEEE80211_ADDR_LEN);
-	memcpy(p + 10, mpdu->addr2, IEEE80211_ADDR_LEN);
-	memcpy(p + 16, mpdu->addr3, IEEE80211_ADDR_LEN);
-	memcpy(p + 22, &mpdu->seq_ctrl, 2);
-	if (ieee80211_has_addr4(&tmpwh)) {
-		memcpy(p + 24, mpdu->addr4, IEEE80211_ADDR_LEN);
-		if (ieee80211_has_qos(&tmpwh))
-			memcpy(p + 30, &mpdu->qos_ctrl, 2);
-	} else if (ieee80211_has_qos(&tmpwh)) {
-		memcpy(p + 24, &mpdu->qos_ctrl, 2);
-	}
-
-	/* Override addr1/addr3 with actual DA/SA from Ethernet header. */
-	memcpy(p + 4, da, IEEE80211_ADDR_LEN);
-	memcpy(p + 16, sa, IEEE80211_ADDR_LEN);
-	return 0;
+	return sc->hw_params.hw_ops->rx_desc_get_decap_type(desc);
 }
 
 int
@@ -17393,44 +17435,46 @@ qwz_dp_rx_h_undecap(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
     struct hal_rx_desc *rx_desc, enum hal_encrypt_type enctype,
     int decrypted)
 {
-	struct ieee80211_frame *wh;
-	uint8_t decap, *qos;
-	int ret;
+	uint8_t *first_hdr;
+	uint8_t decap;
+	int ret = 0;
 
+	first_hdr = qwz_dp_rx_h_80211_hdr(sc, rx_desc);
 	decap = qwz_dp_rx_h_msdu_start_decap_type(sc, rx_desc);
 
 	switch (decap) {
 	case DP_RX_DECAP_TYPE_NATIVE_WIFI:
-		ret = qwz_dp_rx_h_undecap_nwifi(sc, msdu, NULL, enctype);
-		break;
-	case DP_RX_DECAP_TYPE_ETHERNET2_DIX:
-		ret = qwz_dp_rx_h_undecap_eth(sc, msdu, rx_desc);
+		ret = qwz_dp_rx_h_undecap_nwifi(sc, msdu, first_hdr, enctype);
 		break;
 	case DP_RX_DECAP_TYPE_RAW:
 		qwz_dp_rx_h_undecap_raw(sc, msdu, enctype, decrypted);
-		return 0;
-	default:
-		return 0;
-	}
-	if (ret)
-		return ret;
+		break;
+#if 0
+	case DP_RX_DECAP_TYPE_ETHERNET2_DIX:
+		ehdr = (struct ethhdr *)msdu->data;
 
-	wh = mtod(msdu->m, struct ieee80211_frame *);
-	if (M_LEN(msdu->m) < ieee80211_get_hdrlen(wh))
-		return EINVAL;
-	if (ieee80211_has_qos(wh)) {
-		if (ieee80211_has_addr4(wh))
-			qos = ((struct ieee80211_qosframe_addr4 *)wh)->i_qos;
-		else
-			qos = ((struct ieee80211_qosframe *)wh)->i_qos;
-		qos[0] &= ~IEEE80211_QOS_AMSDU;
+		/* mac80211 allows fast path only for authorized STA */
+		if (ehdr->h_proto == cpu_to_be16(ETH_P_PAE)) {
+			ATH11K_SKB_RXCB(msdu)->is_eapol = true;
+			ath11k_dp_rx_h_undecap_eth(ar, msdu, first_hdr,
+						   enctype, status);
+			break;
+		}
+
+		/* PN for mcast packets will be validated in mac80211;
+		 * remove eth header and add 802.11 header.
+		 */
+		if (ATH11K_SKB_RXCB(msdu)->is_mcbc && decrypted)
+			ath11k_dp_rx_h_undecap_eth(ar, msdu, first_hdr,
+						   enctype, status);
+		break;
+	case DP_RX_DECAP_TYPE_8023:
+		/* TODO: Handle undecap for these formats */
+		break;
+#endif
 	}
 
-	/* Hardware has deaggregated and reordered these frames. */
-	if (!msdu->is_first_msdu)
-		msdu->rxi.rxi_flags |= IEEE80211_RXI_SAME_SEQ;
-	msdu->rxi.rxi_flags |= IEEE80211_RXI_AMPDU_DONE;
-	return 0;
+	return ret;
 }
 
 int
@@ -17441,31 +17485,41 @@ qwz_dp_rx_h_mpdu(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
 	int fill_crypto_hdr = 0;
 	enum hal_encrypt_type enctype;
 	int is_decrypted = 0, ret;
+#if 0
+	struct ath11k_skb_rxcb *rxcb;
+#endif
 	struct ieee80211_frame *wh;
-	struct ath12k_peer *peer;
+	struct ath11k_peer *peer;
+	struct rx_attention *rx_attention;
 	uint32_t err_bitmap;
 
 	/* PN for multicast packets will be checked in net80211 */
-	fill_crypto_hdr = qwz_dp_rx_h_is_da_mcbc(sc, rx_desc);
+	fill_crypto_hdr = qwz_dp_rx_h_attn_is_mcbc(sc, rx_desc);
 	msdu->is_mcbc = fill_crypto_hdr;
-	if (msdu->is_mcbc) {
-		msdu->peer_id = sc->hal_rx_ops->rx_desc_get_mpdu_peer_id(rx_desc);
-		msdu->seq_no = sc->hal_rx_ops->rx_desc_get_mpdu_start_seq_no(
-		    rx_desc);
-	}
 
+	if (msdu->is_mcbc) {
+		msdu->peer_id = qwz_dp_rx_h_mpdu_start_peer_id(sc, rx_desc);
+		msdu->seq_no = qwz_dp_rx_h_mpdu_start_seq_no(sc, rx_desc);
+	}
+#ifdef notyet
+	spin_lock_bh(&ar->ab->base_lock);
+#endif
 	peer = qwz_peer_find_by_id(sc, msdu->peer_id);
 	if (peer) {
 		if (msdu->is_mcbc)
-			enctype = (enum hal_encrypt_type)(peer->sec_type_grp);
+			enctype = peer->sec_type_grp;
 		else
-			enctype = (enum hal_encrypt_type)(peer->sec_type);
-	} else
-		enctype = qwz_dp_rx_h_enctype(sc, rx_desc);
-
-	err_bitmap = qwz_dp_rx_h_h_mpdu_err(sc, rx_desc);
+			enctype = peer->sec_type;
+	} else {
+		enctype = qwz_dp_rx_h_mpdu_start_enctype(sc, rx_desc);
+	}
+#if 0
+	spin_unlock_bh(&ar->ab->base_lock);
+#endif
+	rx_attention = qwz_dp_rx_get_attention(sc, rx_desc);
+	err_bitmap = qwz_dp_rx_h_attn_mpdu_err(rx_attention);
 	if (enctype != HAL_ENCRYPT_TYPE_OPEN && !err_bitmap)
-		is_decrypted = qwz_dp_rx_h_is_decrypted(sc, rx_desc);
+		is_decrypted = qwz_dp_rx_h_attn_is_decrypted(rx_attention);
 #if 0
 	/* Clear per-MPDU flags while leaving per-PPDU flags intact */
 	rx_status->flag &= ~(RX_FLAG_FAILED_FCS_CRC |
@@ -17475,7 +17529,7 @@ qwz_dp_rx_h_mpdu(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
 			     RX_FLAG_MMIC_STRIPPED);
 
 #endif
-	if (err_bitmap & HAL_RX_MPDU_ERR_FCS) {
+	if (err_bitmap & DP_RX_MPDU_ERR_FCS) {
 		if (ic->ic_flags & IEEE80211_F_RSNON)
 			ic->ic_stats.is_rx_decryptcrc++;
 		else
@@ -17483,10 +17537,10 @@ qwz_dp_rx_h_mpdu(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
 	}
 
 	/* XXX Trusting firmware to handle Michael MIC counter-measures... */
-	if (err_bitmap & HAL_RX_MPDU_ERR_TKIP_MIC)
+	if (err_bitmap & DP_RX_MPDU_ERR_TKIP_MIC)
 		ic->ic_stats.is_rx_locmicfail++;
 
-	if (err_bitmap & HAL_RX_MPDU_ERR_DECRYPT)
+	if (err_bitmap & DP_RX_MPDU_ERR_DECRYPT)
 		ic->ic_stats.is_rx_wepfail++;
 
 	if (is_decrypted) {
@@ -17503,7 +17557,7 @@ qwz_dp_rx_h_mpdu(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
 		msdu->rxi.rxi_flags |= IEEE80211_RXI_HWDEC;
 	}
 #if 0
-	ath12k_dp_rx_h_csum_offload(ar, msdu);
+	ath11k_dp_rx_h_csum_offload(ar, msdu);
 #endif
 	ret = qwz_dp_rx_h_undecap(sc, msdu, rx_desc, enctype, is_decrypted);
 	if (ret)
@@ -17520,17 +17574,108 @@ qwz_dp_rx_h_mpdu(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
 	return err_bitmap ? EIO : 0;
 }
 
+void
+qwz_dp_rx_null_q_desc_sg_drop(struct qwz_softc *sc, int msdu_len,
+    struct qwz_rx_msdu_list *msdu_list)
+{
+	struct qwz_rx_msdu *msdu, *tmp;
+	int n_buffs;
+
+	n_buffs = howmany(msdu_len,
+	    (DP_RX_BUFFER_SIZE - sc->hw_params.hal_desc_sz));
+
+	TAILQ_FOREACH_SAFE(msdu, msdu_list, entry, tmp) {
+		if (msdu->err_rel_src == HAL_WBM_REL_SRC_MODULE_REO &&
+		    msdu->err_code ==
+		    HAL_REO_DEST_RING_ERROR_CODE_DESC_ADDR_ZERO) {
+			if (!n_buffs)
+				break;
+			TAILQ_REMOVE(msdu_list, msdu, entry);
+			m_freem(msdu->m);
+			msdu->m = NULL;
+			n_buffs--;
+		}
+	}
+}
+
+int
+qwz_dp_rx_h_null_q_desc(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
+    struct qwz_rx_msdu_list *msdu_list)
+{
+	uint16_t msdu_len;
+	struct rx_attention *rx_attention;
+	uint8_t l3pad_bytes;
+	uint32_t hal_rx_desc_sz = sc->hw_params.hal_desc_sz;
+
+	msdu_len = qwz_dp_rx_h_msdu_start_msdu_len(sc, msdu->rx_desc);
+
+	if (!msdu->is_frag && (msdu_len + hal_rx_desc_sz) > DP_RX_BUFFER_SIZE) {
+		/*
+		 * First buffer will be freed by the caller, so deduct its
+		 * length.
+		 */
+		msdu_len = msdu_len - (DP_RX_BUFFER_SIZE - hal_rx_desc_sz);
+		qwz_dp_rx_null_q_desc_sg_drop(sc, msdu_len, msdu_list);
+		return EINVAL;
+	}
+
+	rx_attention = qwz_dp_rx_get_attention(sc, msdu->rx_desc);
+	if (!qwz_dp_rx_h_attn_msdu_done(rx_attention)) {
+		while ((msdu = TAILQ_FIRST(msdu_list))) {
+			TAILQ_REMOVE(msdu_list, msdu, entry);
+			m_freem(msdu->m);
+			msdu->m = NULL;
+		}
+		return EIO;
+	}
+
+	/* Handle NULL queue descriptor violations arising out a missing
+	 * REO queue for a given peer or a given TID. This typically
+	 * may happen if a packet is received on a QOS enabled TID before the
+	 * ADDBA negotiation for that TID, when the TID queue is setup. Or
+	 * it may also happen for MC/BC frames if they are not routed to the
+	 * non-QOS TID queue, in the absence of any other default TID queue.
+	 * This error can show up both in a REO destination or WBM release ring.
+	 */
+
+	msdu->is_first_msdu = qwz_dp_rx_h_msdu_end_first_msdu(sc,
+	    msdu->rx_desc);
+	msdu->is_last_msdu = qwz_dp_rx_h_msdu_end_last_msdu(sc, msdu->rx_desc);
+
+	if (msdu->is_frag) {
+		m_adj(msdu->m, hal_rx_desc_sz);
+		M_SETLEN(msdu->m, msdu_len);
+	} else {
+		l3pad_bytes = qwz_dp_rx_h_msdu_end_l3pad(sc, msdu->rx_desc);
+
+		if ((hal_rx_desc_sz + l3pad_bytes + msdu_len) >
+		    DP_RX_BUFFER_SIZE)
+			return EINVAL;
+
+		m_adj(msdu->m, hal_rx_desc_sz + l3pad_bytes);
+		M_SETLEN(msdu->m, msdu_len);
+	}
+
+	qwz_dp_rx_h_ppdu(sc, msdu->rx_desc, &msdu->rxi);
+
+	qwz_dp_rx_h_mpdu(sc, msdu, msdu->rx_desc);
+
+	msdu->tid = qwz_dp_rx_h_mpdu_start_tid(sc, msdu->rx_desc);
+
+	return 0;
+}
+
 int
 qwz_dp_rx_process_msdu(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
     struct qwz_rx_msdu_list *msdu_list)
 {
 	struct hal_rx_desc *rx_desc, *lrx_desc;
+	struct rx_attention *rx_attention;
 	struct qwz_rx_msdu *last_buf;
 	uint8_t l3_pad_bytes;
 	uint16_t msdu_len;
 	int ret;
-	uint32_t hal_rx_desc_sz = sc->hal.hal_desc_sz;
-	struct rx_mpdu_start_qcn9274 *mpdu;
+	uint32_t hal_rx_desc_sz = sc->hw_params.hal_desc_sz;
 
 	last_buf = qwz_dp_rx_get_msdu_last_buf(msdu_list, msdu);
 	if (!last_buf) {
@@ -17540,43 +17685,18 @@ qwz_dp_rx_process_msdu(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
 	}
 
 	rx_desc = mtod(msdu->m, struct hal_rx_desc *);
+	if (qwz_dp_rx_h_attn_msdu_len_err(sc, rx_desc)) {
+		DPRINTF("%s: msdu len not valid\n", __func__);
+		return EIO;
+	}
+
 	lrx_desc = mtod(last_buf->m, struct hal_rx_desc *);
-	if (!qwz_dp_rx_h_msdu_done(sc, lrx_desc)) {
+	rx_attention = qwz_dp_rx_get_attention(sc, lrx_desc);
+	if (!qwz_dp_rx_h_attn_msdu_done(rx_attention)) {
 		DPRINTF("%s: msdu_done bit in attention is not set\n",
 		    __func__);
 		return EIO;
 	}
-
-	/* K5 (L1-C7): beside the station the fc_valid test below keeps its K4 meaning ('!mon_active' lets a cell keep everything) only without a coex cell */
-	if (sc->mon_coex && !sc->hal_rx_ops->rx_desc_get_mpdu_fc_valid(rx_desc))
-		return EIO;
-	/* Drop non-802.11 frames (e.g. WCN7850 FW internal messages). */
-	if (!sc->hal_rx_ops->rx_desc_get_mpdu_fc_valid(rx_desc) && !sc->mon_active)
-		return EIO;
-
-	/*
-	 * WCN7850 FW injects internal messages into the REO ring with
-	 * fc_valid=1 but garbage 802.11 contents; their synthetic addr1
-	 * ends in 84:e1.  Drop those and any unicast frames not addressed
-	 * to our own MAC.
-	 */
-	mpdu = &rx_desc->u.wcn7850.mpdu_start;
-	if (mpdu->addr1[4] == 0x84 && mpdu->addr1[5] == 0xe1)
-		return EIO;
-	/*
-	 * K5 (L1-C7): beside the station the 'a cell keeps every unicast frame' override below does not apply: a unicast frame not for us is dropped unless
-	 * it is positively the cell's (qwz_mon_claims_data: AWDL BSSID, monbssid, the cell vdev's or awdl0's address).
-	 */
-	if (sc->mon_coex && !(mpdu->addr1[0] & 0x01) &&
-	    !IEEE80211_ADDR_EQ(mpdu->addr1, sc->sc_ic.ic_myaddr) &&
-	    !qwz_awdl_is_our_addr(sc, mpdu->addr1) &&
-	    !qwz_mon_claims_data(sc, mpdu->addr1, mpdu->addr2, mpdu->addr3))
-		return EIO;
-	if (!(mpdu->addr1[0] & 0x01) &&
-	    !sc->mon_active &&	/* awdl-m0-m1 (qwz_mon.c): a capture cell keeps every unicast frame, whoever it is addressed to */
-	    !IEEE80211_ADDR_EQ(mpdu->addr1, sc->sc_ic.ic_myaddr) &&
-	    !qwz_awdl_is_our_addr(sc, mpdu->addr1))
-		return EIO;
 
 	msdu->rx_desc = rx_desc;
 	msdu_len = qwz_dp_rx_h_msdu_start_msdu_len(sc, rx_desc);
@@ -17586,19 +17706,18 @@ qwz_dp_rx_process_msdu(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
 		m_adj(msdu->m, hal_rx_desc_sz);
 		M_SETLEN(msdu->m, msdu_len);
 	} else if (!msdu->is_continuation) {
-		if (msdu_len + hal_rx_desc_sz + l3_pad_bytes >
-		    DP_RX_BUFFER_SIZE) {
+		if ((msdu_len + hal_rx_desc_sz) > DP_RX_BUFFER_SIZE) {
 #if 0
 			uint8_t *hdr_status;
 
-			hdr_status = ath12k_dp_rx_h_80211_hdr(ab, rx_desc);
+			hdr_status = ath11k_dp_rx_h_80211_hdr(ab, rx_desc);
 #endif
 			DPRINTF("%s: invalid msdu len %u\n",
 			    __func__, msdu_len);
 #if 0
-			ath12k_dbg_dump(ab, ATH12K_DBG_DATA, NULL, "", hdr_status,
+			ath11k_dbg_dump(ab, ATH11K_DBG_DATA, NULL, "", hdr_status,
 					sizeof(struct ieee80211_hdr));
-			ath12k_dbg_dump(ab, ATH12K_DBG_DATA, NULL, "", rx_desc,
+			ath11k_dbg_dump(ab, ATH11K_DBG_DATA, NULL, "", rx_desc,
 					sizeof(struct hal_rx_desc));
 #endif
 			return EINVAL;
@@ -17621,45 +17740,6 @@ qwz_dp_rx_process_msdu(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
 	return qwz_dp_rx_h_mpdu(sc, msdu, rx_desc);
 }
 
-int
-qwz_dp_rx_h_null_q_desc(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
-    struct qwz_rx_msdu_list *msdu_list)
-{
-	struct qwz_rx_msdu *next, *tmp;
-	uint32_t desc_sz = sc->hal.hal_desc_sz;
-	uint16_t msdu_len;
-	uint8_t l3pad;
-	int nbufs;
-
-	msdu_len = qwz_dp_rx_h_msdu_start_msdu_len(sc, msdu->rx_desc);
-	if (msdu_len + desc_sz > DP_RX_BUFFER_SIZE) {
-		nbufs = howmany(msdu_len - (DP_RX_BUFFER_SIZE - desc_sz),
-		    DP_RX_BUFFER_SIZE - desc_sz);
-		TAILQ_FOREACH_SAFE(next, msdu_list, entry, tmp) {
-			if (!nbufs)
-				break;
-			if (next->err_rel_src != HAL_WBM_REL_SRC_MODULE_REO ||
-			    next->err_code !=
-			    HAL_REO_DEST_RING_ERROR_CODE_DESC_ADDR_ZERO)
-				continue;
-			TAILQ_REMOVE(msdu_list, next, entry);
-			m_freem(next->m);
-			next->m = NULL;
-			sc->sc_ic.ic_if.if_ierrors++;
-			nbufs--;
-		}
-		return EINVAL;
-	}
-	if (msdu->is_continuation)
-		return EINVAL;
-
-	l3pad = qwz_dp_rx_h_msdu_end_l3pad(sc, msdu->rx_desc);
-	if (desc_sz + l3pad + msdu_len > DP_RX_BUFFER_SIZE)
-		return EINVAL;
-
-	return qwz_dp_rx_process_msdu(sc, msdu, msdu_list);
-}
-
 void
 qwz_dp_rx_deliver_msdu(struct qwz_softc *sc, struct qwz_rx_msdu *msdu)
 {
@@ -17669,59 +17749,27 @@ qwz_dp_rx_deliver_msdu(struct qwz_softc *sc, struct qwz_rx_msdu *msdu)
 	struct ieee80211_node *ni;
 
 	wh = mtod(msdu->m, struct ieee80211_frame *);
-	/* Passive: smoothed BSS RSSI and the AWDL probe; the frame goes on unchanged. */
-	qwz_rx_observe_data(sc, msdu);
-#ifdef __APPLE__
-	/*
-	 * awdl0's data: a data frame with the AWDL BSSID, or to awdl0's own
-	 * address, goes to awdl0, never to the station.
-	 */
-	if (sc->sc_awdl_data_rx != NULL && M_LEN(msdu->m) >= sizeof(*wh) &&
-	    (wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA) {
-		static unsigned odd;
-
-		if (IEEE80211_ADDR_EQ(wh->i_addr3, qwz_awdl_bssid) ||
-		    qwz_awdl_is_our_addr(sc, wh->i_addr1)) {
-			qwz_awdlx_rx_data((const uint8_t *)wh, (size_t)M_LEN(msdu->m), msdu->rxi.rxi_rssi, qwz_awdl_is_our_addr(sc, wh->i_addr1));	/* M2a (WP3, I3) */
-			if (M_LEN(msdu->m) == M_PKTLEN(msdu->m))
-				sc->sc_awdl_data_rx(sc->sc_awdl_data_rx_arg,
-				    (const uint8_t *)wh, M_LEN(msdu->m),
-				    msdu->rxi.rxi_rssi);
-			m_freem(msdu->m);
-			return;
-		}
-		/* From an AWDL peer but addressed otherwise: how do they frame it? */
-		if (odd < 3 && qwz_awdl_is_peer(sc, wh->i_addr2)) {
-			odd++;
-			qwz_log("qwz: awdl: data from peer " QWZ_MACFMT " not for "
-			    "awdl0: fc %02x%02x a1 " QWZ_MACFMT " a3 " QWZ_MACFMT
-			    "\n", QWZ_MACARG(wh->i_addr2), wh->i_fc[0], wh->i_fc[1],
-			    QWZ_MACARG(wh->i_addr1), QWZ_MACARG(wh->i_addr3));
-		}
-	}
-#endif
 	ni = ieee80211_find_rxnode(ic, wh);
 
 #if NBPFILTER > 0
 	if (sc->sc_drvbpf != NULL) {
 		struct qwz_rx_radiotap_header *tap = &sc->sc_rxtap;
-		uint8_t mcs, pkt_type, nss;
+		uint8_t sgi, mcs, rx_bw, pkt_type, nss;
 		uint16_t chan_flags;
 		uint32_t freq;
 
-		mcs = sc->hal_rx_ops->rx_desc_get_msdu_rate_mcs(msdu->rx_desc);
-		pkt_type = sc->hal_rx_ops->rx_desc_get_msdu_pkt_type(
-		    msdu->rx_desc);
-		nss = hweight8(sc->hal_rx_ops->rx_desc_get_msdu_nss(
-		    msdu->rx_desc));
+		sgi = qwz_dp_rx_h_msdu_start_sgi(sc, msdu->rx_desc);
+		mcs = qwz_dp_rx_h_msdu_start_rate_mcs(sc, msdu->rx_desc);
+		rx_bw = qwz_dp_rx_h_msdu_start_rx_bw(sc, msdu->rx_desc);
+		pkt_type = qwz_dp_rx_h_msdu_start_pkt_type(sc, msdu->rx_desc);
+		nss = qwz_dp_rx_h_msdu_start_nss(sc, msdu->rx_desc);
 		freq = qwz_dp_rx_h_msdu_start_freq(sc, msdu->rx_desc);
 
-		tap->wr_ihdr.it_present = htole32(QWZ_RX_RADIOTAP_PRESENT &
-		    ~(1 << IEEE80211_RADIOTAP_DBM_ANTSIGNAL));
 		tap->wr_flags = 0;
-		tap->wr_chan_freq = htole16(ic->ic_channels[freq & 0xff].ic_freq);
+		tap->wr_chan_freq = ic->ic_channels[freq & 0xff].ic_freq;
 		chan_flags = ic->ic_channels[freq & 0xff].ic_flags;
-		if (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11N) {
+		if (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11N &&
+		    !msdu->is_mcbc) {
 			if (nss > 1)
 				mcs += 8 * (nss - 1);
 			tap->wr_rate = (0x80 | mcs);
@@ -17740,7 +17788,7 @@ qwz_dp_rx_deliver_msdu(struct qwz_softc *sc, struct qwz_rx_msdu *msdu)
 			chan_flags &= ~IEEE80211_CHAN_40MHZ;
 		}
 		tap->wr_chan_flags = htole16(chan_flags);
-		tap->wr_dbm_antsignal = 0;
+		tap->wr_dbm_antsignal = msdu->rxi.rxi_rssi;
 
 		bpf_mtap_hdr(sc->sc_drvbpf, tap, sc->sc_rxtap_len,
 		    msdu->m, BPF_DIRECTION_IN);
@@ -17754,6 +17802,8 @@ void
 qwz_dp_rx_process_received_packets(struct qwz_softc *sc,
     struct qwz_rx_msdu_list *msdu_list, int mac_id)
 {
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &ic->ic_if;
 	struct qwz_rx_msdu *msdu;
 	int ret;
 
@@ -17764,69 +17814,38 @@ qwz_dp_rx_process_received_packets(struct qwz_softc *sc,
 			DNPRINTF(QWZ_D_MAC, "Unable to process msdu: %d", ret);
 			m_freem(msdu->m);
 			msdu->m = NULL;
-			sc->sc_ic.ic_if.if_ierrors++;
+			ifp->if_ierrors++;
 			continue;
 		}
 
-		if (sc->mon_active && sc->mon_coex && (qwz_mon_flags & QWZ_MON_F_REO)) {
-			/*
-			 * K5 (L1-C7): beside the station only a frame that is positively the cell's (qwz_mon_claims_data on the 802.11 header) goes to the capture
-			 * below; every other frame is the station's and takes the normal delivery, so the download keeps flowing while the cell runs.
-			 */
-			if (M_LEN(msdu->m) >= 24 && qwz_mon_claims_data(sc, mtod(msdu->m, const uint8_t *) + 4, mtod(msdu->m, const uint8_t *) + 10,
-			    mtod(msdu->m, const uint8_t *) + 16)) {
-				sc->mon_stats.coex_cell_data++;
-				if (sc->mon_dp_state == 2 && IEEE80211_ADDR_EQ(mtod(msdu->m, const uint8_t *) + 10, sc->mon_dp_addr))
-					sc->mon_dp_rx++;	/* W5 probe: a data frame from the data path's peer, received as a known station's */
-			}
-			else if (sc->mon_coex_swapped == 2 &&
-			    !(M_LEN(msdu->m) >= 24 && qwz_mon_is_station_frame(sc, mtod(msdu->m, const uint8_t *), (size_t)M_LEN(msdu->m)))) {
-				/* F2d: one ring carries the monitor filter, so other networks' frames reach this path too; neither the station's nor the cell's: dropped, never delivered */
-				sc->mon_stats.coex_drop++;
-				m_freem(msdu->m);
-				msdu->m = NULL;
-				continue;
-			} else {
-				sc->mon_stats.coex_st_data++;
-				qwz_dp_rx_deliver_msdu(sc, msdu);
-				msdu->m = NULL;
-				continue;
-			}
-		}
-		if (sc->mon_active && (qwz_mon_flags & QWZ_MON_F_REO)) {
-			/* Monitor-mode capture: keep the frame, nothing is up to take it. */
-			qwz_mon_capture_reo_mbuf(sc, msdu->m);
-			m_freem(msdu->m);
-			msdu->m = NULL;
-			continue;
-		}
 		qwz_dp_rx_deliver_msdu(sc, msdu);
 		msdu->m = NULL;
 	}
 }
 
 int
-qwz_dp_process_rx(struct qwz_softc *sc, int ring_id)
+qwz_dp_process_rx(struct qwz_softc *sc, int ring_id, int purge)
 {
 	struct qwz_dp *dp = &sc->dp;
+	struct qwz_pdev_dp *pdev_dp = &sc->pdev_dp;
+	struct dp_rxdma_ring *rx_ring;
 	int num_buffs_reaped[MAX_RADIOS] = {0};
 	struct qwz_rx_msdu_list msdu_list[MAX_RADIOS];
-	TAILQ_HEAD(, ath12k_rx_desc_info) rx_desc_used_list;
-	struct ath12k_rx_desc_info *desc_info;
 	struct qwz_rx_msdu *msdu;
 	struct mbuf *m;
+	struct qwz_rx_data *rx_data;
 	int total_msdu_reaped = 0;
 	struct hal_srng *srng;
 	int done = 0;
-	int budget = 512;
+	int idx;
 	unsigned int mac_id;
 	struct hal_reo_dest_ring *desc;
 	enum hal_reo_dest_ring_push_reason push_reason;
+	uint32_t cookie;
 	int i;
 
 	for (i = 0; i < MAX_RADIOS; i++)
 		TAILQ_INIT(&msdu_list[i]);
-	TAILQ_INIT(&rx_desc_used_list);
 
 	srng = &sc->hal.srng_list[dp->reo_dst_ring[ring_id].ring_id];
 #ifdef notyet
@@ -17835,61 +17854,41 @@ qwz_dp_process_rx(struct qwz_softc *sc, int ring_id)
 try_again:
 	qwz_hal_srng_access_begin(sc, srng);
 
-	while (budget > 0 && (desc = (struct hal_reo_dest_ring *)
+	while ((desc = (struct hal_reo_dest_ring *)
 	    qwz_hal_srng_dst_get_next_entry(sc, srng))) {
-		budget--;
-		uint64_t desc_va;
-		uint32_t cookie;
-
 		cookie = FIELD_GET(BUFFER_ADDR_INFO1_SW_COOKIE,
 		    desc->buf_addr_info.info1);
-		desc_va = (uint64_t)desc->buf_va_hi << 32 | desc->buf_va_lo;
+		idx = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID, cookie);
+		mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, cookie);
 
-		/* Validate VA looks like a kernel address before dereferencing */
-		if (desc_va >= 0xffff800000000000ULL)
-			desc_info = (struct ath12k_rx_desc_info *)desc_va;
-		else
-			desc_info = NULL;
-
-		/* Fall back to cookie-based lookup if HW CC gave invalid VA */
-		if (desc_info == NULL ||
-		    desc_info->magic != ATH12K_DP_RX_DESC_MAGIC) {
-			desc_info = qwz_dp_get_rx_desc(sc, cookie);
-			if (desc_info == NULL ||
-			    desc_info->magic != ATH12K_DP_RX_DESC_MAGIC)
-				continue;
-		}
-
-		if (!desc_info->in_use)
+		if (mac_id >= MAX_RADIOS)
 			continue;
 
-		/*
-		 * Sync the DMA buffer for CPU read before reading the
-		 * descriptor / MSDU data.
-		 */
-		bus_dmamap_sync(sc->sc_dmat, desc_info->map, 0,
-		    desc_info->map->dm_mapsize, BUS_DMASYNC_POSTREAD);
-		bus_dmamap_unload(sc->sc_dmat, desc_info->map);
-		m = desc_info->m;
-		desc_info->m = NULL;
-		desc_info->in_use = 0;
+		rx_ring = &pdev_dp->rx_refill_buf_ring;
+		if (idx >= rx_ring->bufs_max || isset(rx_ring->freemap, idx))
+			continue;
 
-		/* WCN7850 is single-radio */
-		mac_id = 0;
+		rx_data = &rx_ring->rx_data[idx];
+		bus_dmamap_unload(sc->sc_dmat, rx_data->map);
+		m = rx_data->m;
+		rx_data->m = NULL;
+		setbit(rx_ring->freemap, idx);
+
 		num_buffs_reaped[mac_id]++;
-		qwz_mon_lat_rxring(sc, ring_id, 1);	/* K1 W2b: evidence only */
 
-		TAILQ_INSERT_TAIL(&rx_desc_used_list, desc_info, entry);
-
-		push_reason = (enum hal_reo_dest_ring_push_reason)(FIELD_GET(HAL_REO_DEST_RING_INFO0_PUSH_REASON,
-		    desc->info0));
+		push_reason = FIELD_GET(HAL_REO_DEST_RING_INFO0_PUSH_REASON,
+		    desc->info0);
 		if (push_reason !=
 		    HAL_REO_DEST_RING_PUSH_REASON_ROUTING_INSTRUCTION) {
 			m_freem(m);
+#if 0
+			sc->soc_stats.hal_reo_error[
+			    dp->reo_dst_ring[ring_id].ring_id]++;
+#endif
 			continue;
 		}
 
-		msdu = &desc_info->rx_msdu;
+		msdu = &rx_data->rx_msdu;
 		msdu->m = m;
 		msdu->is_first_msdu = !!(desc->rx_msdu_info.info0 &
 		    RX_MSDU_DESC_INFO0_FIRST_MSDU_IN_MPDU);
@@ -17899,10 +17898,10 @@ try_again:
 		    RX_MSDU_DESC_INFO0_MSDU_CONTINUATION);
 		msdu->peer_id = FIELD_GET(RX_MPDU_DESC_META_DATA_PEER_ID,
 		    desc->rx_mpdu_info.meta_data);
-		msdu->rx_desc = mtod(m, struct hal_rx_desc *);
-		msdu->seq_no = sc->hal_rx_ops->rx_desc_get_mpdu_start_seq_no(
-		    msdu->rx_desc);
-		msdu->tid = sc->hal_rx_ops->rx_desc_get_mpdu_tid(msdu->rx_desc);
+		msdu->seq_no = FIELD_GET(RX_MPDU_DESC_INFO0_SEQ_NUM,
+		    desc->rx_mpdu_info.info0);
+		msdu->tid = FIELD_GET(HAL_REO_DEST_RING_INFO0_RX_QUEUE_NUM,
+		    desc->info0);
 
 		msdu->mac_id = mac_id;
 		TAILQ_INSERT_TAIL(&msdu_list[mac_id], msdu, entry);
@@ -17921,7 +17920,7 @@ try_again:
 	 * head pointer so that we can reap complete MPDU in the current
 	 * rx processing.
 	 */
-	if (!done && budget > 0 && qwz_hal_srng_dst_num_free(sc, srng, 1)) {
+	if (!done && qwz_hal_srng_dst_num_free(sc, srng, 1)) {
 		qwz_hal_srng_access_end(sc, srng);
 		goto try_again;
 	}
@@ -17930,19 +17929,34 @@ try_again:
 #ifdef notyet
 	spin_unlock_bh(&srng->lock);
 #endif
+	if (!total_msdu_reaped)
+		goto exit;
+
 	for (i = 0; i < sc->num_radios; i++) {
 		if (!num_buffs_reaped[i])
 			continue;
 
+		if (purge) {
+			while ((msdu = TAILQ_FIRST(&msdu_list[i]))) {
+				TAILQ_REMOVE(&msdu_list[i], msdu, entry);
+				m_freem(msdu->m);
+				msdu->m = NULL;
+			}
+
+			continue;
+		}
+
 		qwz_dp_rx_process_received_packets(sc, &msdu_list[i], i);
 
-		qwz_dp_rxbufs_replenish(sc, &dp->rx_refill_buf_ring,
-		    &rx_desc_used_list, num_buffs_reaped[i]);
+		rx_ring = &sc->pdev_dp.rx_refill_buf_ring;
+
+		qwz_dp_rxbufs_replenish(sc, i, rx_ring, num_buffs_reaped[i],
+		    sc->hw_params.hal_params->rx_buf_rbm);
 	}
+exit:
 	return total_msdu_reaped;
 }
 
-#if 0
 struct mbuf *
 qwz_dp_rx_alloc_mon_status_buf(struct qwz_softc *sc,
     struct dp_rxdma_ring *rx_ring, int *buf_idx)
@@ -17972,12 +17986,7 @@ qwz_dp_rx_alloc_mon_status_buf(struct qwz_softc *sc,
 	if (rx_data->m != NULL)
 		goto fail_free_mbuf;
 
-	if (rx_data->map == NULL) {
-		ret = bus_dmamap_create(sc->sc_dmat, size, 1,
-		    size, 0, BUS_DMA_NOWAIT, &rx_data->map);
-		if (ret)
-			goto fail_free_mbuf;
-	}
+	KASSERT(rx_data->map);
 
 	ret = bus_dmamap_load_mbuf(sc->sc_dmat, rx_data->map, m,
 	    BUS_DMA_READ | BUS_DMA_NOWAIT);
@@ -17996,14 +18005,12 @@ fail_free_mbuf:
 	m_freem(m);
 	return NULL;
 }
-#endif
 
 int
 qwz_dp_rx_reap_mon_status_ring(struct qwz_softc *sc, int mac_id,
-    struct mbuf_list *ml)
+    struct mbuf_list *ml, int purge)
 {
-#if 0
-	const struct ath12k_hw_hal_params *hal_params;
+	const struct ath11k_hw_hal_params *hal_params;
 	struct qwz_pdev_dp *dp;
 	struct dp_rxdma_ring *rx_ring;
 	struct qwz_mon_data *pmon;
@@ -18072,7 +18079,7 @@ qwz_dp_rx_reap_mon_status_ring(struct qwz_softc *sc, int mac_id,
 			setbit(rx_ring->freemap, buf_idx);
 #if 0
 			if (ab->hw_params.full_monitor_mode) {
-				ath12k_dp_rx_mon_update_status_buf_state(pmon, tlv);
+				ath11k_dp_rx_mon_update_status_buf_state(pmon, tlv);
 				if (paddr == pmon->mon_status_paddr)
 					pmon->buf_state = DP_MON_STATUS_MATCH;
 			}
@@ -18082,6 +18089,15 @@ qwz_dp_rx_reap_mon_status_ring(struct qwz_softc *sc, int mac_id,
 			pmon->buf_state = DP_MON_STATUS_REPLINISH;
 		}
 move_next:
+		if (purge) {
+			hal_params = sc->hw_params.hal_params;
+			qwz_hal_rx_buf_addr_info_set(rx_mon_status_desc, 0, 0,
+			    hal_params->rx_buf_rbm);
+			qwz_hal_srng_src_get_next_entry(sc, srng);
+			num_buffs_reaped++;
+			continue;
+		}
+
 		m = qwz_dp_rx_alloc_mon_status_buf(sc, rx_ring, &buf_idx);
 		if (!m) {
 			hal_params = sc->hw_params.hal_params;
@@ -18106,9 +18122,6 @@ move_next:
 	spin_unlock_bh(&srng->lock);
 #endif
 	return num_buffs_reaped;
-#endif
-	printf("%s:%d\n", __func__, __LINE__);
-	return 0;
 }
 
 enum hal_rx_mon_status
@@ -18126,8 +18139,8 @@ qwz_dp_rx_process_mon_status(struct qwz_softc *sc, int mac_id)
 	struct mbuf *m;
 	struct mbuf_list ml = MBUF_LIST_INITIALIZER();
 #if 0
-	struct ath12k_peer *peer;
-	struct ath12k_sta *arsta;
+	struct ath11k_peer *peer;
+	struct ath11k_sta *arsta;
 #endif
 	int num_buffs_reaped = 0;
 #if 0
@@ -18140,7 +18153,7 @@ qwz_dp_rx_process_mon_status(struct qwz_softc *sc, int mac_id)
 #endif
 	struct hal_rx_mon_ppdu_info *ppdu_info = &pmon->mon_ppdu_info;
 
-	num_buffs_reaped = qwz_dp_rx_reap_mon_status_ring(sc, mac_id, &ml);
+	num_buffs_reaped = qwz_dp_rx_reap_mon_status_ring(sc, mac_id, &ml, 0);
 	if (!num_buffs_reaped)
 		goto exit;
 
@@ -18149,31 +18162,31 @@ qwz_dp_rx_process_mon_status(struct qwz_softc *sc, int mac_id)
 
 	while ((m = ml_dequeue(&ml))) {
 #if 0
-		if (ath12k_debugfs_is_pktlog_lite_mode_enabled(ar)) {
-			log_type = ATH12K_PKTLOG_TYPE_LITE_RX;
+		if (ath11k_debugfs_is_pktlog_lite_mode_enabled(ar)) {
+			log_type = ATH11K_PKTLOG_TYPE_LITE_RX;
 			rx_buf_sz = DP_RX_BUFFER_SIZE_LITE;
-		} else if (ath12k_debugfs_is_pktlog_rx_stats_enabled(ar)) {
-			log_type = ATH12K_PKTLOG_TYPE_RX_STATBUF;
+		} else if (ath11k_debugfs_is_pktlog_rx_stats_enabled(ar)) {
+			log_type = ATH11K_PKTLOG_TYPE_RX_STATBUF;
 			rx_buf_sz = DP_RX_BUFFER_SIZE;
 		} else {
-			log_type = ATH12K_PKTLOG_TYPE_INVALID;
+			log_type = ATH11K_PKTLOG_TYPE_INVALID;
 			rx_buf_sz = 0;
 		}
 
-		if (log_type != ATH12K_PKTLOG_TYPE_INVALID)
-			trace_ath12k_htt_rxdesc(ar, skb->data, log_type, rx_buf_sz);
+		if (log_type != ATH11K_PKTLOG_TYPE_INVALID)
+			trace_ath11k_htt_rxdesc(ar, skb->data, log_type, rx_buf_sz);
 #endif
 
 		memset(ppdu_info, 0, sizeof(*ppdu_info));
 		ppdu_info->peer_id = HAL_INVALID_PEERID;
 		hal_status = qwz_hal_rx_parse_mon_status(sc, ppdu_info, m);
 #if 0
-		if (test_bit(ATH12K_FLAG_MONITOR_STARTED, &ar->monitor_flags) &&
+		if (test_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags) &&
 		    pmon->mon_ppdu_status == DP_PPDU_STATUS_START &&
 		    hal_status == HAL_TLV_STATUS_PPDU_DONE) {
 			rx_mon_stats->status_ppdu_done++;
 			pmon->mon_ppdu_status = DP_PPDU_STATUS_DONE;
-			ath12k_dp_rx_mon_dest_process(ar, mac_id, budget, napi);
+			ath11k_dp_rx_mon_dest_process(ar, mac_id, budget, napi);
 			pmon->mon_ppdu_status = DP_PPDU_STATUS_START;
 		}
 #endif
@@ -18185,20 +18198,20 @@ qwz_dp_rx_process_mon_status(struct qwz_softc *sc, int mac_id)
 #if 0
 		rcu_read_lock();
 		spin_lock_bh(&ab->base_lock);
-		peer = ath12k_peer_find_by_id(ab, ppdu_info->peer_id);
+		peer = ath11k_peer_find_by_id(ab, ppdu_info->peer_id);
 
 		if (!peer || !peer->sta) {
-			ath12k_dbg(ab, ATH12K_DBG_DATA,
+			ath11k_dbg(ab, ATH11K_DBG_DATA,
 				   "failed to find the peer with peer_id %d\n",
 				   ppdu_info->peer_id);
 			goto next_skb;
 		}
 
-		arsta = (struct ath12k_sta *)peer->sta->drv_priv;
-		ath12k_dp_rx_update_peer_stats(arsta, ppdu_info);
+		arsta = (struct ath11k_sta *)peer->sta->drv_priv;
+		ath11k_dp_rx_update_peer_stats(arsta, ppdu_info);
 
-		if (ath12k_debugfs_is_pktlog_peer_valid(ar, peer->addr))
-			trace_ath12k_htt_rxdesc(ar, skb->data, log_type, rx_buf_sz);
+		if (ath11k_debugfs_is_pktlog_peer_valid(ar, peer->addr))
+			trace_ath11k_htt_rxdesc(ar, skb->data, log_type, rx_buf_sz);
 
 next_skb:
 		spin_unlock_bh(&ab->base_lock);
@@ -18218,40 +18231,14 @@ qwz_dp_rx_process_mon_rings(struct qwz_softc *sc, int mac_id)
 {
 	int ret = 0;
 #if 0
-	if (test_bit(ATH12K_FLAG_MONITOR_STARTED, &ar->monitor_flags) &&
+	if (test_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags) &&
 	    ab->hw_params.full_monitor_mode)
-		ret = ath12k_dp_full_mon_process_rx(ab, mac_id, napi, budget);
+		ret = ath11k_dp_full_mon_process_rx(ab, mac_id, napi, budget);
 	else
 #endif
 		ret = qwz_dp_rx_process_mon_status(sc, mac_id);
 
 	return ret;
-}
-
-bool
-qwz_dp_wmask_compaction_rx_tlv_supported(struct qwz_softc *sc)
-{
-	if (isset(sc->wmi.svc_map, WMI_TLV_SERVICE_WMSK_COMPACTION_RX_TLVS) &&
-	    sc->hw_params.hal_ops->rxdma_ring_wmask_rx_mpdu_start &&
-	    sc->hw_params.hal_ops->rxdma_ring_wmask_rx_msdu_end &&
-	    sc->hw_params.hal_ops->get_hal_rx_compact_ops) {
-		return true;
-	}
-	return false;
-}
-
-void
-qwz_dp_hal_rx_desc_init(struct qwz_softc *sc)
-{
-	sc->hal_rx_ops = &hal_rx_wcn7850_ops;
-	if (qwz_dp_wmask_compaction_rx_tlv_supported(sc)) {
-		/* RX TLVS compaction is supported, hence change the hal_rx_ops
-		 * to compact hal_rx_ops.
-		 */
-		sc->hal_rx_ops = sc->hw_params.hal_ops->get_hal_rx_compact_ops();
-	}
-	sc->hal.hal_desc_sz =
-	    sc->hal_rx_ops->rx_desc_get_desc_size();
 }
 
 void
@@ -18263,13 +18250,12 @@ qwz_dp_service_mon_ring(void *arg)
 	for (i = 0; i < sc->hw_params.num_rxmda_per_pdev; i++)
 		qwz_dp_rx_process_mon_rings(sc, i);
 
-	timeout_add(&sc->mon_reap_timer, ATH12K_MON_TIMER_INTERVAL);
+	timeout_add(&sc->mon_reap_timer, ATH11K_MON_TIMER_INTERVAL);
 }
 
 int
-qwz_dp_process_rxdma_err(struct qwz_softc *sc, int mac_id)
+qwz_dp_process_rxdma_err(struct qwz_softc *sc, int mac_id, int purge)
 {
-#if 0
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ifnet *ifp = &ic->ic_if;
 	struct dp_srng *err_ring;
@@ -18284,7 +18270,6 @@ qwz_dp_process_rxdma_err(struct qwz_softc *sc, int mac_id)
 	void *desc;
 	int num_buf_freed = 0;
 	uint64_t paddr;
-	uint32_t cookie;
 	uint32_t desc_bank;
 	void *link_desc_va;
 	int num_msdus;
@@ -18302,9 +18287,7 @@ qwz_dp_process_rxdma_err(struct qwz_softc *sc, int mac_id)
 	qwz_hal_srng_access_begin(sc, srng);
 
 	while ((desc = qwz_hal_srng_dst_get_next_entry(sc, srng))) {
-		qwz_hal_rx_reo_ent_paddr_get(sc, desc, &paddr, &cookie);
-		desc_bank = FIELD_GET(DP_LINK_DESC_BANK_MASK,
-		    cookie);
+		qwz_hal_rx_reo_ent_paddr_get(sc, desc, &paddr, &desc_bank);
 
 		entr_ring = (struct hal_reo_entrance_ring *)desc;
 		rxdma_err_code = FIELD_GET(
@@ -18343,81 +18326,76 @@ qwz_dp_process_rxdma_err(struct qwz_softc *sc, int mac_id)
 #ifdef notyet
 	spin_unlock_bh(&srng->lock);
 #endif
-	if (num_buf_freed)
+	if (num_buf_freed && !purge)
 		qwz_dp_rxbufs_replenish(sc, mac_id, rx_ring, num_buf_freed,
 		    sc->hw_params.hal_params->rx_buf_rbm);
 
 	ifp->if_ierrors += num_buf_freed;
 
 	return num_buf_freed;
-#endif
-	printf("%s:%d\n", __func__, __LINE__);
-	return 0;
 }
 
 void
 qwz_hal_reo_status_queue_stats(struct qwz_softc *sc, uint32_t *reo_desc,
     struct hal_reo_status *status)
 {
-	struct hal_tlv_64_hdr *tlv = (struct hal_tlv_64_hdr *)reo_desc;
+	struct hal_tlv_hdr *tlv = (struct hal_tlv_hdr *)reo_desc;
 	struct hal_reo_get_queue_stats_status *desc =
 	    (struct hal_reo_get_queue_stats_status *)tlv->value;
 
 	status->uniform_hdr.cmd_num =
-	    FIELD_GET(HAL_REO_STATUS_HDR_INFO0_STATUS_NUM,
-	    le32toh(desc->hdr.info0));
+	    FIELD_GET(HAL_REO_STATUS_HDR_INFO0_STATUS_NUM, desc->hdr.info0);
 	status->uniform_hdr.cmd_status =
-	    (enum hal_reo_cmd_status)(FIELD_GET(HAL_REO_STATUS_HDR_INFO0_EXEC_STATUS,
-	    le32toh(desc->hdr.info0)));
+	    FIELD_GET(HAL_REO_STATUS_HDR_INFO0_EXEC_STATUS, desc->hdr.info0);
 #if 0
-	ath12k_dbg(ab, ATH12K_DBG_HAL, "Queue stats status:\n");
-	ath12k_dbg(ab, ATH12K_DBG_HAL, "header: cmd_num %d status %d\n",
+	ath11k_dbg(ab, ATH11K_DBG_HAL, "Queue stats status:\n");
+	ath11k_dbg(ab, ATH11K_DBG_HAL, "header: cmd_num %d status %d\n",
 		   status->uniform_hdr.cmd_num,
 		   status->uniform_hdr.cmd_status);
-	ath12k_dbg(ab, ATH12K_DBG_HAL, "ssn %ld cur_idx %ld\n",
+	ath11k_dbg(ab, ATH11K_DBG_HAL, "ssn %ld cur_idx %ld\n",
 		   FIELD_GET(HAL_REO_GET_QUEUE_STATS_STATUS_INFO0_SSN,
 			     desc->info0),
 		   FIELD_GET(HAL_REO_GET_QUEUE_STATS_STATUS_INFO0_CUR_IDX,
 			     desc->info0));
-	ath12k_dbg(ab, ATH12K_DBG_HAL, "pn = [%08x, %08x, %08x, %08x]\n",
+	ath11k_dbg(ab, ATH11K_DBG_HAL, "pn = [%08x, %08x, %08x, %08x]\n",
 		   desc->pn[0], desc->pn[1], desc->pn[2], desc->pn[3]);
-	ath12k_dbg(ab, ATH12K_DBG_HAL,
+	ath11k_dbg(ab, ATH11K_DBG_HAL,
 		   "last_rx: enqueue_tstamp %08x dequeue_tstamp %08x\n",
 		   desc->last_rx_enqueue_timestamp,
 		   desc->last_rx_dequeue_timestamp);
-	ath12k_dbg(ab, ATH12K_DBG_HAL,
+	ath11k_dbg(ab, ATH11K_DBG_HAL,
 		   "rx_bitmap [%08x %08x %08x %08x %08x %08x %08x %08x]\n",
 		   desc->rx_bitmap[0], desc->rx_bitmap[1], desc->rx_bitmap[2],
 		   desc->rx_bitmap[3], desc->rx_bitmap[4], desc->rx_bitmap[5],
 		   desc->rx_bitmap[6], desc->rx_bitmap[7]);
-	ath12k_dbg(ab, ATH12K_DBG_HAL, "count: cur_mpdu %ld cur_msdu %ld\n",
+	ath11k_dbg(ab, ATH11K_DBG_HAL, "count: cur_mpdu %ld cur_msdu %ld\n",
 		   FIELD_GET(HAL_REO_GET_QUEUE_STATS_STATUS_INFO1_MPDU_COUNT,
 			     desc->info1),
 		   FIELD_GET(HAL_REO_GET_QUEUE_STATS_STATUS_INFO1_MSDU_COUNT,
 			     desc->info1));
-	ath12k_dbg(ab, ATH12K_DBG_HAL, "fwd_timeout %ld fwd_bar %ld dup_count %ld\n",
+	ath11k_dbg(ab, ATH11K_DBG_HAL, "fwd_timeout %ld fwd_bar %ld dup_count %ld\n",
 		   FIELD_GET(HAL_REO_GET_QUEUE_STATS_STATUS_INFO2_TIMEOUT_COUNT,
 			     desc->info2),
 		   FIELD_GET(HAL_REO_GET_QUEUE_STATS_STATUS_INFO2_FDTB_COUNT,
 			     desc->info2),
 		   FIELD_GET(HAL_REO_GET_QUEUE_STATS_STATUS_INFO2_DUPLICATE_COUNT,
 			     desc->info2));
-	ath12k_dbg(ab, ATH12K_DBG_HAL, "frames_in_order %ld bar_rcvd %ld\n",
+	ath11k_dbg(ab, ATH11K_DBG_HAL, "frames_in_order %ld bar_rcvd %ld\n",
 		   FIELD_GET(HAL_REO_GET_QUEUE_STATS_STATUS_INFO3_FIO_COUNT,
 			     desc->info3),
 		   FIELD_GET(HAL_REO_GET_QUEUE_STATS_STATUS_INFO3_BAR_RCVD_CNT,
 			     desc->info3));
-	ath12k_dbg(ab, ATH12K_DBG_HAL, "num_mpdus %d num_msdus %d total_bytes %d\n",
+	ath11k_dbg(ab, ATH11K_DBG_HAL, "num_mpdus %d num_msdus %d total_bytes %d\n",
 		   desc->num_mpdu_frames, desc->num_msdu_frames,
 		   desc->total_bytes);
-	ath12k_dbg(ab, ATH12K_DBG_HAL, "late_rcvd %ld win_jump_2k %ld hole_cnt %ld\n",
+	ath11k_dbg(ab, ATH11K_DBG_HAL, "late_rcvd %ld win_jump_2k %ld hole_cnt %ld\n",
 		   FIELD_GET(HAL_REO_GET_QUEUE_STATS_STATUS_INFO4_LATE_RX_MPDU,
 			     desc->info4),
 		   FIELD_GET(HAL_REO_GET_QUEUE_STATS_STATUS_INFO4_WINDOW_JMP2K,
 			     desc->info4),
 		   FIELD_GET(HAL_REO_GET_QUEUE_STATS_STATUS_INFO4_HOLE_COUNT,
 			     desc->info4));
-	ath12k_dbg(ab, ATH12K_DBG_HAL, "looping count %ld\n",
+	ath11k_dbg(ab, ATH11K_DBG_HAL, "looping count %ld\n",
 		   FIELD_GET(HAL_REO_GET_QUEUE_STATS_STATUS_INFO5_LOOPING_CNT,
 			     desc->info5));
 #endif
@@ -18427,76 +18405,74 @@ void
 qwz_hal_reo_flush_queue_status(struct qwz_softc *sc, uint32_t *reo_desc,
     struct hal_reo_status *status)
 {
-	struct hal_tlv_64_hdr *tlv = (struct hal_tlv_64_hdr *)reo_desc;
+	struct hal_tlv_hdr *tlv = (struct hal_tlv_hdr *)reo_desc;
 	struct hal_reo_flush_queue_status *desc =
 	    (struct hal_reo_flush_queue_status *)tlv->value;
 
 	status->uniform_hdr.cmd_num = FIELD_GET(
-	   HAL_REO_STATUS_HDR_INFO0_STATUS_NUM, le32toh(desc->hdr.info0));
-	status->uniform_hdr.cmd_status = (enum hal_reo_cmd_status)(FIELD_GET(
-	    HAL_REO_STATUS_HDR_INFO0_EXEC_STATUS, le32toh(desc->hdr.info0)));
+	   HAL_REO_STATUS_HDR_INFO0_STATUS_NUM, desc->hdr.info0);
+	status->uniform_hdr.cmd_status = FIELD_GET(
+	    HAL_REO_STATUS_HDR_INFO0_EXEC_STATUS, desc->hdr.info0);
 	status->u.flush_queue.err_detected = FIELD_GET(
-	    HAL_REO_FLUSH_QUEUE_INFO0_ERR_DETECTED, le32toh(desc->info0));
+	    HAL_REO_FLUSH_QUEUE_INFO0_ERR_DETECTED, desc->info0);
 }
 
 void
 qwz_hal_reo_flush_cache_status(struct qwz_softc *sc, uint32_t *reo_desc,
     struct hal_reo_status *status)
 {
-	struct ath12k_hal *hal = &sc->hal;
-	struct hal_tlv_64_hdr *tlv = (struct hal_tlv_64_hdr *)reo_desc;
+	struct ath11k_hal *hal = &sc->hal;
+	struct hal_tlv_hdr *tlv = (struct hal_tlv_hdr *)reo_desc;
 	struct hal_reo_flush_cache_status *desc =
 	    (struct hal_reo_flush_cache_status *)tlv->value;
 
 	status->uniform_hdr.cmd_num = FIELD_GET(
-	    HAL_REO_STATUS_HDR_INFO0_STATUS_NUM, le32toh(desc->hdr.info0));
-	status->uniform_hdr.cmd_status = (enum hal_reo_cmd_status)(FIELD_GET(
-	    HAL_REO_STATUS_HDR_INFO0_EXEC_STATUS, le32toh(desc->hdr.info0)));
+	    HAL_REO_STATUS_HDR_INFO0_STATUS_NUM, desc->hdr.info0);
+	status->uniform_hdr.cmd_status = FIELD_GET(
+	    HAL_REO_STATUS_HDR_INFO0_EXEC_STATUS, desc->hdr.info0);
 
 	status->u.flush_cache.err_detected = FIELD_GET(
-	    HAL_REO_FLUSH_CACHE_STATUS_INFO0_IS_ERR, le32toh(desc->info0));
-	status->u.flush_cache.err_code = (enum hal_reo_status_flush_cache_err_code)(FIELD_GET(
-	    HAL_REO_FLUSH_CACHE_STATUS_INFO0_BLOCK_ERR_CODE,
-	    le32toh(desc->info0)));
+	    HAL_REO_FLUSH_CACHE_STATUS_INFO0_IS_ERR, desc->info0);
+	status->u.flush_cache.err_code = FIELD_GET(
+	    HAL_REO_FLUSH_CACHE_STATUS_INFO0_BLOCK_ERR_CODE, desc->info0);
 	if (!status->u.flush_cache.err_code)
 		hal->avail_blk_resource |= BIT(hal->current_blk_index);
 
 	status->u.flush_cache.cache_controller_flush_status_hit = FIELD_GET(
-	    HAL_REO_FLUSH_CACHE_STATUS_INFO0_FLUSH_STATUS_HIT,
-	    le32toh(desc->info0));
+	    HAL_REO_FLUSH_CACHE_STATUS_INFO0_FLUSH_STATUS_HIT, desc->info0);
 
 	status->u.flush_cache.cache_controller_flush_status_desc_type =
 	    FIELD_GET(HAL_REO_FLUSH_CACHE_STATUS_INFO0_FLUSH_DESC_TYPE,
-	    le32toh(desc->info0));
+	    desc->info0);
 	status->u.flush_cache.cache_controller_flush_status_client_id =
 	    FIELD_GET(HAL_REO_FLUSH_CACHE_STATUS_INFO0_FLUSH_CLIENT_ID,
-	    le32toh(desc->info0));
+	    desc->info0);
 	status->u.flush_cache.cache_controller_flush_status_err =
 	    FIELD_GET(HAL_REO_FLUSH_CACHE_STATUS_INFO0_FLUSH_ERR,
-	    le32toh(desc->info0));
+	    desc->info0);
 	status->u.flush_cache.cache_controller_flush_status_cnt =
 	    FIELD_GET(HAL_REO_FLUSH_CACHE_STATUS_INFO0_FLUSH_COUNT,
-	    le32toh(desc->info0));
+	    desc->info0);
 }
 
 void
 qwz_hal_reo_unblk_cache_status(struct qwz_softc *sc, uint32_t *reo_desc,
     struct hal_reo_status *status)
 {
-	struct ath12k_hal *hal = &sc->hal;
-	struct hal_tlv_64_hdr *tlv = (struct hal_tlv_64_hdr *)reo_desc;
+	struct ath11k_hal *hal = &sc->hal;
+	struct hal_tlv_hdr *tlv = (struct hal_tlv_hdr *)reo_desc;
 	struct hal_reo_unblock_cache_status *desc =
 	   (struct hal_reo_unblock_cache_status *)tlv->value;
 
 	status->uniform_hdr.cmd_num = FIELD_GET(
-	    HAL_REO_STATUS_HDR_INFO0_STATUS_NUM, le32toh(desc->hdr.info0));
-	status->uniform_hdr.cmd_status = (enum hal_reo_cmd_status)(FIELD_GET(
-	    HAL_REO_STATUS_HDR_INFO0_EXEC_STATUS, le32toh(desc->hdr.info0)));
+	    HAL_REO_STATUS_HDR_INFO0_STATUS_NUM, desc->hdr.info0);
+	status->uniform_hdr.cmd_status = FIELD_GET(
+	    HAL_REO_STATUS_HDR_INFO0_EXEC_STATUS, desc->hdr.info0);
 
 	status->u.unblock_cache.err_detected = FIELD_GET(
-	    HAL_REO_UNBLOCK_CACHE_STATUS_INFO0_IS_ERR, le32toh(desc->info0));
-	status->u.unblock_cache.unblock_type = (enum hal_reo_status_unblock_cache_type)(FIELD_GET(
-	    HAL_REO_UNBLOCK_CACHE_STATUS_INFO0_TYPE, le32toh(desc->info0)));
+	    HAL_REO_UNBLOCK_CACHE_STATUS_INFO0_IS_ERR, desc->info0);
+	status->u.unblock_cache.unblock_type = FIELD_GET(
+	    HAL_REO_UNBLOCK_CACHE_STATUS_INFO0_TYPE, desc->info0);
 
 	if (!status->u.unblock_cache.err_detected &&
 	    status->u.unblock_cache.unblock_type ==
@@ -18508,101 +18484,95 @@ void
 qwz_hal_reo_flush_timeout_list_status(struct qwz_softc *ab, uint32_t *reo_desc,
     struct hal_reo_status *status)
 {
-	struct hal_tlv_64_hdr *tlv = (struct hal_tlv_64_hdr *)reo_desc;
+	struct hal_tlv_hdr *tlv = (struct hal_tlv_hdr *)reo_desc;
 	struct hal_reo_flush_timeout_list_status *desc =
 	    (struct hal_reo_flush_timeout_list_status *)tlv->value;
 
 	status->uniform_hdr.cmd_num = FIELD_GET(
-	    HAL_REO_STATUS_HDR_INFO0_STATUS_NUM, le32toh(desc->hdr.info0));
-	status->uniform_hdr.cmd_status = (enum hal_reo_cmd_status)(FIELD_GET(
-	    HAL_REO_STATUS_HDR_INFO0_EXEC_STATUS, le32toh(desc->hdr.info0)));
+	    HAL_REO_STATUS_HDR_INFO0_STATUS_NUM, desc->hdr.info0);
+	status->uniform_hdr.cmd_status = FIELD_GET(
+	    HAL_REO_STATUS_HDR_INFO0_EXEC_STATUS, desc->hdr.info0);
 
 	status->u.timeout_list.err_detected = FIELD_GET(
-	    HAL_REO_FLUSH_TIMEOUT_STATUS_INFO0_IS_ERR, le32toh(desc->info0));
+	    HAL_REO_FLUSH_TIMEOUT_STATUS_INFO0_IS_ERR, desc->info0);
 	status->u.timeout_list.list_empty = FIELD_GET(
-	    HAL_REO_FLUSH_TIMEOUT_STATUS_INFO0_LIST_EMPTY,
-	    le32toh(desc->info0));
+	    HAL_REO_FLUSH_TIMEOUT_STATUS_INFO0_LIST_EMPTY, desc->info0);
 
 	status->u.timeout_list.release_desc_cnt = FIELD_GET(
-	    HAL_REO_FLUSH_TIMEOUT_STATUS_INFO1_REL_DESC_COUNT,
-	    le32toh(desc->info1));
+	    HAL_REO_FLUSH_TIMEOUT_STATUS_INFO1_REL_DESC_COUNT, desc->info1);
 	status->u.timeout_list.fwd_buf_cnt = FIELD_GET(
-	    HAL_REO_FLUSH_TIMEOUT_STATUS_INFO1_FWD_BUF_COUNT,
-	    le32toh(desc->info1));
+	    HAL_REO_FLUSH_TIMEOUT_STATUS_INFO1_FWD_BUF_COUNT, desc->info1);
 }
 
 void
 qwz_hal_reo_desc_thresh_reached_status(struct qwz_softc *sc, uint32_t *reo_desc,
     struct hal_reo_status *status)
 {
-	struct hal_tlv_64_hdr *tlv = (struct hal_tlv_64_hdr *)reo_desc;
+	struct hal_tlv_hdr *tlv = (struct hal_tlv_hdr *)reo_desc;
 	struct hal_reo_desc_thresh_reached_status *desc =
 	    (struct hal_reo_desc_thresh_reached_status *)tlv->value;
 
 	status->uniform_hdr.cmd_num = FIELD_GET(
-	    HAL_REO_STATUS_HDR_INFO0_STATUS_NUM, le32toh(desc->hdr.info0));
-	status->uniform_hdr.cmd_status = (enum hal_reo_cmd_status)(FIELD_GET(
-	    HAL_REO_STATUS_HDR_INFO0_EXEC_STATUS, le32toh(desc->hdr.info0)));
+	    HAL_REO_STATUS_HDR_INFO0_STATUS_NUM, desc->hdr.info0);
+	status->uniform_hdr.cmd_status = FIELD_GET(
+	    HAL_REO_STATUS_HDR_INFO0_EXEC_STATUS, desc->hdr.info0);
 
-	status->u.desc_thresh_reached.threshold_idx = (enum hal_reo_threshold_idx)(FIELD_GET(
-	    HAL_REO_DESC_THRESH_STATUS_INFO0_THRESH_INDEX,
-	    le32toh(desc->info0)));
+	status->u.desc_thresh_reached.threshold_idx = FIELD_GET(
+	    HAL_REO_DESC_THRESH_STATUS_INFO0_THRESH_INDEX, desc->info0);
 
 	status->u.desc_thresh_reached.link_desc_counter0 = FIELD_GET(
-	    HAL_REO_DESC_THRESH_STATUS_INFO1_LINK_DESC_COUNTER0,
-	    le32toh(desc->info1));
+	    HAL_REO_DESC_THRESH_STATUS_INFO1_LINK_DESC_COUNTER0, desc->info1);
 
 	status->u.desc_thresh_reached.link_desc_counter1 = FIELD_GET(
-	    HAL_REO_DESC_THRESH_STATUS_INFO2_LINK_DESC_COUNTER1,
-	    le32toh(desc->info2));
+	    HAL_REO_DESC_THRESH_STATUS_INFO2_LINK_DESC_COUNTER1, desc->info2);
 
 	status->u.desc_thresh_reached.link_desc_counter2 = FIELD_GET(
-	    HAL_REO_DESC_THRESH_STATUS_INFO3_LINK_DESC_COUNTER2,
-	    le32toh(desc->info3));
+	    HAL_REO_DESC_THRESH_STATUS_INFO3_LINK_DESC_COUNTER2, desc->info3);
 
 	status->u.desc_thresh_reached.link_desc_counter_sum = FIELD_GET(
 	    HAL_REO_DESC_THRESH_STATUS_INFO4_LINK_DESC_COUNTER_SUM,
-	    le32toh(desc->info4));
+	    desc->info4);
 }
 
 void
 qwz_hal_reo_update_rx_reo_queue_status(struct qwz_softc *ab, uint32_t *reo_desc,
     struct hal_reo_status *status)
 {
-	struct hal_tlv_64_hdr *tlv = (struct hal_tlv_64_hdr *)reo_desc;
+	struct hal_tlv_hdr *tlv = (struct hal_tlv_hdr *)reo_desc;
 	struct hal_reo_status_hdr *desc =
 	    (struct hal_reo_status_hdr *)tlv->value;
 
 	status->uniform_hdr.cmd_num = FIELD_GET(
-	    HAL_REO_STATUS_HDR_INFO0_STATUS_NUM, le32toh(desc->info0));
-	status->uniform_hdr.cmd_status = (enum hal_reo_cmd_status)(FIELD_GET(
-	    HAL_REO_STATUS_HDR_INFO0_EXEC_STATUS, le32toh(desc->info0)));
+	    HAL_REO_STATUS_HDR_INFO0_STATUS_NUM, desc->info0);
+	status->uniform_hdr.cmd_status = FIELD_GET(
+	    HAL_REO_STATUS_HDR_INFO0_EXEC_STATUS, desc->info0);
 }
 
 int
-qwz_dp_process_reo_status(struct qwz_softc *sc)
+qwz_dp_process_reo_status(struct qwz_softc *sc, int purge)
 {
 	struct qwz_dp *dp = &sc->dp;
 	struct hal_srng *srng;
 	struct dp_reo_cmd *cmd, *tmp;
 	int found = 0, ret = 0;
 	uint32_t *reo_desc;
-	struct hal_tlv_64_hdr *tlv;
 	uint16_t tag;
 	struct hal_reo_status reo_status;
 
 	srng = &sc->hal.srng_list[dp->reo_status_ring.ring_id];
+	memset(&reo_status, 0, sizeof(reo_status));
 #ifdef notyet
 	spin_lock_bh(&srng->lock);
 #endif
 	qwz_hal_srng_access_begin(sc, srng);
 
 	while ((reo_desc = qwz_hal_srng_dst_get_next_entry(sc, srng))) {
-		ret = 1;
-		memset(&reo_status, 0, sizeof(reo_status));
+		ret++;
 
-		tlv = (struct hal_tlv_64_hdr *)reo_desc;
-		tag = FIELD_GET(HAL_SRNG_TLV_HDR_TAG, le64toh(tlv->tl));
+		if (purge)
+			continue;
+
+		tag = FIELD_GET(HAL_SRNG_TLV_HDR_TAG, *reo_desc);
 		switch (tag) {
 		case HAL_REO_GET_QUEUE_STATS_STATUS:
 			qwz_hal_reo_status_queue_stats(sc, reo_desc,
@@ -18615,10 +18585,6 @@ qwz_dp_process_reo_status(struct qwz_softc *sc)
 		case HAL_REO_FLUSH_CACHE_STATUS:
 			qwz_hal_reo_flush_cache_status(sc, reo_desc,
 			    &reo_status);
-			if (reo_status.u.flush_cache.err_detected ||
-			    reo_status.u.flush_cache.err_code ||
-			    reo_status.u.flush_cache.cache_controller_flush_status_err)
-				reo_status.uniform_hdr.cmd_status = HAL_REO_CMD_FAILED;
 			break;
 		case HAL_REO_UNBLOCK_CACHE_STATUS:
 			qwz_hal_reo_unblk_cache_status(sc, reo_desc,
@@ -18655,9 +18621,8 @@ qwz_dp_process_reo_status(struct qwz_softc *sc)
 		spin_unlock_bh(&dp->reo_cmd_lock);
 #endif
 		if (found) {
-			if (cmd->handler != NULL)
-				cmd->handler(dp, (void *)&cmd->data,
-				    reo_status.uniform_hdr.cmd_status);
+			cmd->handler(dp, (void *)&cmd->data,
+			    reo_status.uniform_hdr.cmd_status);
 			free(cmd, M_DEVBUF, sizeof(*cmd));
 		}
 		found = 0;
@@ -18673,25 +18638,30 @@ qwz_dp_process_reo_status(struct qwz_softc *sc)
 int
 qwz_dp_service_srng(struct qwz_softc *sc, int grp_id)
 {
-	struct qwz_dp *dp = &sc->dp;
+	struct qwz_pdev_dp *dp = &sc->pdev_dp;
 	int i, j, ret = 0;
 
-	if (sc->hw_params.ring_mask->tx[grp_id]) {
-		i = fls(sc->hw_params.ring_mask->tx[grp_id]) - 1;
-		qwz_dp_tx_completion_handler(sc, i);
+	for (i = 0; i < sc->hw_params.max_tx_ring; i++) {
+		const struct ath11k_hw_tcl2wbm_rbm_map *map;
+
+		map = &sc->hw_params.hal_params->tcl2wbm_rbm_map[i];
+		if ((sc->hw_params.ring_mask->tx[grp_id]) &
+		    (1 << (map->wbm_ring_num)) &&
+		    qwz_dp_tx_completion_handler(sc, i))
+			ret = 1;
 	}
 
 	if (sc->hw_params.ring_mask->rx_err[grp_id] &&
-	    qwz_dp_process_rx_err(sc))
+	    qwz_dp_process_rx_err(sc, 0))
 		ret = 1;
 
 	if (sc->hw_params.ring_mask->rx_wbm_rel[grp_id] &&
-	    qwz_dp_rx_process_wbm_err(sc))
+	    qwz_dp_rx_process_wbm_err(sc, 0))
 		ret = 1;
 
 	if (sc->hw_params.ring_mask->rx[grp_id]) {
 		i = fls(sc->hw_params.ring_mask->rx[grp_id]) - 1;
-		if (qwz_dp_process_rx(sc, i))
+		if (qwz_dp_process_rx(sc, i, 0))
 			ret = 1;
 	}
 
@@ -18699,7 +18669,7 @@ qwz_dp_service_srng(struct qwz_softc *sc, int grp_id)
 		for (j = 0; j < sc->hw_params.num_rxmda_per_pdev; j++) {
 			int id = i * sc->hw_params.num_rxmda_per_pdev + j;
 
-			if ((sc->hw_params.ring_mask->rx_mon_dest[grp_id] &
+			if ((sc->hw_params.ring_mask->rx_mon_status[grp_id] &
 			   (1 << id)) == 0)
 				continue;
 
@@ -18709,14 +18679,26 @@ qwz_dp_service_srng(struct qwz_softc *sc, int grp_id)
 	}
 
 	if (sc->hw_params.ring_mask->reo_status[grp_id] &&
-	    qwz_dp_process_reo_status(sc))
+	    qwz_dp_process_reo_status(sc, 0))
 		ret = 1;
 
-	if (sc->hw_params.ring_mask->host2rxdma[grp_id]) {
-		TAILQ_HEAD(, ath12k_rx_desc_info) list;
-		TAILQ_INIT(&list);
-		qwz_dp_rxbufs_replenish(sc,
-		    &dp->rx_refill_buf_ring, &list, 0);
+	for (i = 0; i < sc->num_radios; i++) {
+		for (j = 0; j < sc->hw_params.num_rxmda_per_pdev; j++) {
+			int id = i * sc->hw_params.num_rxmda_per_pdev + j;
+
+			if (sc->hw_params.ring_mask->rxdma2host[grp_id] &
+			   (1 << (id))) {
+				if (qwz_dp_process_rxdma_err(sc, id, 0))
+					ret = 1;
+			}
+
+			if (sc->hw_params.ring_mask->host2rxdma[grp_id] &
+			    (1 << id)) {
+				qwz_dp_rxbufs_replenish(sc, id,
+				    &dp->rx_refill_buf_ring, 0,
+				    sc->hw_params.hal_params->rx_buf_rbm);
+			}
+		}
 	}
 
 	return ret;
@@ -18742,7 +18724,7 @@ qwz_fill_band_to_mac_param(struct qwz_softc *sc,
     struct wmi_host_pdev_band_to_mac *band_to_mac)
 {
 	uint8_t i;
-	struct ath12k_hal_reg_capabilities_ext *hal_reg_cap;
+	struct ath11k_hal_reg_capabilities_ext *hal_reg_cap;
 	struct qwz_pdev *pdev;
 
 	for (i = 0; i < sc->num_radios; i++) {
@@ -18793,9 +18775,10 @@ qwz_wmi_cmd_send_nowait(struct qwz_pdev_wmi *wmi, struct mbuf *m,
 	cmd |= FIELD_PREP(WMI_CMD_HDR_CMD_ID, cmd_id);
 
 	cmd_hdr = (struct wmi_cmd_hdr *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr));
+	    sizeof(struct ath11k_htc_hdr));
 	cmd_hdr->cmd_id = htole32(cmd);
 
+	DNPRINTF(QWZ_D_WMI, "%s: sending WMI command 0x%u\n", __func__, cmd);
 	return qwz_htc_send(&sc->htc, wmi->eid, m);
 }
 
@@ -18808,32 +18791,36 @@ qwz_wmi_cmd_send(struct qwz_pdev_wmi *wmi, struct mbuf *m, uint32_t cmd_id)
 #ifdef notyet
 	might_sleep();
 #endif
-	struct qwz_htc *htc = &sc->htc;
-	struct qwz_htc_ep *ep = &htc->endpoint[wmi->eid];
+	if (sc->hw_params.credit_flow) {
+		struct qwz_htc *htc = &sc->htc;
+		struct qwz_htc_ep *ep = &htc->endpoint[wmi->eid];
 
-	/* M0 (C05): a command to a dead firmware costs 0 instead of 3 s (Linux wmi.c:413-440); the mbuf stays the caller's */
-	if (QWZ_CRASHED(sc))
-		return ESHUTDOWN;
-	qwz_flight_note(sc, 0, cmd_id);		/* M0 (C26): the flight recorder's command ring */
-	if (__builtin_expect(sc->sc_inject & QWZ_INJ_WMI_STARVE, 0))	/* inject 2 (C33): credits "stop coming back" */
-		ep->tx_credits = 0;
-	while (!ep->tx_credits) {
-		uint32_t ev0 = sc->sc_fw_rx_events;
-
-		ret = tsleep_nsec(&ep->tx_credits, 0, "qwztxcrd",
-		    SEC_TO_NSEC(3));
-		if (ret == EDEADLK)		/* a refused sleep (workloop thread, outside the gate) is not a timeout: no "tx credits timeout" line, no silence feed (audit round 1) */
-			return EAGAIN;
-		if (ret == ESHUTDOWN)
-			return ESHUTDOWN;
-		if (ret) {
-			printf("%s: tx credits timeout\n",
-			    sc->sc_dev.dv_xname);
-			qwz_note_wait_timeout(sc, "tx credits", ev0);	/* M0 (C07) */
-			if (QWZ_CRASHED(sc))
-				return ESHUTDOWN;
-			else
-				return EAGAIN;
+		while (!ep->tx_credits) {
+			ret = tsleep_nsec(&ep->tx_credits, 0, "qwztxcrd",
+			    SEC_TO_NSEC(3));
+			if (ret) {
+				printf("%s: tx credits timeout\n",
+				    sc->sc_dev.dv_xname);
+				if (test_bit(ATH11K_FLAG_CRASH_FLUSH,
+				    sc->sc_flags))
+					return ESHUTDOWN;
+				else
+					return EAGAIN;
+			}
+		}
+	} else {
+		while (!wmi->tx_ce_desc) {
+			ret = tsleep_nsec(&wmi->tx_ce_desc, 0, "qwztxce",
+			    SEC_TO_NSEC(3));
+			if (ret) {
+				printf("%s: tx ce desc timeout\n",
+				    sc->sc_dev.dv_xname);
+				if (test_bit(ATH11K_FLAG_CRASH_FLUSH,
+				    sc->sc_flags))
+					return ESHUTDOWN;
+				else
+					return EAGAIN;
+			}
 		}
 	}
 
@@ -18850,121 +18837,6 @@ qwz_wmi_cmd_send(struct qwz_pdev_wmi *wmi, struct mbuf *m, uint32_t cmd_id)
 	return ret;
 }
 
-/* ath12k's ALPHA_IS_SET form of WMI_SET_INIT_COUNTRY_CMDID. This asks
- * firmware to evaluate a country; it does not grant host-side channel flags. */
-static int
-qwz_wmi_set_init_country(struct qwz_softc *sc, const char country[3])
-{
-	const uint32_t pdev_id = sc->pdevs[0].pdev_id;
-	struct qwz_pdev_wmi *wmi = &sc->wmi.wmi[pdev_id];
-	struct wmi_init_country_cmd *cmd;
-	struct mbuf *m = qwz_wmi_alloc_mbuf(sizeof(*cmd));
-	int ret;
-	if (m == NULL)
-		return ENOMEM;
-	cmd = (struct wmi_init_country_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
-	memset(cmd, 0, sizeof(*cmd));
-	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_SET_INIT_COUNTRY_CMD) |
-	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
-	cmd->pdev_id = pdev_id;
-	cmd->init_cc_type = WMI_COUNTRY_INFO_TYPE_ALPHA;
-	memcpy(&cmd->cc_info.alpha2, country, 2);
-	ret = qwz_wmi_cmd_send(wmi, m, WMI_SET_INIT_COUNTRY_CMDID);
-	if (ret)
-		m_freem(m);
-	return ret;
-}
-
-/* CC (f2u): ath12k's WMI_SET_CURRENT_COUNTRY_CMDID (ath12k_wmi_send_set_current_country_cmd), the command Linux sends on
- * WCN7850 (hw_params current_cc_support); this firmware answers the init form above with REG_SET_CC_CHANGE_NOT_ALLOWED.
- * Like the init form it only asks: channel permissions change only with the firmware's reply. */
-static int
-qwz_wmi_set_current_country(struct qwz_softc *sc, const char country[3])
-{
-	const uint32_t pdev_id = sc->pdevs[0].pdev_id;
-	struct qwz_pdev_wmi *wmi = &sc->wmi.wmi[pdev_id];
-	struct wmi_set_current_country_cmd *cmd;
-	struct mbuf *m = qwz_wmi_alloc_mbuf(sizeof(*cmd));
-	int ret;
-	if (m == NULL)
-		return ENOMEM;
-	cmd = (struct wmi_set_current_country_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
-	memset(cmd, 0, sizeof(*cmd));
-	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_SET_CURRENT_COUNTRY_CMD) |
-	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
-	cmd->pdev_id = pdev_id;
-	memcpy(&cmd->new_alpha2, country, 2);
-	ret = qwz_wmi_cmd_send(wmi, m, WMI_SET_CURRENT_COUNTRY_CMDID);
-	if (ret)
-		m_freem(m);
-	return ret;
-}
-
-/* One country request and its bounded wait for the firmware's reply. 0: the firmware now reports `value`. */
-static int
-qwz_country_ask(struct qwz_softc *sc, const char value[3], int current_form)
-{
-	int ret;
-
-	sc->reg_country_pending = 1;
-	sc->reg_country_request_error = 0;
-	ret = current_form ? qwz_wmi_set_current_country(sc, value) : qwz_wmi_set_init_country(sc, value);
-	if (ret == 0 && sc->reg_country_pending)
-		ret = tsleep_nsec(&sc->reg_country_pending, 0, "qwzcountry", SEC_TO_NSEC(1));
-	if (ret == 0 && (sc->reg_country_pending || memcmp(sc->reg_country, value, 2) != 0))
-		ret = EIO;
-	if (ret && sc->reg_country_request_error == 0)
-		sc->reg_country_request_error = ret;
-	sc->reg_country_pending = 0;
-	return ret;
-}
-
-static void
-qwz_apply_boot_country(struct qwz_softc *sc)
-{
-#ifdef __APPLE__
-	char value[8] = {};
-	const char *form = "init form";
-	int ret;
-	if (!PE_parse_boot_argn("itlwm_cc", value, sizeof(value)))
-		return;
-	for (unsigned i = 0; i < 2; ++i)
-		if (value[i] >= 'a' && value[i] <= 'z')
-			value[i] -= 'a' - 'A';
-	if (value[0] < 'A' || value[0] > 'Z' || value[1] < 'A' || value[1] > 'Z' ||
-	    value[2] != 0 || memcmp(value, "ZZ", 2) == 0)
-		return;
-	memcpy(sc->reg_country_requested, value, 3);
-	if (memcmp(sc->reg_country, value, 2) == 0) {
-		qwz_compat_publish_country(sc->reg_country_requested, sc->reg_country, 0,
-		    sc->reg_country_request_error, sc->reg_country_status,
-		    sc->sc_ic.ic_channels[149].ic_flags, sc->sc_ic.ic_channels[149].ic_freq);
-		return;
-	}
-	/* CC (f2u), debug.qwz.regcc: the current-country command first, the init form when that is not taken (or alone with regcc 0, as up to f2t). */
-	ret = EOPNOTSUPP;
-	if (qwz_regcc != 0) {
-		form = "current-country command";
-		ret = qwz_country_ask(sc, value, 1);
-		if (ret) {
-			qwz_log("qwz: regulatory: the current-country request for %.2s was not taken (firmware %.2s status %u error %d); the init form follows\n",
-			    value, sc->reg_country, sc->reg_country_status, sc->reg_country_request_error);
-			form = "init form after the current-country command";
-		}
-	}
-	if (ret)
-		ret = qwz_country_ask(sc, value, 0);
-	qwz_compat_publish_country(sc->reg_country_requested, sc->reg_country, 0,
-	    sc->reg_country_request_error, sc->reg_country_status,
-	    sc->sc_ic.ic_channels[149].ic_flags, sc->sc_ic.ic_channels[149].ic_freq);
-	qwz_log("qwz: regulatory: requested %.2s firmware %.2s status %u error %d (%s); ch149 freq %u flags 0x%x\n",
-	    value, sc->reg_country, sc->reg_country_status, sc->reg_country_request_error, form,
-	    sc->sc_ic.ic_channels[149].ic_freq, sc->sc_ic.ic_channels[149].ic_flags);
-#endif
-}
-
 int
 qwz_wmi_pdev_set_param(struct qwz_softc *sc, uint32_t param_id,
     uint32_t param_value, uint8_t pdev_id)
@@ -18979,7 +18851,7 @@ qwz_wmi_pdev_set_param(struct qwz_softc *sc, uint32_t param_id,
 		return ENOMEM;
 
 	cmd = (struct wmi_pdev_set_param_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_PDEV_SET_PARAM_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
 	cmd->pdev_id = pdev_id;
@@ -19002,44 +18874,11 @@ qwz_wmi_pdev_set_param(struct qwz_softc *sc, uint32_t param_id,
 	return 0;
 }
 
-/*
- * M0 (C33), debug.qwz.inject=6 and 7: WMI_FORCE_FW_HANG (Linux
- * ath12k_wmi_force_fw_hang_cmd, debugfs simulate_fw_crash). type 1 asserts the
- * firmware (a real crash: RDDM), type 2 is "not respond detect" (UNVERIFIED on
- * this firmware). The mbuf is freed on every error path: qwz_wmi_cmd_send
- * never frees it.
- */
-int
-qwz_wmi_force_fw_hang(struct qwz_softc *sc, uint32_t type, uint32_t delay_ms)
-{
-	struct qwz_pdev_wmi *wmi = &sc->wmi.wmi[0];
-	struct wmi_force_fw_hang_cmd *cmd;
-	struct mbuf *m;
-	int ret;
-
-	m = qwz_wmi_alloc_mbuf(sizeof(*cmd));
-	if (!m)
-		return ENOMEM;
-
-	cmd = (struct wmi_force_fw_hang_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
-	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_FORCE_FW_HANG_CMD) |
-	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
-	cmd->type = type;
-	cmd->delay_time_ms = delay_ms;
-
-	ret = qwz_wmi_cmd_send(wmi, m, WMI_FORCE_FW_HANG_CMDID);
-	if (ret)
-		m_freem(m);
-
-	return ret;
-}
-
 int
 qwz_wmi_pdev_lro_cfg(struct qwz_softc *sc, uint8_t pdev_id)
 {
 	struct qwz_pdev_wmi *wmi = &sc->wmi.wmi[pdev_id];
-	struct ath12k_wmi_pdev_lro_config_cmd *cmd;
+	struct ath11k_wmi_pdev_lro_config_cmd *cmd;
 	struct mbuf *m;
 	int ret;
 
@@ -19047,13 +18886,13 @@ qwz_wmi_pdev_lro_cfg(struct qwz_softc *sc, uint8_t pdev_id)
 	if (!m)
 		return ENOMEM;
 
-	cmd = (struct ath12k_wmi_pdev_lro_config_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	cmd = (struct ath11k_wmi_pdev_lro_config_cmd *)(mtod(m, uint8_t *) +
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_LRO_INFO_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
 
-	arc4random_buf(cmd->th_4, sizeof(uint32_t) * ATH12K_IPV4_TH_SEED_SIZE);
-	arc4random_buf(cmd->th_6, sizeof(uint32_t) * ATH12K_IPV6_TH_SEED_SIZE);
+	arc4random_buf(cmd->th_4, sizeof(uint32_t) * ATH11K_IPV4_TH_SEED_SIZE);
+	arc4random_buf(cmd->th_6, sizeof(uint32_t) * ATH11K_IPV6_TH_SEED_SIZE);
 
 	cmd->pdev_id = pdev_id;
 
@@ -19087,7 +18926,7 @@ qwz_wmi_pdev_set_ps_mode(struct qwz_softc *sc, int vdev_id, uint8_t pdev_id,
 		return ENOMEM;
 
 	cmd = (struct wmi_pdev_set_ps_mode_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG,
 	    WMI_TAG_STA_POWERSAVE_MODE_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
@@ -19111,6 +18950,47 @@ qwz_wmi_pdev_set_ps_mode(struct qwz_softc *sc, int vdev_id, uint8_t pdev_id,
 }
 
 int
+qwz_wmi_scan_prob_req_oui(struct qwz_softc *sc, const uint8_t *mac_addr,
+    uint8_t pdev_id)
+{
+	struct qwz_pdev_wmi *wmi = &sc->wmi.wmi[pdev_id];
+	struct mbuf *m;
+	struct wmi_scan_prob_req_oui_cmd *cmd;
+	uint32_t prob_req_oui;
+	int len, ret;
+
+	prob_req_oui = (((uint32_t)mac_addr[0]) << 16) |
+		       (((uint32_t)mac_addr[1]) << 8) | mac_addr[2];
+
+	len = sizeof(*cmd);
+	m = qwz_wmi_alloc_mbuf(len);
+	if (!m)
+		return ENOMEM;
+
+	cmd = (struct wmi_scan_prob_req_oui_cmd *)(mtod(m, uint8_t *) +
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG,
+	    WMI_TAG_SCAN_PROB_REQ_OUI_CMD) |
+	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
+	cmd->prob_req_oui = prob_req_oui;
+
+	DNPRINTF(QWZ_D_WMI, "%s: scan prob req oui %d\n", __func__,
+	    prob_req_oui);
+
+	ret = qwz_wmi_cmd_send(wmi, m, WMI_SCAN_PROB_REQ_OUI_CMDID);
+	if (ret) {
+		if (ret != ESHUTDOWN) {
+			printf("%s: failed to send WMI_SCAN_PROB_REQ_OUI cmd\n",
+			    sc->sc_dev.dv_xname);
+		}
+		m_freem(m);
+		return ret;
+	}
+
+	return 0;
+}
+
+int
 qwz_wmi_send_dfs_phyerr_offload_enable_cmd(struct qwz_softc *sc, uint32_t pdev_id)
 {
 	struct qwz_pdev_wmi *wmi = &sc->wmi.wmi[pdev_id];
@@ -19123,7 +19003,7 @@ qwz_wmi_send_dfs_phyerr_offload_enable_cmd(struct qwz_softc *sc, uint32_t pdev_i
 		return ENOMEM;
 
 	cmd = (struct wmi_dfs_phyerr_offload_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG,
 	    WMI_TAG_PDEV_DFS_PHYERR_OFFLOAD_ENABLE_CMD) |
@@ -19183,7 +19063,7 @@ qwz_wmi_send_scan_chan_list_cmd(struct qwz_softc *sc, uint8_t pdev_id,
 			return ENOMEM;
 
 		cmd = (struct wmi_scan_chan_list_cmd *)(mtod(m, uint8_t *) +
-		    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+		    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 		cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG,
 		    WMI_TAG_SCAN_CHAN_LIST_CMD) |
 		    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
@@ -19197,17 +19077,17 @@ qwz_wmi_send_scan_chan_list_cmd(struct qwz_softc *sc, uint8_t pdev_id,
 		    len, cmd->pdev_id, num_sends);
 
 		ptr = (void *)(mtod(m, uint8_t *) +
-		    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr) +
+		    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr) +
 		    sizeof(*cmd));
 
 		len = sizeof(*chan_info) * num_send_chans;
-		tlv = (struct wmi_tlv *)(ptr);
+		tlv = ptr;
 		tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_STRUCT) |
 		    FIELD_PREP(WMI_TLV_LEN, len - TLV_HDR_SIZE);
-		ptr = (uint8_t *)ptr + TLV_HDR_SIZE;
+		ptr += TLV_HDR_SIZE;
 
 		for (i = 0; i < num_send_chans; ++i) {
-			chan_info = (struct wmi_channel *)(ptr);
+			chan_info = ptr;
 			memset(chan_info, 0, sizeof(*chan_info));
 			len = sizeof(*chan_info);
 			chan_info->tlv_header = FIELD_PREP(WMI_TLV_TAG,
@@ -19256,7 +19136,7 @@ qwz_wmi_send_scan_chan_list_cmd(struct qwz_softc *sc, uint8_t pdev_id,
 			    "chan[%d] = %u, chan_info->info %8x\n",
 			    __func__, i, chan_info->mhz, chan_info->info);
 
-			ptr = (uint8_t *)ptr + sizeof(*chan_info);
+			ptr += sizeof(*chan_info);
 
 			tchan_info++;
 		}
@@ -19281,6 +19161,141 @@ qwz_wmi_send_scan_chan_list_cmd(struct qwz_softc *sc, uint8_t pdev_id,
 }
 
 int
+qwz_wmi_send_set_current_country_cmd(struct qwz_softc *sc,
+    int pdev_id, struct wmi_set_current_country_params *param)
+{
+	struct qwz_pdev_wmi *wmi = &sc->wmi.wmi[pdev_id];
+	struct wmi_set_current_country_cmd *cmd;
+	struct mbuf *m;
+	int ret;
+
+	m = qwz_wmi_alloc_mbuf(sizeof(*cmd));
+	if (!m)
+		return ENOMEM;
+
+	cmd = (struct wmi_set_current_country_cmd *)(mtod(m, uint8_t *) +
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	cmd->tlv_header =
+		FIELD_PREP(WMI_TLV_TAG, WMI_TAG_SET_CURRENT_COUNTRY_CMD) |
+		FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
+
+	cmd->pdev_id = pdev_id;
+	memcpy(&cmd->new_alpha2, &param->alpha2, 3);
+
+	ret = qwz_wmi_cmd_send(wmi, m, WMI_SET_CURRENT_COUNTRY_CMDID);
+	if (ret) {
+		if (ret != ESHUTDOWN) {
+			printf("%s: failed to send "
+			    "WMI_SET_CURRENT_COUNTRY_CMDID: %d\n",
+			    sc->sc_dev.dv_xname, ret);
+		}
+		m_freem(m);
+		return ret;
+	}
+
+	DNPRINTF(QWZ_D_WMI,
+	    "%s: cmd set current country pdev id %d alpha2 %c%c\n",
+	    __func__, pdev_id, param->alpha2[0], param->alpha2[1]);
+
+	return ret;
+}
+
+int
+qwz_wmi_send_init_country_cmd(struct qwz_softc *sc, int pdev_id,
+    struct wmi_init_country_params *init_cc_params)
+{
+	struct qwz_pdev_wmi *wmi = &sc->wmi.wmi[pdev_id];
+	struct wmi_init_country_cmd *cmd;
+	struct mbuf *m;
+	int ret;
+
+	m = qwz_wmi_alloc_mbuf(sizeof(*cmd));
+	if (!m)
+		return ENOMEM;
+
+	cmd = (struct wmi_init_country_cmd *)(mtod(m, uint8_t *) +
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	cmd->tlv_header =
+		FIELD_PREP(WMI_TLV_TAG,
+			   WMI_TAG_SET_INIT_COUNTRY_CMD) |
+		FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
+
+	cmd->pdev_id = pdev_id;
+
+	switch (init_cc_params->flags) {
+	case ALPHA_IS_SET:
+		cmd->init_cc_type = WMI_COUNTRY_INFO_TYPE_ALPHA;
+		memcpy((uint8_t *)&cmd->cc_info.alpha2,
+		       init_cc_params->cc_info.alpha2, 3);
+		break;
+	case CC_IS_SET:
+		cmd->init_cc_type = WMI_COUNTRY_INFO_TYPE_COUNTRY_CODE;
+		cmd->cc_info.country_code =
+		    init_cc_params->cc_info.country_code;
+		break;
+	case REGDMN_IS_SET:
+		cmd->init_cc_type = WMI_COUNTRY_INFO_TYPE_REGDOMAIN;
+		cmd->cc_info.regdom_id = init_cc_params->cc_info.regdom_id;
+		break;
+	default:
+		DPRINTF("%s: unknown cc params flags: 0x%x",
+		    init_cc_params->flags);
+		ret = EINVAL;
+		goto err;
+	}
+
+	ret = qwz_wmi_cmd_send(wmi, m, WMI_SET_INIT_COUNTRY_CMDID);
+	if (ret) {
+		printf("%s: failed to send WMI_SET_INIT_COUNTRY CMD :%d\n",
+		    sc->sc_dev.dv_xname, ret);
+		goto err;
+	}
+
+	DNPRINTF(QWZ_D_WMI, "cmd set init country");
+
+	return 0;
+err:
+	m_freem(m);
+	return ret;
+}
+
+void
+qwz_set_cc_task(void *arg)
+{
+	struct qwz_softc *sc = (struct qwz_softc *)(arg);
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	struct wmi_set_current_country_params set_current_param = {};
+	struct wmi_init_country_params init_country_param = {};
+	int i;
+
+	if (ifp->if_flags & IFF_DEBUG) {
+		printf("%s: firmware has detected regulatory domain '%c%c' "
+		    "(0x%x)\n", sc->sc_dev.dv_xname,
+		    sc->new_alpha2[0], sc->new_alpha2[1],
+		    (uint32_t)((sc->new_alpha2[0] << 8) | sc->new_alpha2[1]));
+	}
+
+	if (sc->hw_params.current_cc_support) {
+		memcpy(&set_current_param.alpha2, sc->new_alpha2, 2);
+		for (i = 0; i < sc->num_radios; i++) {
+			qwz_wmi_send_set_current_country_cmd(sc, i,
+			    &set_current_param);
+		}
+	} else {
+		init_country_param.flags = ALPHA_IS_SET;
+		memcpy(&init_country_param.cc_info.alpha2, sc->new_alpha2, 2);
+		init_country_param.cc_info.alpha2[2] = 0;
+		for (i = 0; i < sc->num_radios; i++) {
+			qwz_wmi_send_init_country_cmd(sc, i,
+			    &init_country_param);
+		}
+	}
+
+	refcnt_rele_wake(&sc->task_refs);
+}
+
+
+int
 qwz_wmi_send_11d_scan_start_cmd(struct qwz_softc *sc,
     struct wmi_11d_scan_start_params *param, uint8_t pdev_id)
 {
@@ -19294,7 +19309,7 @@ qwz_wmi_send_11d_scan_start_cmd(struct qwz_softc *sc,
 		return ENOMEM;
 
 	cmd = (struct wmi_11d_scan_start_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_11D_SCAN_START_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
 
@@ -19389,8 +19404,11 @@ qwz_wmi_copy_scan_event_cntrl_flags(struct wmi_start_scan_cmd *cmd,
 		cmd->scan_ctrl_flags |=
 			 WMI_SCAN_ENABLE_IE_WHTELIST_IN_PROBE_REQ;
 
-	cmd->scan_ctrl_flags |= FIELD_PREP(WMI_SCAN_DWELL_MODE_MASK,
+	/* for adaptive scan mode using 3 bits (21 - 23 bits) */
+	WMI_SCAN_SET_DWELL_MODE(cmd->scan_ctrl_flags,
 	    param->adaptive_dwell_time_mode);
+
+	cmd->scan_ctrl_flags_ext = param->scan_ctrl_flags_ext;
 }
 
 int
@@ -19424,6 +19442,13 @@ qwz_wmi_send_scan_start_cmd(struct qwz_softc *sc,
 	if (params->num_bssid)
 		len += sizeof(*bssid) * params->num_bssid;
 
+	len += TLV_HDR_SIZE;
+	if (params->extraie.len && params->extraie.len <= 0xFFFF) {
+		extraie_len_with_pad = roundup(params->extraie.len,
+		    sizeof(uint32_t));
+	}
+	len += extraie_len_with_pad;
+
 	if (params->num_hint_bssid) {
 		len += TLV_HDR_SIZE +
 		    params->num_hint_bssid * sizeof(struct hint_bssid);
@@ -19434,29 +19459,14 @@ qwz_wmi_send_scan_start_cmd(struct qwz_softc *sc,
 		    params->num_hint_s_ssid * sizeof(struct hint_short_ssid);
 	}
 
-	len += TLV_HDR_SIZE;
-	if (params->extraie.len)
-		extraie_len_with_pad = roundup(params->extraie.len,
-		    sizeof(uint32_t));
-	if (extraie_len_with_pad <=
-	    (wmi->wmi->max_msg_len[params->pdev_id] - len)) {
-		len += extraie_len_with_pad;
-	} else {
-		printf("%s: discard large size %d bytes extraie for scan start\n",
-				__func__, params->extraie.len);
-		extraie_len_with_pad = 0;
-	}
-
 	m = qwz_wmi_alloc_mbuf(len);
-	if (!m) {
-		printf("%s: cannot allocate a %d-byte scan command\n", __func__, len);
+	if (!m)
 		return ENOMEM;
-	}
 
-	ptr = (void *)(mtod(m, uint8_t *) + sizeof(struct ath12k_htc_hdr) +
+	ptr = (void *)(mtod(m, uint8_t *) + sizeof(struct ath11k_htc_hdr) +
 	    sizeof(struct wmi_cmd_hdr));
 
-	cmd = (struct wmi_start_scan_cmd *)(ptr);
+	cmd = ptr;
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_START_SCAN_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
 
@@ -19486,31 +19496,33 @@ qwz_wmi_send_scan_start_cmd(struct qwz_softc *sc,
 	cmd->num_ssids = params->num_ssids;
 	cmd->ie_len = params->extraie.len;
 	cmd->n_probes = params->n_probes;
+	IEEE80211_ADDR_COPY(cmd->mac_addr.addr, params->mac_addr.addr);
+	IEEE80211_ADDR_COPY(cmd->mac_mask.addr, params->mac_mask.addr);
 
-	ptr = (uint8_t *)ptr + sizeof(*cmd);
+	ptr += sizeof(*cmd);
 
 	len = params->num_chan * sizeof(uint32_t);
 
-	tlv = (struct wmi_tlv *)(ptr);
+	tlv = ptr;
 	tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_UINT32) |
 	    FIELD_PREP(WMI_TLV_LEN, len);
-	ptr = (uint8_t *)ptr + TLV_HDR_SIZE;
+	ptr += TLV_HDR_SIZE;
 	tmp_ptr = (uint32_t *)ptr;
 
 	for (i = 0; i < params->num_chan; ++i)
 		tmp_ptr[i] = params->chan_list[i];
 
-	ptr = (uint8_t *)ptr + len;
+	ptr += len;
 
 	len = params->num_ssids * sizeof(*ssid);
-	tlv = (struct wmi_tlv *)(ptr);
+	tlv = ptr;
 	tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_FIXED_STRUCT) |
 	    FIELD_PREP(WMI_TLV_LEN, len);
 
-	ptr = (uint8_t *)ptr + TLV_HDR_SIZE;
+	ptr += TLV_HDR_SIZE;
 
 	if (params->num_ssids) {
-		ssid = (struct wmi_ssid *)(ptr);
+		ssid = ptr;
 		for (i = 0; i < params->num_ssids; ++i) {
 			ssid->ssid_len = params->ssid[i].length;
 			memcpy(ssid->ssid, params->ssid[i].ssid,
@@ -19519,14 +19531,14 @@ qwz_wmi_send_scan_start_cmd(struct qwz_softc *sc,
 		}
 	}
 
-	ptr = (uint8_t *)ptr + (params->num_ssids * sizeof(*ssid));
+	ptr += (params->num_ssids * sizeof(*ssid));
 	len = params->num_bssid * sizeof(*bssid);
-	tlv = (struct wmi_tlv *)(ptr);
+	tlv = ptr;
 	tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_FIXED_STRUCT) |
 	    FIELD_PREP(WMI_TLV_LEN, len);
 
-	ptr = (uint8_t *)ptr + TLV_HDR_SIZE;
-	bssid = (struct wmi_mac_addr *)(ptr);
+	ptr += TLV_HDR_SIZE;
+	bssid = ptr;
 
 	if (params->num_bssid) {
 		for (i = 0; i < params->num_bssid; ++i) {
@@ -19536,53 +19548,49 @@ qwz_wmi_send_scan_start_cmd(struct qwz_softc *sc,
 		}
 	}
 
-	ptr = (uint8_t *)ptr + params->num_bssid * sizeof(*bssid);
+	ptr += params->num_bssid * sizeof(*bssid);
 
 	len = extraie_len_with_pad;
-	tlv = (struct wmi_tlv *)(ptr);
+	tlv = ptr;
 	tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_BYTE) |
 	    FIELD_PREP(WMI_TLV_LEN, len);
-	ptr = (uint8_t *)ptr + TLV_HDR_SIZE;
+	ptr += TLV_HDR_SIZE;
 
 	if (extraie_len_with_pad)
 		memcpy(ptr, params->extraie.ptr, params->extraie.len);
 
-	ptr = (uint8_t *)ptr + extraie_len_with_pad;
+	ptr += extraie_len_with_pad;
 
 	if (params->num_hint_s_ssid) {
 		len = params->num_hint_s_ssid * sizeof(struct hint_short_ssid);
-		tlv = (struct wmi_tlv *)(ptr);
+		tlv = ptr;
 		tlv->header = FIELD_PREP(WMI_TLV_TAG,
 		    WMI_TAG_ARRAY_FIXED_STRUCT) |
 		    FIELD_PREP(WMI_TLV_LEN, len);
-		ptr = (uint8_t *)ptr + TLV_HDR_SIZE;
-		s_ssid = (struct hint_short_ssid *)(ptr);
+		ptr += TLV_HDR_SIZE;
+		s_ssid = ptr;
 		for (i = 0; i < params->num_hint_s_ssid; ++i) {
 			s_ssid->freq_flags = params->hint_s_ssid[i].freq_flags;
 			s_ssid->short_ssid = params->hint_s_ssid[i].short_ssid;
 			s_ssid++;
 		}
-		ptr = (uint8_t *)ptr + len;
+		ptr += len;
 	}
 
 	if (params->num_hint_bssid) {
 		len = params->num_hint_bssid * sizeof(struct hint_bssid);
-		tlv = (struct wmi_tlv *)(ptr);
+		tlv = ptr;
 		tlv->header = FIELD_PREP(WMI_TLV_TAG,
 		    WMI_TAG_ARRAY_FIXED_STRUCT) |
 		    FIELD_PREP(WMI_TLV_LEN, len);
-		ptr = (uint8_t *)ptr + TLV_HDR_SIZE;
-		hint_bssid = (struct hint_bssid *)(ptr);
+		ptr += TLV_HDR_SIZE;
+		hint_bssid = ptr;
 		for (i = 0; i < params->num_hint_bssid; ++i) {
 			hint_bssid->freq_flags =
 				params->hint_bssid[i].freq_flags;
-			if (!qwz_hintfix)	/* K2c (C5): the statement below has source and destination swapped (it overwrites params with the message, then the message is never filled); it runs only with debug.qwz.hintfix=0, today's behaviour */
 			IEEE80211_ADDR_COPY(
 			    &params->hint_bssid[i].bssid.addr[0],
 			    &hint_bssid->bssid.addr[0]);
-			if (qwz_hintfix)	/* K2c (C5): the corrected copy, params -> message (Linux and OpenBSD fixed the same swap) */
-				IEEE80211_ADDR_COPY(&hint_bssid->bssid.addr[0],
-				    &params->hint_bssid[i].bssid.addr[0]);
 			hint_bssid++;
 		}
 	}
@@ -19616,7 +19624,7 @@ qwz_wmi_send_scan_stop_cmd(struct qwz_softc *sc,
 		return ENOMEM;
 
 	cmd = (struct wmi_stop_scan_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_STOP_SCAN_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
@@ -19662,45 +19670,21 @@ qwz_wmi_send_peer_create_cmd(struct qwz_softc *sc, uint8_t pdev_id,
 {
 	struct qwz_pdev_wmi *wmi = &sc->wmi.wmi[pdev_id];
 	struct wmi_peer_create_cmd *cmd;
-	struct wmi_peer_create_mlo_params *ml_param;
-	struct wmi_tlv *tlv;
 	struct mbuf *m;
-	void *ptr;
-	int ret, len;
+	int ret;
 
-	/*
-	 * The FW expects a trailing WMI_TAG_ARRAY_STRUCT containing a
-	 * WMI_TAG_MLO_PEER_CREATE_PARAMS struct after the cmd, even when
-	 * MLO is unused.  Without it the FW reads past our buffer when
-	 * walking the TLV stream, stores garbage MLO flags in per-peer
-	 * state, and crashes later when it consumes that state.
-	 */
-	len = sizeof(*cmd) + TLV_HDR_SIZE + sizeof(*ml_param);
-
-	m = qwz_wmi_alloc_mbuf(len);
+	m = qwz_wmi_alloc_mbuf(sizeof(*cmd));
 	if (!m)
 		return ENOMEM;
 
-	ptr = (void *)(mtod(m, uint8_t *) + sizeof(struct ath12k_htc_hdr) +
-	    sizeof(struct wmi_cmd_hdr));
-	cmd = (struct wmi_peer_create_cmd *)(ptr);
+	cmd = (struct wmi_peer_create_cmd *)(mtod(m, uint8_t *) +
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_PEER_CREATE_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
 
 	IEEE80211_ADDR_COPY(cmd->peer_macaddr.addr, param->peer_addr);
 	cmd->peer_type = param->peer_type;
 	cmd->vdev_id = param->vdev_id;
-
-	ptr = (uint8_t *)ptr + sizeof(*cmd);
-	tlv = (struct wmi_tlv *)(ptr);
-	tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_STRUCT) |
-	    FIELD_PREP(WMI_TLV_LEN, sizeof(*ml_param));
-	ptr = (uint8_t *)ptr + TLV_HDR_SIZE;
-	ml_param = (struct wmi_peer_create_mlo_params *)(ptr);
-	ml_param->tlv_header =
-	    FIELD_PREP(WMI_TLV_TAG, WMI_TAG_MLO_PEER_CREATE_PARAMS) |
-	    FIELD_PREP(WMI_TLV_LEN, sizeof(*ml_param) - TLV_HDR_SIZE);
-	/* flags=0: MLO disabled (mbuf is zero-initialized). */
 
 	ret = qwz_wmi_cmd_send(wmi, m, WMI_PEER_CREATE_CMDID);
 	if (ret) {
@@ -19732,7 +19716,7 @@ qwz_wmi_send_peer_delete_cmd(struct qwz_softc *sc, const uint8_t *peer_addr,
 		return ENOMEM;
 
 	cmd = (struct wmi_peer_delete_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_PEER_DELETE_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
 
@@ -19773,7 +19757,7 @@ qwz_wmi_vdev_install_key(struct qwz_softc *sc,
 		return ENOMEM;
 
 	cmd = (struct wmi_vdev_install_key_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG,
 	    WMI_TAG_VDEV_INSTALL_KEY_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
@@ -19782,7 +19766,7 @@ qwz_wmi_vdev_install_key(struct qwz_softc *sc,
 	cmd->key_idx = arg->key_idx;
 	cmd->key_flags = arg->key_flags;
 	cmd->key_cipher = arg->key_cipher;
-	cmd->key_len = arg->key_len;
+	cmd->key_len = arg->key_len - (arg->key_txmic_len + arg->key_rxmic_len);
 	cmd->key_txmic_len = arg->key_txmic_len;
 	cmd->key_rxmic_len = arg->key_rxmic_len;
 
@@ -19791,7 +19775,7 @@ qwz_wmi_vdev_install_key(struct qwz_softc *sc,
 		       sizeof(struct wmi_key_seq_counter));
 
 	tlv = (struct wmi_tlv *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr) +
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr) +
 	    sizeof(*cmd));
 	tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_BYTE) |
 	    FIELD_PREP(WMI_TLV_LEN, key_len_aligned);
@@ -19921,27 +19905,16 @@ qwz_wmi_send_peer_assoc_cmd(struct qwz_softc *sc, uint8_t pdev_id,
 	      TLV_HDR_SIZE + (peer_legacy_rates_align * sizeof(uint8_t)) +
 	      TLV_HDR_SIZE + (peer_ht_rates_align * sizeof(uint8_t)) +
 	      sizeof(*mcs) + TLV_HDR_SIZE +
-	      (sizeof(*he_mcs) * param->peer_he_mcs_count) +
-	      /*
-	       * The FW expects three trailing TLVs (in this order) after
-	       * the HE rate set, even when the corresponding features are
-	       * unused.  Without these placeholder TLV headers the FW reads
-	       * past the end of our buffer when walking the TLV stream and
-	       * crashes inside dlpager.  Mirror of Linux ath12k.
-	       *   1. WMI_TAG_ARRAY_STRUCT (ML params)
-	       *   2. WMI_TAG_ARRAY_STRUCT (EHT rate set)
-	       *   3. WMI_TAG_ARRAY_STRUCT (ML partner info)
-	       */
-	      3 * TLV_HDR_SIZE;
+	      (sizeof(*he_mcs) * param->peer_he_mcs_count);
 
 	m = qwz_wmi_alloc_mbuf(len);
 	if (!m)
 		return ENOMEM;
 
-	ptr = (void *)(mtod(m, uint8_t *) + sizeof(struct ath12k_htc_hdr) +
+	ptr = (void *)(mtod(m, uint8_t *) + sizeof(struct ath11k_htc_hdr) +
 	    sizeof(struct wmi_cmd_hdr));
 
-	cmd = (struct wmi_peer_assoc_complete_cmd *)(ptr);
+	cmd = ptr;
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG,
 	    WMI_TAG_PEER_ASSOC_COMPLETE_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
@@ -19952,7 +19925,7 @@ qwz_wmi_send_peer_assoc_cmd(struct qwz_softc *sc, uint8_t pdev_id,
 	cmd->peer_associd = param->peer_associd;
 
 	qwz_wmi_copy_peer_flags(cmd, param,
-	    test_bit(ATH12K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags));
+	    test_bit(ATH11K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags));
 
 	IEEE80211_ADDR_COPY(cmd->peer_macaddr.addr, param->peer_mac);
 
@@ -19977,33 +19950,33 @@ qwz_wmi_send_peer_assoc_cmd(struct qwz_softc *sc, uint8_t pdev_id,
 	       sizeof(param->peer_ppet));
 
 	/* Update peer legacy rate information */
-	ptr = (uint8_t *)ptr + sizeof(*cmd);
+	ptr += sizeof(*cmd);
 
-	tlv = (struct wmi_tlv *)(ptr);
+	tlv = ptr;
 	tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_BYTE) |
 	    FIELD_PREP(WMI_TLV_LEN, peer_legacy_rates_align);
 
-	ptr = (uint8_t *)ptr + TLV_HDR_SIZE;
+	ptr += TLV_HDR_SIZE;
 
 	cmd->num_peer_legacy_rates = param->peer_legacy_rates.num_rates;
 	memcpy(ptr, param->peer_legacy_rates.rates,
 	    param->peer_legacy_rates.num_rates);
 
 	/* Update peer HT rate information */
-	ptr = (uint8_t *)ptr + peer_legacy_rates_align;
+	ptr += peer_legacy_rates_align;
 
-	tlv = (struct wmi_tlv *)(ptr);
+	tlv = ptr;
 	tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_BYTE) |
 	    FIELD_PREP(WMI_TLV_LEN, peer_ht_rates_align);
-	ptr = (uint8_t *)ptr + TLV_HDR_SIZE;
+	ptr += TLV_HDR_SIZE;
 	cmd->num_peer_ht_rates = param->peer_ht_rates.num_rates;
 	memcpy(ptr, param->peer_ht_rates.rates,
 	    param->peer_ht_rates.num_rates);
 
 	/* VHT Rates */
-	ptr = (uint8_t *)ptr + peer_ht_rates_align;
+	ptr += peer_ht_rates_align;
 
-	mcs = (struct wmi_vht_rate_set *)(ptr);
+	mcs = ptr;
 
 	mcs->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_VHT_RATE_SET) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*mcs) - TLV_HDR_SIZE);
@@ -20025,57 +19998,26 @@ qwz_wmi_send_peer_assoc_cmd(struct qwz_softc *sc, uint8_t pdev_id,
 	cmd->peer_he_mcs = param->peer_he_mcs_count;
 	cmd->min_data_rate = param->min_data_rate;
 
-	ptr = (uint8_t *)ptr + sizeof(*mcs);
+	ptr += sizeof(*mcs);
 
 	len = param->peer_he_mcs_count * sizeof(*he_mcs);
 
-	tlv = (struct wmi_tlv *)(ptr);
+	tlv = ptr;
 	tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_STRUCT) |
 	    FIELD_PREP(WMI_TLV_LEN, len);
-	ptr = (uint8_t *)ptr + TLV_HDR_SIZE;
+	ptr += TLV_HDR_SIZE;
 
 	/* Loop through the HE rate set */
 	for (i = 0; i < param->peer_he_mcs_count; i++) {
-		he_mcs = (struct wmi_he_rate_set *)(ptr);
+		he_mcs = ptr;
 		he_mcs->tlv_header = FIELD_PREP(WMI_TLV_TAG,
 		    WMI_TAG_HE_RATE_SET) |
 		    FIELD_PREP(WMI_TLV_LEN, sizeof(*he_mcs) - TLV_HDR_SIZE);
 
-		/*
-		 * As ath12k wmi.c, which never swapped the HE sets (qwz had
-		 * inherited a swap from ath11k): rx_mcs_set = peer_he_rx_mcs_set,
-		 * tx_mcs_set = peer_he_tx_mcs_set.  qwz_peer_assoc_h_he() fills
-		 * rx with the peer's RX map (the bitrate limit applies to it, as
-		 * since ath12k commit 9c5f229b1312) and tx with its TX map.
-		 * Change one side only and the firmware sees the maps reversed.
-		 * (VHT above keeps ath12k's own swap.)
-		 */
-		he_mcs->rx_mcs_set = param->peer_he_rx_mcs_set[i];
-		he_mcs->tx_mcs_set = param->peer_he_tx_mcs_set[i];
-		ptr = (uint8_t *)ptr + sizeof(*he_mcs);
+		he_mcs->rx_mcs_set = param->peer_he_tx_mcs_set[i];
+		he_mcs->tx_mcs_set = param->peer_he_rx_mcs_set[i];
+		ptr += sizeof(*he_mcs);
 	}
-
-	/*
-	 * Three trailing placeholder TLVs the FW always expects after the
-	 * HE rate set: ML params, EHT rate set, ML partner info.  All
-	 * empty (length 0) since we don't support MLO or WiFi7 EHT rates.
-	 * Without these the FW walks past our buffer end and crashes in
-	 * dlpager.  Mirror of Linux ath12k_wmi_send_peer_assoc_cmd().
-	 */
-	tlv = (struct wmi_tlv *)(ptr);
-	tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_STRUCT) |
-	    FIELD_PREP(WMI_TLV_LEN, 0);	/* ML params */
-	ptr = (uint8_t *)ptr + TLV_HDR_SIZE;
-
-	tlv = (struct wmi_tlv *)(ptr);
-	tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_STRUCT) |
-	    FIELD_PREP(WMI_TLV_LEN, 0);	/* EHT rate set */
-	ptr = (uint8_t *)ptr + TLV_HDR_SIZE;
-
-	tlv = (struct wmi_tlv *)(ptr);
-	tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_STRUCT) |
-	    FIELD_PREP(WMI_TLV_LEN, 0);	/* ML partner info */
-	ptr = (uint8_t *)ptr + TLV_HDR_SIZE;
 
 	ret = qwz_wmi_cmd_send(wmi, m, WMI_PEER_ASSOC_CMDID);
 	if (ret) {
@@ -20087,15 +20029,28 @@ qwz_wmi_send_peer_assoc_cmd(struct qwz_softc *sc, uint8_t pdev_id,
 		return ret;
 	}
 
+	DNPRINTF(QWZ_D_WMI, "%s: cmd peer assoc vdev id %d assoc id %d "
+	    "peer mac %s peer_flags %x rate_caps %x peer_caps %x "
+	    "listen_intval %d ht_caps %x max_mpdu %d nss %d phymode %d "
+	    "peer_mpdu_density %d vht_caps %x he cap_info %x he ops %x "
+	    "he cap_info_ext %x he phy %x %x %x peer_bw_rxnss_override %x\n",
+	    __func__, cmd->vdev_id, cmd->peer_associd,
+	    ether_sprintf(param->peer_mac),
+	    cmd->peer_flags, cmd->peer_rate_caps, cmd->peer_caps,
+	    cmd->peer_listen_intval, cmd->peer_ht_caps,
+	    cmd->peer_max_mpdu, cmd->peer_nss, cmd->peer_phymode,
+	    cmd->peer_mpdu_density, cmd->peer_vht_caps, cmd->peer_he_cap_info,
+	    cmd->peer_he_ops, cmd->peer_he_cap_info_ext,
+	    cmd->peer_he_cap_phy[0], cmd->peer_he_cap_phy[1],
+	    cmd->peer_he_cap_phy[2], cmd->peer_bw_rxnss_override);
+
 	return 0;
 }
 
 void
 qwz_wmi_copy_resource_config(struct wmi_resource_config *wmi_cfg,
-    struct wmi_resource_config_arg *tg_cfg)
+    struct target_resource_config *tg_cfg)
 {
-	memset(wmi_cfg, 0, sizeof(*wmi_cfg));
-
 	wmi_cfg->num_vdevs = tg_cfg->num_vdevs;
 	wmi_cfg->num_peers = tg_cfg->num_peers;
 	wmi_cfg->num_offload_peers = tg_cfg->num_offload_peers;
@@ -20149,23 +20104,24 @@ qwz_wmi_copy_resource_config(struct wmi_resource_config *wmi_cfg,
 	wmi_cfg->bpf_instruction_size = tg_cfg->bpf_instruction_size;
 	wmi_cfg->max_bssid_rx_filters = tg_cfg->max_bssid_rx_filters;
 	wmi_cfg->use_pdev_id = tg_cfg->use_pdev_id;
-	wmi_cfg->flag1 = tg_cfg->atf_config | WMI_RSRC_CFG_FLAG1_BSS_CHANNEL_INFO_64 |
-	    WMI_RSRC_CFG_FLAG1_ACK_RSSI;
-	wmi_cfg->peer_map_unmap_version = tg_cfg->peer_map_unmap_version;
+	wmi_cfg->flag1 = tg_cfg->flag1;
+	wmi_cfg->peer_map_unmap_v2_support = tg_cfg->peer_map_unmap_v2_support;
 	wmi_cfg->sched_params = tg_cfg->sched_params;
 	wmi_cfg->twt_ap_pdev_count = tg_cfg->twt_ap_pdev_count;
 	wmi_cfg->twt_ap_sta_count = tg_cfg->twt_ap_sta_count;
-	wmi_cfg->flags2 = FIELD_PREP(WMI_RSRC_CFG_FLAGS2_RX_PEER_METADATA_VERSION,
-	    tg_cfg->peer_metadata_ver);
-	wmi_cfg->host_service_flags =
-	    tg_cfg->is_reg_cc_ext_event_supported << WMI_CFG_HOST_SERVICE_FLAG_REG_CC_EXT;
+#ifdef notyet /* 6 GHz support */
+	wmi_cfg->host_service_flags &=
+	    ~(1 << WMI_CFG_HOST_SERVICE_FLAG_REG_CC_EXT);
+	wmi_cfg->host_service_flags |= (tg_cfg->is_reg_cc_ext_event_supported <<
+	    WMI_CFG_HOST_SERVICE_FLAG_REG_CC_EXT);
+	wmi_cfg->flags2 = WMI_RSRC_CFG_FLAG2_CALC_NEXT_DTIM_COUNT_SET;
 	wmi_cfg->ema_max_vap_cnt = tg_cfg->ema_max_vap_cnt;
 	wmi_cfg->ema_max_profile_period = tg_cfg->ema_max_profile_period;
-	wmi_cfg->flags2 |= WMI_RSRC_CFG_FLAG2_CALC_NEXT_DTIM_COUNT_SET;
+#endif
 }
 
 int
-qwz_init_cmd_send(struct qwz_pdev_wmi *wmi, struct wmi_init_cmd_arg *param)
+qwz_init_cmd_send(struct qwz_pdev_wmi *wmi, struct wmi_init_cmd_param *param)
 {
 	struct mbuf *m;
 	struct wmi_init_cmd *cmd;
@@ -20192,22 +20148,22 @@ qwz_init_cmd_send(struct qwz_pdev_wmi *wmi, struct wmi_init_cmd_arg *param)
 		return ENOMEM;
 
 	cmd = (struct wmi_init_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_INIT_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
 
-	ptr = mtod(m, uint8_t *) + sizeof(struct ath12k_htc_hdr) +
+	ptr = mtod(m, uint8_t *) + sizeof(struct ath11k_htc_hdr) +
 	   sizeof(struct wmi_cmd_hdr) + sizeof(*cmd);
-	cfg = (struct wmi_resource_config *)(ptr);
+	cfg = ptr;
 
-	qwz_wmi_copy_resource_config(cfg, &param->res_cfg);
+	qwz_wmi_copy_resource_config(cfg, param->res_cfg);
 
 	cfg->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_RESOURCE_CONFIG) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cfg) - TLV_HDR_SIZE);
 
-	ptr = (uint8_t *)ptr + sizeof(*cfg);
-	host_mem_chunks = (decltype(host_mem_chunks))(((uint8_t *)ptr) + TLV_HDR_SIZE);
+	ptr += sizeof(*cfg);
+	host_mem_chunks = ptr + TLV_HDR_SIZE;
 	len = sizeof(struct wlan_host_mem_chunk);
 
 	for (idx = 0; idx < param->num_mem_chunks; ++idx) {
@@ -20229,10 +20185,10 @@ qwz_init_cmd_send(struct qwz_pdev_wmi *wmi, struct wmi_init_cmd_arg *param)
 	len = sizeof(struct wlan_host_mem_chunk) * param->num_mem_chunks;
 
 	/* num_mem_chunks is zero */
-	tlv = (struct wmi_tlv *)(ptr);
+	tlv = ptr;
 	tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_STRUCT) |
 	    FIELD_PREP(WMI_TLV_LEN, len);
-	ptr = (uint8_t *)ptr + TLV_HDR_SIZE + len;
+	ptr += TLV_HDR_SIZE + len;
 
 	if (param->hw_mode_id != WMI_HOST_HW_MODE_MAX) {
 		hw_mode = (struct wmi_pdev_set_hw_mode_cmd_param *)ptr;
@@ -20243,18 +20199,18 @@ qwz_init_cmd_send(struct qwz_pdev_wmi *wmi, struct wmi_init_cmd_arg *param)
 		hw_mode->hw_mode_index = param->hw_mode_id;
 		hw_mode->num_band_to_mac = param->num_band_to_mac;
 
-		ptr = (uint8_t *)ptr + sizeof(*hw_mode);
+		ptr += sizeof(*hw_mode);
 
 		len = param->num_band_to_mac * sizeof(*band_to_mac);
-		tlv = (struct wmi_tlv *)(ptr);
+		tlv = ptr;
 		tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_STRUCT) |
 		    FIELD_PREP(WMI_TLV_LEN, len);
 
-		ptr = (uint8_t *)ptr + TLV_HDR_SIZE;
+		ptr += TLV_HDR_SIZE;
 		len = sizeof(*band_to_mac);
 
 		for (idx = 0; idx < param->num_band_to_mac; idx++) {
-			band_to_mac = (struct wmi_pdev_band_to_mac *)((void *)ptr);
+			band_to_mac = (void *)ptr;
 
 			band_to_mac->tlv_header = FIELD_PREP(WMI_TLV_TAG,
 			    WMI_TAG_PDEV_BAND_TO_MAC) |
@@ -20264,7 +20220,7 @@ qwz_init_cmd_send(struct qwz_pdev_wmi *wmi, struct wmi_init_cmd_arg *param)
 			    param->band_to_mac[idx].start_freq;
 			band_to_mac->end_freq =
 			    param->band_to_mac[idx].end_freq;
-			ptr = (uint8_t *)ptr + sizeof(*band_to_mac);
+			ptr += sizeof(*band_to_mac);
 		}
 	}
 
@@ -20285,16 +20241,20 @@ int
 qwz_wmi_cmd_init(struct qwz_softc *sc)
 {
 	struct qwz_wmi_base *wmi_sc = &sc->wmi;
-	struct wmi_init_cmd_arg init_param;
+	struct wmi_init_cmd_param init_param;
+	struct target_resource_config  config;
 
 	memset(&init_param, 0, sizeof(init_param));
+	memset(&config, 0, sizeof(config));
+
+	sc->hw_params.hw_ops->wmi_init_config(sc, &config);
 
 	if (isset(sc->wmi.svc_map, WMI_TLV_SERVICE_REG_CC_EXT_EVENT_SUPPORT))
-		init_param.res_cfg.is_reg_cc_ext_event_supported = 1;
+		config.is_reg_cc_ext_event_supported = 1;
 
-	sc->hw_params.wmi_init(sc, &init_param.res_cfg);
-	sc->wmi_conf_rx_decap_mode = init_param.res_cfg.rx_decap_mode;
+	memcpy(&wmi_sc->wlan_resource_config, &config, sizeof(config));
 
+	init_param.res_cfg = &wmi_sc->wlan_resource_config;
 	init_param.num_mem_chunks = wmi_sc->num_mem_chunks;
 	init_param.hw_mode_id = wmi_sc->preferred_hw_mode;
 	init_param.mem_chunks = wmi_sc->mem_chunks;
@@ -20304,8 +20264,6 @@ qwz_wmi_cmd_init(struct qwz_softc *sc)
 
 	init_param.num_band_to_mac = sc->num_radios;
 	qwz_fill_band_to_mac_param(sc, init_param.band_to_mac);
-
-	sc->dp.peer_metadata_ver = init_param.res_cfg.peer_metadata_ver;
 
 	return qwz_init_cmd_send(&wmi_sc->wmi[0], &init_param);
 }
@@ -20317,21 +20275,6 @@ qwz_wmi_wait_for_unified_ready(struct qwz_softc *sc)
 
 	while (!sc->wmi.unified_ready) {
 		ret = tsleep_nsec(&sc->wmi.unified_ready, 0, "qwzunfrdy",
-		    SEC_TO_NSEC(5));
-		if (ret)
-			return -1;
-	}
-
-	return 0;
-}
-
-int
-qwz_wmi_wait_for_hw_mode_ready(struct qwz_softc *sc)
-{
-	int ret;
-
-	while (!sc->wmi.hw_mode_ready) {
-		ret = tsleep_nsec(&sc->wmi.hw_mode_ready, 0, "qwzhwmode",
 		    SEC_TO_NSEC(5));
 		if (ret)
 			return -1;
@@ -20357,20 +20300,13 @@ qwz_wmi_set_hw_mode(struct qwz_softc *sc,
 		return ENOMEM;
 
 	cmd = (struct wmi_pdev_set_hw_mode_cmd_param *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_PDEV_SET_HW_MODE_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
 
 	cmd->pdev_id = WMI_PDEV_ID_SOC;
 	cmd->hw_mode_index = mode;
-	if (sc->hwm_pick_valid) {	/* K2 (H1): debug.qwz.hwmode, chosen by qwz_hwmode_pick at the call site; default 1 = the mode passed */
-		cmd->hw_mode_index = (uint32_t)sc->hwm_pick;
-		sc->hwm_pick_valid = 0;
-	}
-	sc->hwm_asked = (int)mode;	/* K1 W2a: the dossier prints which index the driver asked for */
-	sc->hwm_asked = (int)cmd->hw_mode_index;	/* K2 (H1): the index actually sent */
-	sc->hwm_asked_set = 1;
 
 	ret = qwz_wmi_cmd_send(&wmi->wmi[0], m, WMI_PDEV_SET_HW_MODE_CMDID);
 	if (ret) {
@@ -20402,7 +20338,7 @@ qwz_wmi_set_sta_ps_param(struct qwz_softc *sc, uint32_t vdev_id,
 		return ENOMEM;
 
 	cmd = (struct wmi_sta_powersave_param_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG,
 	    WMI_TAG_STA_POWERSAVE_PARAM_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
@@ -20436,70 +20372,46 @@ qwz_wmi_mgmt_send(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 	struct wmi_mgmt_send_cmd *cmd;
 	struct wmi_tlv *frame_tlv;
 	struct mbuf *m;
-	uint32_t buf_len, buf_len_aligned;
+	uint32_t buf_len;
 	int ret, len;
 	uint64_t paddr;
-	int txp = (arvif == &sc->sc_monvif && sc->mon_txp_valid);	/* K4 (M1), debug.qwz.monfmt: one-shot tx_params of a capture-cell frame (set and cleared by qwz_mon_tx_bytes); 0 for every other caller */
 
 	paddr = tx_data->map->dm_segs[0].ds_addr;
 
 	buf_len = M_PKTLEN(frame) < WMI_MGMT_SEND_DOWNLD_LEN ?
 	    M_PKTLEN(frame) : WMI_MGMT_SEND_DOWNLD_LEN;
 
-	buf_len_aligned = roundup(buf_len, sizeof(uint32_t));
-
-	len = sizeof(*cmd) + sizeof(*frame_tlv) + buf_len_aligned;
-	if (txp)
-		len += 3 * sizeof(uint32_t);	/* K4 (M1): the TX_SEND_PARAMS TLV, header and two dwords, after the byte array */
+	len = sizeof(*cmd) + sizeof(*frame_tlv) + roundup(buf_len, 4);
 
 	m = qwz_wmi_alloc_mbuf(len);
 	if (!m)
 		return ENOMEM;
 
 	cmd = (struct wmi_mgmt_send_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_MGMT_TX_SEND_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
 	cmd->vdev_id = arvif->vdev_id;
 	cmd->desc_id = buf_id;
 	cmd->chanfreq = 0;
-	/* WCN7850 needs an explicit frequency for ROC management TX (ath12k's
-	 * ath12k_wmi_mgmt_get_freq). A vdev on 149 alone doesn't route a scan's
-	 * outgoing frames there. Station commands retain their original value. */
-	if (arvif == &sc->sc_monvif && sc->mon_coex &&
-	    sc->mon_dwell_inflight && sc->mon_dwell_onchannel)
-		cmd->chanfreq = sc->mon_freq;
 	cmd->paddr_lo = paddr & 0xffffffff;
 	cmd->paddr_hi = paddr >> 32;
 	cmd->frame_len = M_PKTLEN(frame);
 	cmd->buf_len = buf_len;
 	cmd->tx_params_valid = 0;
-	if (txp)
-		cmd->tx_params_valid = 1;	/* K4 (M1) */
 
 	frame_tlv = (struct wmi_tlv *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr) +
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr) +
 	    sizeof(*cmd));
 	frame_tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_BYTE) |
-	    FIELD_PREP(WMI_TLV_LEN, buf_len_aligned);
+	    FIELD_PREP(WMI_TLV_LEN, buf_len);
 
-	/* macOS (WPA3/PMF): by copy, not from the first mbuf's data: a protected frame was lengthened and may be a chain. */
 	m_copydata(frame, 0, buf_len, frame_tlv->value);
 #if 0 /* Not needed on OpenBSD? */
-	ath12k_ce_byte_swap(frame_tlv->value, buf_len);
+	ath11k_ce_byte_swap(frame_tlv->value, buf_len);
 #endif
-	if (txp) {	/* K4 (M1): the layout of qwz_wmi_awdl_send for fmt 1 (tag 0x284, 8 bytes of payload) */
-		uint32_t *tp = (uint32_t *)(frame_tlv->value + buf_len_aligned);
-
-		tp[0] = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_TX_SEND_PARAMS) | FIELD_PREP(WMI_TLV_LEN, 2 * sizeof(uint32_t));
-		tp[1] = sc->mon_txp_d0;
-		tp[2] = sc->mon_txp_d1;
-	}
-
 	ret = qwz_wmi_cmd_send(wmi, m, WMI_MGMT_TX_SEND_CMDID);
 	if (ret) {
-		if (txp)
-			sc->mon_txp_err = ret;	/* K4 (M1): the caller retries this frame without tx_params */
 		if (ret != ESHUTDOWN) {
 			printf("%s: failed to submit "
 			    "WMI_MGMT_TX_SEND_CMDID cmd\n",
@@ -20514,67 +20426,6 @@ qwz_wmi_mgmt_send(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 	tx_data->m = frame;
 	return 0;
 }
-
-#ifdef __APPLE__
-int
-qwz_wmi_vdev_delete(struct qwz_softc *sc, uint8_t vdev_id, uint8_t pdev_id)
-{
-	struct qwz_pdev_wmi *wmi = &sc->wmi.wmi[pdev_id];
-	struct wmi_vdev_delete_cmd *cmd;
-	struct mbuf *m;
-	int ret;
-
-	m = qwz_wmi_alloc_mbuf(sizeof(*cmd));
-	if (!m)
-		return ENOMEM;
-
-	cmd = (struct wmi_vdev_delete_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
-	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_VDEV_DELETE_CMD) |
-	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
-	cmd->vdev_id = vdev_id;
-
-	ret = qwz_wmi_cmd_send(wmi, m, WMI_VDEV_DELETE_CMDID);
-	if (ret) {
-		printf("%s: failed to submit WMI_VDEV_DELETE_CMDID\n",
-		    sc->sc_dev.dv_xname);
-		m_freem(m);
-		return ret;
-	}
-	DNPRINTF(QWZ_D_WMI, "%s: cmd vdev delete id %d\n", __func__, vdev_id);
-	return 0;
-}
-
-/*
- * Delete the vdev and wait for the firmware's response, then release its
- * id. Used when macOS changes the interface address: the vdev carries the
- * address, and recreating it is far gentler than restarting the firmware.
- */
-int
-qwz_mac_vdev_delete_wait(struct qwz_softc *sc, struct qwz_vif *arvif)
-{
-	int ret;
-
-	sc->vdev_delete_done = 0;
-	ret = qwz_wmi_vdev_delete(sc, arvif->vdev_id, 0);
-	if (ret)
-		return ret;
-	while (!sc->vdev_delete_done) {
-		ret = tsleep_nsec(&sc->vdev_delete_done, 0, "qwzvdevdel",
-		    SEC_TO_NSEC(3));
-		if (ret) {
-			printf("%s: vdev %d delete timeout\n",
-			    sc->sc_dev.dv_xname, arvif->vdev_id);
-			return ret;
-		}
-	}
-	sc->num_created_vdevs--;
-	sc->allocated_vdev_map &= ~(1U << arvif->vdev_id);
-	sc->free_vdev_map |= 1U << arvif->vdev_id;
-	DNPRINTF(QWZ_D_MAC, "%s: vdev %d deleted\n", __func__, arvif->vdev_id);
-	return 0;
-}
-#endif
 
 int
 qwz_wmi_vdev_create(struct qwz_softc *sc, uint8_t *macaddr,
@@ -20600,7 +20451,7 @@ qwz_wmi_vdev_create(struct qwz_softc *sc, uint8_t *macaddr,
 		return ENOMEM;
 
 	cmd = (struct wmi_vdev_create_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_VDEV_CREATE_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
 
@@ -20615,16 +20466,16 @@ qwz_wmi_vdev_create(struct qwz_softc *sc, uint8_t *macaddr,
 	IEEE80211_ADDR_COPY(cmd->vdev_macaddr.addr, macaddr);
 
 	ptr = (void *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr) +
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr) +
 	    sizeof(*cmd));
 	len = WMI_NUM_SUPPORTED_BAND_MAX * sizeof(*txrx_streams);
 
-	tlv = (struct wmi_tlv *)(ptr);
+	tlv = ptr;
 	tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_STRUCT) |
 	    FIELD_PREP(WMI_TLV_LEN, len);
 
-	ptr = (uint8_t *)ptr + TLV_HDR_SIZE;
-	txrx_streams = (struct wmi_vdev_txrx_streams *)(ptr);
+	ptr += TLV_HDR_SIZE;
+	txrx_streams = ptr;
 	len = sizeof(*txrx_streams);
 	txrx_streams->tlv_header =
 	    FIELD_PREP(WMI_TLV_TAG, WMI_TAG_VDEV_TXRX_STREAMS) |
@@ -20672,7 +20523,7 @@ qwz_wmi_vdev_set_param_cmd(struct qwz_softc *sc, uint32_t vdev_id,
 		return ENOMEM;
 
 	cmd = (struct wmi_vdev_set_param_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_VDEV_SET_PARAM_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
 
@@ -20711,7 +20562,7 @@ qwz_wmi_vdev_up(struct qwz_softc *sc, uint32_t vdev_id, uint32_t pdev_id,
 		return ENOMEM;
 
 	cmd = (struct wmi_vdev_up_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_VDEV_UP_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
@@ -20765,7 +20616,7 @@ qwz_wmi_vdev_down(struct qwz_softc *sc, uint32_t vdev_id, uint8_t pdev_id)
 		return ENOMEM;
 
 	cmd = (struct wmi_vdev_down_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_VDEV_DOWN_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
@@ -20852,7 +20703,7 @@ qwz_wmi_vdev_stop(struct qwz_softc *sc, uint8_t vdev_id, uint8_t pdev_id)
 		return ENOMEM;
 
 	cmd = (struct wmi_vdev_stop_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_VDEV_STOP_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
@@ -20895,7 +20746,7 @@ qwz_wmi_vdev_start(struct qwz_softc *sc, struct wmi_vdev_start_req_arg *arg,
 		return ENOMEM;
 
 	cmd = (struct wmi_vdev_start_request_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG,
 	    WMI_TAG_VDEV_START_REQUEST_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
@@ -20924,20 +20775,20 @@ qwz_wmi_vdev_start(struct qwz_softc *sc, struct wmi_vdev_start_req_arg *arg,
 	}
 
 	cmd->flags |= WMI_VDEV_START_LDPC_RX_ENABLED;
-	if (test_bit(ATH12K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags))
+	if (test_bit(ATH11K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags))
 		cmd->flags |= WMI_VDEV_START_HW_ENCRYPTION_DISABLED;
 
-	ptr = mtod(m, uint8_t *) + sizeof(struct ath12k_htc_hdr) +
+	ptr = mtod(m, void *) + sizeof(struct ath11k_htc_hdr) +
 	    sizeof(struct wmi_cmd_hdr) + sizeof(*cmd);
-	chan = (struct wmi_channel *)(ptr);
+	chan = ptr;
 
 	qwz_wmi_put_wmi_channel(chan, arg);
 
 	chan->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_CHANNEL) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*chan) - TLV_HDR_SIZE);
-	ptr = (uint8_t *)ptr + sizeof(*chan);
+	ptr += sizeof(*chan);
 
-	tlv = (struct wmi_tlv *)(ptr);
+	tlv = ptr;
 	tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_STRUCT) |
 	    FIELD_PREP(WMI_TLV_LEN, 0);
 
@@ -20945,7 +20796,7 @@ qwz_wmi_vdev_start(struct qwz_softc *sc, struct wmi_vdev_start_req_arg *arg,
 	 * [wmi_tlv][wmi_p2p_noa_descriptor][wmi_tlv]..
 	 */
 
-	ptr = (uint8_t *)ptr + sizeof(*tlv);
+	ptr += sizeof(*tlv);
 
 	ret = qwz_wmi_cmd_send(wmi, m, restart ?
 	    WMI_VDEV_RESTART_REQUEST_CMDID : WMI_VDEV_START_REQUEST_CMDID);
@@ -20965,26 +20816,10 @@ qwz_wmi_vdev_start(struct qwz_softc *sc, struct wmi_vdev_start_req_arg *arg,
 	return ret;
 }
 
-uint32_t
-qwz_core_get_max_peers_per_radio(struct qwz_softc *sc)
-{
-	if (sc->num_radios == 2)
-		return TARGET_NUM_PEERS_PDEV_DBS;
-	else if (sc->num_radios == 3)
-		return TARGET_NUM_PEERS_PDEV_DBS_SBS;
-	return TARGET_NUM_PEERS_PDEV_SINGLE;
-}
-
 int
 qwz_core_start(struct qwz_softc *sc)
 {
 	int ret;
-	memset(sc->reg_country, 0, sizeof(sc->reg_country));
-	memset(sc->reg_country_requested, 0, sizeof(sc->reg_country_requested));
-	sc->reg_country_pending = sc->reg_country_request_error = 0;
-	sc->reg_country_status = UINT32_MAX;
-	sc->reg_country_updates = 0;
-	sc->reg_country_rules_valid = 0;
 
 	ret = qwz_wmi_attach(sc);
 	if (ret) {
@@ -21043,29 +20878,21 @@ qwz_core_start(struct qwz_softc *sc)
 		    sc->sc_dev.dv_xname, ret);
 		goto err_hif_stop;
 	}
-#ifdef __APPLE__
-	if (!qwz_stage_park(sc, 16, "WMI service ready; next is REO setup, WMI init and hw mode"))
-		return QWZ_EPARKED;
-#endif
 #if 0
-	ret = ath12k_mac_allocate(ab);
+	ret = ath11k_mac_allocate(ab);
 	if (ret) {
-		ath12k_err(ab, "failed to create new hw device with mac80211 :%d\n",
+		ath11k_err(ab, "failed to create new hw device with mac80211 :%d\n",
 			   ret);
 		goto err_hif_stop;
 	}
+	ath11k_dp_pdev_pre_alloc(sc);
 #endif
-
-	qwz_dp_cc_config(sc);
-
 	ret = qwz_dp_pdev_reo_setup(sc);
 	if (ret) {
 		printf("%s: failed to initialize reo destination rings: %d\n",
 		    __func__, ret);
 		goto err_mac_destroy;
 	}
-
-	qwz_dp_hal_rx_desc_init(sc);
 
 	sc->wmi.unified_ready = 0;
 
@@ -21083,21 +20910,13 @@ qwz_core_start(struct qwz_softc *sc)
 	}
 
 	/* put hardware to DBS mode */
-	if (sc->hw_params.single_pdev_only) {
-		sc->wmi.hw_mode_ready = 0;
-		(void)qwz_hwmode_pick(sc);	/* K2 (H1): debug.qwz.hwmode, default 1 = DBS; the sender sends the picked id */
+	if (sc->hw_params.single_pdev_only &&
+	    sc->hw_params.num_rxmda_per_pdev > 1) {
 		ret = qwz_wmi_set_hw_mode(sc, WMI_HOST_HW_MODE_DBS);
 		if (ret) {
 			printf("%s: failed to send dbs mode: %d\n",
 			    __func__, ret);
-			goto err_reo_cleanup;
-		}
-
-		ret = qwz_wmi_wait_for_hw_mode_ready(sc);
-		if (ret) {
-			printf("%s: failed to receive dbs mode response: %d\n",
-			    __func__, ret);
-			goto err_reo_cleanup;
+			goto err_hif_stop;
 		}
 	}
 
@@ -21109,39 +20928,71 @@ qwz_core_start(struct qwz_softc *sc)
 		}
 		goto err_reo_cleanup;
 	}
-#ifdef __APPLE__
-	if (!qwz_stage_park(sc, 17, "core started (WMI init, hw mode, HTT version); next is DP pdev alloc and mac register"))
-		return QWZ_EPARKED;
-#endif
 
-	qwz_dossier(sc);	/* M0 (C29): what this firmware reports, once per firmware boot */
 	return 0;
 err_reo_cleanup:
-	qwz_power_down(sc);
 	qwz_dp_pdev_reo_cleanup(sc);
 err_mac_destroy:
 #if 0
-	ath12k_mac_destroy(ab);
+	ath11k_mac_destroy(ab);
 #endif
 err_hif_stop:
-	qwz_power_down(sc);
 	sc->ops.stop(sc);
 err_wmi_detach:
-	qwz_power_down(sc);
 	qwz_wmi_detach(sc);
 	return ret;
 }
 
 void
+qwz_flush_rx_rings(struct qwz_softc *sc)
+{
+	struct mbuf_list ml = MBUF_LIST_INITIALIZER();
+	int i, j, n;
+
+	do {
+		n = qwz_dp_process_rx_err(sc, 1);
+	} while (n > 0);
+
+	do {
+		n = qwz_dp_rx_process_wbm_err(sc, 1);
+	} while (n > 0);
+
+	do {
+		n = qwz_dp_process_reo_status(sc, 1);
+	} while (n > 0);
+
+	for (i = 0; i < DP_REO_DST_RING_MAX; i++) {
+		do {
+			n = qwz_dp_process_rx(sc, i, 1);
+		} while (n > 0);
+	}
+
+	for (i = 0; i < sc->num_radios; i++) {
+		for (j = 0; j < sc->hw_params.num_rxmda_per_pdev; j++) {
+			int mac_id = i * sc->hw_params.num_rxmda_per_pdev + j;
+
+			do {
+				n = qwz_dp_process_rxdma_err(sc, mac_id, 1);
+			} while (n > 0);
+			do {
+				n = qwz_dp_rx_reap_mon_status_ring(sc,
+				    mac_id, &ml, 1);
+				ml_purge(&ml);
+			} while (n > 0);
+		}
+	}
+}
+
+void
 qwz_core_stop(struct qwz_softc *sc)
 {
-	if (sc->powered &&
-	    !QWZ_CRASHED(sc) &&
-	    !test_bit(ATH12K_FLAG_QMI_FAIL, sc->sc_flags) &&
-	    qwz_pci_link_alive(sc))		/* M0 (C05, S17): one config read; a dead link skips the stop, qwz_pci_power_down then declares DEAD(LINK) */
+	if (!test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags) &&
+	    !test_bit(ATH11K_FLAG_QMI_FAIL, sc->sc_flags))
 		qwz_qmi_firmware_stop(sc);
 
-	qwz_power_down(sc);
+	if (!test_bit(ATH11K_FLAG_QMI_FAIL, sc->sc_flags))
+		qwz_flush_rx_rings(sc);
+
 	sc->ops.stop(sc);
 	qwz_wmi_detach(sc);
 	qwz_dp_pdev_reo_cleanup(sc);
@@ -21173,96 +21024,66 @@ qwz_core_pdev_create(struct qwz_softc *sc)
 	}
 #if 0
 
-	ret = ath12k_thermal_register(ab);
+	ret = ath11k_thermal_register(ab);
 	if (ret) {
-		ath12k_err(ab, "could not register thermal device: %d\n",
+		ath11k_err(ab, "could not register thermal device: %d\n",
 			   ret);
 		goto err_mac_unregister;
 	}
 
-	ret = ath12k_spectral_init(ab);
+	ret = ath11k_spectral_init(ab);
 	if (ret) {
-		ath12k_err(ab, "failed to init spectral %d\n", ret);
+		ath11k_err(ab, "failed to init spectral %d\n", ret);
 		goto err_thermal_unregister;
 	}
 #endif
 	return 0;
 #if 0
 err_thermal_unregister:
-	ath12k_thermal_unregister(ab);
+	ath11k_thermal_unregister(ab);
 err_mac_unregister:
-	ath12k_mac_unregister(ab);
+	ath11k_mac_unregister(ab);
 #endif
 err_dp_pdev_free:
-	qwz_power_down(sc);
 	qwz_dp_pdev_free(sc);
 #if 0
 err_pdev_debug:
-	ath12k_debugfs_pdev_destroy(ab);
+	ath11k_debugfs_pdev_destroy(ab);
 #endif
 	return ret;
 }
 
-#ifdef __APPLE__
-static void qwz_awdltest_forget(struct qwz_softc *);
-static void qwz_awdl_peers_clear(struct qwz_softc *, int);
-static void qwz_awdl_node_retire(struct qwz_softc *, struct ieee80211_node *);	/* M0 (C21) */
-static void qwz_awdl_zombies_reap(struct qwz_softc *, int);			/* M0 (C21) */
-#endif
-
 void
 qwz_core_deinit(struct qwz_softc *sc)
 {
-	struct ath12k_hal *hal = &sc->hal;
+	struct ath11k_hal *hal = &sc->hal;
 	int s = splnet();
 
-	QWZ_CRUMB("deinit:begin");
 #ifdef notyet
 	mutex_lock(&ab->core_lock);
 #endif
 	sc->ops.irq_disable(sc);
-	/*
-	 * awdl-m0-m1 (qwz_mon.c): a capture cell ends with the firmware that carried it. The reset is host-only (no WMI) and comes BEFORE qwz_core_stop and
-	 * qwz_dp_pdev_free: its reap timer must not run against a powered-down chip or freed rings, and mon_active (so qwz_mon_holding) must not survive into
-	 * the next wake, where enableGated would take the hold branch and never reach qwz_init. The test is deliberate: it names every field a cell sets, so
-	 * until a cell has run (all of them zero: the softc is allocated M_ZERO, qwz_pci_macos_alloc) the call is skipped and sleep, wake and recovery run
-	 * exactly as in the M2a tree, whatever qwz_mon_epoch_reset does. Keep the test in step with that function.
-	 */
-	if (sc->mon_active || sc->mon_fw_dirty || sc->mon_self_peer || sc->mon_sender_peer ||
-	    sc->sc_monvif.is_up || sc->sc_monvif.is_started)
-		qwz_mon_epoch_reset(sc);
 
 	qwz_core_stop(sc);
 	qwz_core_pdev_destroy(sc);
 #ifdef notyet
 	mutex_unlock(&ab->core_lock);
 #endif
-	qwz_vif_purge(sc);
-	qwz_free_peers(sc);
+	sc->ops.power_down(sc);
 #if 0
-	ath12k_mac_destroy(ab);
-	ath12k_debugfs_soc_destroy(ab);
+	ath11k_mac_destroy(ab);
+	ath11k_debugfs_soc_destroy(ab);
 #endif
 	qwz_dp_free(sc);
 #if 0
-	ath12k_reg_free(ab);
+	ath11k_reg_free(ab);
 #endif
 	qwz_qmi_deinit_service(sc);
 
 	hal->num_shadow_reg_configured = 0;
-
+	qwz_fw_epoch_reset(sc);
 	sc->fw_initialized = 0;
-#ifdef __APPLE__
-	qwz_awdltest_forget(sc);
-#endif
-	sc->pdevs_active = 0;
-	set_bit(ATH12K_FLAG_QMI_FAIL, sc->sc_flags);
-	qwz_fw_epoch_reset(sc);		/* M0 (C06): what survives a firmware restart; after qwz_vif_purge, which clears neither AWDL mask */
 
-#ifdef __APPLE__
-	qwz_awdl_pool_reap(sc);		/* WP4 (M2a): after qwz_core_stop and qwz_power_down (above), as the BSS ring in qwz_vif_purge: the lane M frames in flight will never complete */
-#endif
-	QWZ_CRUMB("deinit:host-done");
 	splx(s);
 }
 
@@ -21277,10 +21098,6 @@ qwz_core_qmi_firmware_ready(struct qwz_softc *sc)
 		    sc->sc_dev.dv_xname, ret);
 		return ret;
 	}
-#ifdef __APPLE__
-	if (!qwz_stage_park(sc, 14, "QMI handshake done, firmware in WLAN mode; next is CE pipes and DP alloc"))
-		return QWZ_EPARKED;
-#endif
 
 	ret = qwz_ce_init_pipes(sc);
 	if (ret) {
@@ -21295,19 +21112,15 @@ qwz_core_qmi_firmware_ready(struct qwz_softc *sc)
 		    sc->sc_dev.dv_xname, ret);
 		goto err_firmware_stop;
 	}
-#ifdef __APPLE__
-	if (!qwz_stage_park(sc, 15, "CE pipes and DP rings allocated; next is core start (WMI, HTC, HTT)"))
-		return QWZ_EPARKED;
-#endif
 
 	switch (sc->crypto_mode) {
-	case ATH12K_CRYPT_MODE_SW:
-		set_bit(ATH12K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags);
-		set_bit(ATH12K_FLAG_RAW_MODE, sc->sc_flags);
+	case ATH11K_CRYPT_MODE_SW:
+		set_bit(ATH11K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags);
+		set_bit(ATH11K_FLAG_RAW_MODE, sc->sc_flags);
 		break;
-	case ATH12K_CRYPT_MODE_HW:
-		clear_bit(ATH12K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags);
-		clear_bit(ATH12K_FLAG_RAW_MODE, sc->sc_flags);
+	case ATH11K_CRYPT_MODE_HW:
+		clear_bit(ATH11K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags);
+		clear_bit(ATH11K_FLAG_RAW_MODE, sc->sc_flags);
 		break;
 	default:
 		printf("%s: invalid crypto_mode: %d\n",
@@ -21316,16 +21129,12 @@ qwz_core_qmi_firmware_ready(struct qwz_softc *sc)
 		goto err_dp_free;
 	}
 
-	if (sc->frame_mode == ATH12K_HW_TXRX_RAW)
-		set_bit(ATH12K_FLAG_RAW_MODE, sc->sc_flags);
+	if (sc->frame_mode == ATH11K_HW_TXRX_RAW)
+		set_bit(ATH11K_FLAG_RAW_MODE, sc->sc_flags);
 #if 0
 	mutex_lock(&ab->core_lock);
 #endif
 	ret = qwz_core_start(sc);
-#ifdef __APPLE__
-	if (ret == QWZ_EPARKED)
-		return ret;	/* parked: no cleanup (qwz_stage_park) */
-#endif
 	if (ret) {
 		printf("%s: failed to start core: %d\n",
 		    sc->sc_dev.dv_xname, ret);
@@ -21344,10 +21153,6 @@ qwz_core_qmi_firmware_ready(struct qwz_softc *sc)
 		    sc->sc_dev.dv_xname, ret);
 		goto err_core_stop;
 	}
-#ifdef __APPLE__
-	if (!qwz_stage_park(sc, 18, "DP pdev and mac registered; next is channel init, MAC address and media init"))
-		return QWZ_EPARKED;
-#endif
 
 #if 0
 	mutex_unlock(&ab->core_lock);
@@ -21357,35 +21162,41 @@ qwz_core_qmi_firmware_ready(struct qwz_softc *sc)
 err_core_stop:
 	qwz_core_stop(sc);
 #if 0
-	ath12k_mac_destroy(ab);
+	ath11k_mac_destroy(ab);
 #endif
 err_dp_free:
-	qwz_power_down(sc);
 	qwz_dp_free(sc);
 #if 0
 	mutex_unlock(&ab->core_lock);
 #endif
 err_firmware_stop:
-	if (sc->powered)
-		qwz_qmi_firmware_stop(sc);
-	qwz_power_down(sc);
+	qwz_qmi_firmware_stop(sc);
 
 	return ret;
 }
 
 int
-qwz_qmi_fw_ready(struct qwz_softc *sc)
+qwz_qmi_fw_init_done(struct qwz_softc *sc)
 {
 	int ret = 0;
 
-	clear_bit(ATH12K_FLAG_QMI_FAIL, sc->sc_flags);
+	clear_bit(ATH11K_FLAG_QMI_FAIL, sc->sc_flags);
 
-	clear_bit(ATH12K_FLAG_CRASH_FLUSH, sc->sc_flags);
-	clear_bit(ATH12K_FLAG_RECOVERY, sc->sc_flags);
-	ret = qwz_core_qmi_firmware_ready(sc);
-	if (ret) {
-		set_bit(ATH12K_FLAG_QMI_FAIL, sc->sc_flags);
+	if (sc->qmi_cal_done == 0 && sc->hw_params.cold_boot_calib) {
+		qwz_qmi_process_coldboot_calibration(sc);
+	} else {
+		clear_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags);
+		clear_bit(ATH11K_FLAG_RECOVERY, sc->sc_flags);
+		ret = qwz_core_qmi_firmware_ready(sc);
+		if (ret) {
+			/*
+			 * This flags tells qwz_stop() that core is stopped
+			 * and ATH11K_FIRMWARE_MODE_OFF was already sent.
+			 */
+			set_bit(ATH11K_FLAG_QMI_FAIL, sc->sc_flags);
+		}
 	}
+
 	return ret;
 }
 
@@ -21394,16 +21205,8 @@ qwz_qmi_event_server_arrive(struct qwz_softc *sc)
 {
 	int ret;
 
-	sc->fw_ready = 0;
+	sc->fw_init_done = 0;
 	sc->expect_fwmem_req = 1;
-
-	ret = qwz_qmi_phy_cap_send(sc);
-	if (ret < 0) {
-		printf("%s: failed to send qmi phy cap: %d\n",
-		    sc->sc_dev.dv_xname, ret);
-		sc->expect_fwmem_req = 0;
-		return ret;
-	}
 
 	ret = qwz_qmi_fw_ind_register_send(sc);
 	if (ret < 0) {
@@ -21445,44 +21248,16 @@ qwz_qmi_event_server_arrive(struct qwz_softc *sc)
 		return ret;
 	}
 
-	while (!sc->fw_ready) {
-		ret = tsleep_nsec(&sc->fw_ready, 0, "qwzfwrdy",
+	while (!sc->fw_init_done) {
+		ret = tsleep_nsec(&sc->fw_init_done, 0, "qwzfwinit",
 		    SEC_TO_NSEC(10));
 		if (ret) {
-			printf("%s: fw ready timeout\n", sc->sc_dev.dv_xname);
+			printf("%s: fw init timeout\n", sc->sc_dev.dv_xname);
 			return -1;
 		}
 	}
 
-	return qwz_qmi_fw_ready(sc);
-}
-
-void
-qwz_power_down(struct qwz_softc *sc)
-{
-	if (!sc->powered)
-		return;
-
-	sc->ops.irq_disable(sc);
-	sc->ops.power_down(sc);
-	sc->powered = 0;
-	sc->ce_initialized = 0;
-}
-
-void
-qwz_core_init_cleanup(struct qwz_softc *sc, int core_ready)
-{
-	if (core_ready) {
-		qwz_core_deinit(sc);
-		return;
-	}
-
-	qwz_power_down(sc);
-	sc->ops.stop(sc);
-	qwz_qmi_deinit_service(sc);
-	sc->hal.num_shadow_reg_configured = 0;
-	sc->pdevs_active = 0;
-	set_bit(ATH12K_FLAG_QMI_FAIL, sc->sc_flags);
+	return qwz_qmi_fw_init_done(sc);
 }
 
 int
@@ -21492,22 +21267,13 @@ qwz_core_init(struct qwz_softc *sc)
 
 	error = qwz_qmi_init_service(sc);
 	if (error) {
-		printf("%s: failed to initialize qmi :%d\n",
-		    sc->sc_dev.dv_xname, error);
+		printf("failed to initialize qmi :%d\n", error);
 		return error;
 	}
 
-	sc->powered = 1;
 	error = sc->ops.power_up(sc);
-	if (error) {
-		printf("%s: failed to power up :%d\n",
-		    sc->sc_dev.dv_xname, error);
-		qwz_core_init_cleanup(sc, 0);
-	}
-	else if (!qwz_stage_ok(13, "powered up; next is the QMI handshake")) {
-		qwz_core_init_cleanup(sc, 0);
-		error = EIO;
-	}
+	if (error)
+		qwz_qmi_deinit_service(sc);
 
 	return error;
 }
@@ -21515,18 +21281,18 @@ qwz_core_init(struct qwz_softc *sc)
 int
 qwz_init_hw_params(struct qwz_softc *sc)
 {
-	const struct ath12k_hw_params *hw_params = NULL;
+	const struct ath11k_hw_params *hw_params = NULL;
 	int i;
 
-	for (i = 0; i < nitems(ath12k_hw_params); i++) {
-		hw_params = &ath12k_hw_params[i];
+	for (i = 0; i < nitems(ath11k_hw_params); i++) {
+		hw_params = &ath11k_hw_params[i];
 
 		if (hw_params->hw_rev == sc->sc_hw_rev)
 			break;
 	}
 
-	if (i == nitems(ath12k_hw_params)) {
-		printf("%s: unsupported hardware version: 0x%x\n",
+	if (i == nitems(ath11k_hw_params)) {
+		printf("%s: Unsupported hardware version: 0x%x\n",
 		    sc->sc_dev.dv_xname, sc->sc_hw_rev);
 		return EINVAL;
 	}
@@ -21538,246 +21304,223 @@ qwz_init_hw_params(struct qwz_softc *sc)
 	return 0;
 }
 
-static const struct hal_srng_config hw_srng_config_templ[] = {
+static const struct hal_srng_config hw_srng_config_templ[QWZ_NUM_SRNG_CFG] = {
 	/* TODO: max_rings can populated by querying HW capabilities */
-	[HAL_REO_DST] = {
+	{ /* REO_DST */
 		.start_ring_id = HAL_SRNG_RING_ID_REO2SW1,
-		.max_rings = 8,
+		.max_rings = 4,
 		.entry_size = sizeof(struct hal_reo_dest_ring) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_UMAC,
+		.lmac_ring = false,
 		.ring_dir = HAL_SRNG_DIR_DST,
 		.max_size = HAL_REO_REO2SW1_RING_BASE_MSB_RING_SIZE,
 	},
-	[HAL_REO_EXCEPTION] = {
-		/* Designating REO2SW0 ring as exception ring.
+
+	{ /* REO_EXCEPTION */
+		/* Designating REO2TCL ring as exception ring. This ring is
+		 * similar to other REO2SW rings though it is named as REO2TCL.
 		 * Any of theREO2SW rings can be used as exception ring.
 		 */
-		.start_ring_id = HAL_SRNG_RING_ID_REO2SW0,
+		.start_ring_id = HAL_SRNG_RING_ID_REO2TCL,
 		.max_rings = 1,
 		.entry_size = sizeof(struct hal_reo_dest_ring) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_UMAC,
+		.lmac_ring = false,
 		.ring_dir = HAL_SRNG_DIR_DST,
-		.max_size = HAL_REO_REO2SW0_RING_BASE_MSB_RING_SIZE,
+		.max_size = HAL_REO_REO2TCL_RING_BASE_MSB_RING_SIZE,
 	},
-	[HAL_REO_REINJECT] = {
+	{ /* REO_REINJECT */
 		.start_ring_id = HAL_SRNG_RING_ID_SW2REO,
-		.max_rings = 4,
+		.max_rings = 1,
 		.entry_size = sizeof(struct hal_reo_entrance_ring) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_UMAC,
+		.lmac_ring = false,
 		.ring_dir = HAL_SRNG_DIR_SRC,
 		.max_size = HAL_REO_SW2REO_RING_BASE_MSB_RING_SIZE,
 	},
-	[HAL_REO_CMD] = {
+	{ /* REO_CMD */
 		.start_ring_id = HAL_SRNG_RING_ID_REO_CMD,
 		.max_rings = 1,
-		.entry_size = (sizeof(struct hal_tlv_64_hdr) +
-		    sizeof(struct hal_reo_get_queue_stats)) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_UMAC,
+		.entry_size = (sizeof(struct hal_tlv_hdr) +
+			sizeof(struct hal_reo_get_queue_stats)) >> 2,
+		.lmac_ring = false,
 		.ring_dir = HAL_SRNG_DIR_SRC,
 		.max_size = HAL_REO_CMD_RING_BASE_MSB_RING_SIZE,
 	},
-	[HAL_REO_STATUS] = {
+	{ /* REO_STATUS */
 		.start_ring_id = HAL_SRNG_RING_ID_REO_STATUS,
 		.max_rings = 1,
-		.entry_size = (sizeof(struct hal_tlv_64_hdr) +
-		    sizeof(struct hal_reo_get_queue_stats_status)) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_UMAC,
+		.entry_size = (sizeof(struct hal_tlv_hdr) +
+			sizeof(struct hal_reo_get_queue_stats_status)) >> 2,
+		.lmac_ring = false,
 		.ring_dir = HAL_SRNG_DIR_DST,
 		.max_size = HAL_REO_STATUS_RING_BASE_MSB_RING_SIZE,
 	},
-	[HAL_TCL_DATA] = {
+	{ /* TCL_DATA */
 		.start_ring_id = HAL_SRNG_RING_ID_SW2TCL1,
-		.max_rings = 6,
-		.entry_size = sizeof(struct hal_tcl_data_cmd) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_UMAC,
+		.max_rings = 3,
+		.entry_size = (sizeof(struct hal_tlv_hdr) +
+			     sizeof(struct hal_tcl_data_cmd)) >> 2,
+		.lmac_ring = false,
 		.ring_dir = HAL_SRNG_DIR_SRC,
 		.max_size = HAL_SW2TCL1_RING_BASE_MSB_RING_SIZE,
 	},
-	[HAL_TCL_CMD] = {
+	{ /* TCL_CMD */
 		.start_ring_id = HAL_SRNG_RING_ID_SW2TCL_CMD,
 		.max_rings = 1,
-		.entry_size = sizeof(struct hal_tcl_gse_cmd) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_UMAC,
+		.entry_size = (sizeof(struct hal_tlv_hdr) +
+			     sizeof(struct hal_tcl_gse_cmd)) >> 2,
+		.lmac_ring =  false,
 		.ring_dir = HAL_SRNG_DIR_SRC,
 		.max_size = HAL_SW2TCL1_CMD_RING_BASE_MSB_RING_SIZE,
 	},
-	[HAL_TCL_STATUS] = {
+	{ /* TCL_STATUS */
 		.start_ring_id = HAL_SRNG_RING_ID_TCL_STATUS,
 		.max_rings = 1,
 		.entry_size = (sizeof(struct hal_tlv_hdr) +
-		    sizeof(struct hal_tcl_status_ring)) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_UMAC,
+			     sizeof(struct hal_tcl_status_ring)) >> 2,
+		.lmac_ring = false,
 		.ring_dir = HAL_SRNG_DIR_DST,
 		.max_size = HAL_TCL_STATUS_RING_BASE_MSB_RING_SIZE,
 	},
-	[HAL_CE_SRC] = {
+	{ /* CE_SRC */
 		.start_ring_id = HAL_SRNG_RING_ID_CE0_SRC,
-		.max_rings = 16,
+		.max_rings = 12,
 		.entry_size = sizeof(struct hal_ce_srng_src_desc) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_UMAC,
+		.lmac_ring = false,
 		.ring_dir = HAL_SRNG_DIR_SRC,
 		.max_size = HAL_CE_SRC_RING_BASE_MSB_RING_SIZE,
 	},
-	[HAL_CE_DST] = {
+	{ /* CE_DST */
 		.start_ring_id = HAL_SRNG_RING_ID_CE0_DST,
-		.max_rings = 16,
+		.max_rings = 12,
 		.entry_size = sizeof(struct hal_ce_srng_dest_desc) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_UMAC,
+		.lmac_ring = false,
 		.ring_dir = HAL_SRNG_DIR_SRC,
 		.max_size = HAL_CE_DST_RING_BASE_MSB_RING_SIZE,
 	},
-	[HAL_CE_DST_STATUS] = {
+	{ /* CE_DST_STATUS */
 		.start_ring_id = HAL_SRNG_RING_ID_CE0_DST_STATUS,
-		.max_rings = 16,
+		.max_rings = 12,
 		.entry_size = sizeof(struct hal_ce_srng_dst_status_desc) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_UMAC,
+		.lmac_ring = false,
 		.ring_dir = HAL_SRNG_DIR_DST,
 		.max_size = HAL_CE_DST_STATUS_RING_BASE_MSB_RING_SIZE,
 	},
-	[HAL_WBM_IDLE_LINK] = {
+	{ /* WBM_IDLE_LINK */
 		.start_ring_id = HAL_SRNG_RING_ID_WBM_IDLE_LINK,
 		.max_rings = 1,
 		.entry_size = sizeof(struct hal_wbm_link_desc) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_UMAC,
+		.lmac_ring = false,
 		.ring_dir = HAL_SRNG_DIR_SRC,
 		.max_size = HAL_WBM_IDLE_LINK_RING_BASE_MSB_RING_SIZE,
 	},
-	[HAL_SW2WBM_RELEASE] = {
-		.start_ring_id = HAL_SRNG_RING_ID_WBM_SW0_RELEASE,
-		.max_rings = 2,
+	{ /* SW2WBM_RELEASE */
+		.start_ring_id = HAL_SRNG_RING_ID_WBM_SW_RELEASE,
+		.max_rings = 1,
 		.entry_size = sizeof(struct hal_wbm_release_ring) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_UMAC,
+		.lmac_ring = false,
 		.ring_dir = HAL_SRNG_DIR_SRC,
 		.max_size = HAL_SW2WBM_RELEASE_RING_BASE_MSB_RING_SIZE,
 	},
-	[HAL_WBM2SW_RELEASE] = {
+	{ /* WBM2SW_RELEASE */
 		.start_ring_id = HAL_SRNG_RING_ID_WBM2SW0_RELEASE,
-		.max_rings = 8,
+		.max_rings = 5,
 		.entry_size = sizeof(struct hal_wbm_release_ring) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_UMAC,
+		.lmac_ring = false,
 		.ring_dir = HAL_SRNG_DIR_DST,
 		.max_size = HAL_WBM2SW_RELEASE_RING_BASE_MSB_RING_SIZE,
 	},
-	[HAL_RXDMA_BUF] = {
-		.start_ring_id = HAL_SRNG_SW2RXDMA_BUF0,
+	{ /* RXDMA_BUF */
+		.start_ring_id = HAL_SRNG_RING_ID_WMAC1_SW2RXDMA0_BUF,
+		.max_rings = 2,
+		.entry_size = sizeof(struct hal_wbm_buffer_ring) >> 2,
+		.lmac_ring = true,
+		.ring_dir = HAL_SRNG_DIR_SRC,
+		.max_size = HAL_RXDMA_RING_MAX_SIZE,
+	},
+	{ /* RXDMA_DST */
+		.start_ring_id = HAL_SRNG_RING_ID_WMAC1_RXDMA2SW0,
+		.max_rings = 1,
+		.entry_size = sizeof(struct hal_reo_entrance_ring) >> 2,
+		.lmac_ring = true,
+		.ring_dir = HAL_SRNG_DIR_DST,
+		.max_size = HAL_RXDMA_RING_MAX_SIZE,
+	},
+	{ /* RXDMA_MONITOR_BUF */
+		.start_ring_id = HAL_SRNG_RING_ID_WMAC1_SW2RXDMA2_BUF,
 		.max_rings = 1,
 		.entry_size = sizeof(struct hal_wbm_buffer_ring) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_DMAC,
+		.lmac_ring = true,
 		.ring_dir = HAL_SRNG_DIR_SRC,
-		.max_size = HAL_RXDMA_RING_MAX_SIZE_BE,
+		.max_size = HAL_RXDMA_RING_MAX_SIZE,
 	},
-	[HAL_RXDMA_DST] = {
-		.start_ring_id = HAL_SRNG_RING_ID_WMAC1_RXDMA2SW0,
-		.max_rings = 0,
-		.entry_size = 0,
-		.mac_type = ATH12K_HAL_SRNG_PMAC,
-		.ring_dir = HAL_SRNG_DIR_DST,
-		.max_size = HAL_RXDMA_RING_MAX_SIZE_BE,
-	},
-	[HAL_RXDMA_MONITOR_BUF] = {
-		.start_ring_id = HAL_SRNG_SW2RXMON_BUF0,
+	{ /* RXDMA_MONITOR_STATUS */
+		.start_ring_id = HAL_SRNG_RING_ID_WMAC1_SW2RXDMA1_STATBUF,
 		.max_rings = 1,
-		.entry_size = sizeof(struct hal_mon_buf_ring) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_PMAC,
+		.entry_size = sizeof(struct hal_wbm_buffer_ring) >> 2,
+		.lmac_ring = true,
 		.ring_dir = HAL_SRNG_DIR_SRC,
-		.max_size = HAL_RXDMA_RING_MAX_SIZE_BE,
+		.max_size = HAL_RXDMA_RING_MAX_SIZE,
 	},
-	[HAL_RXDMA_MONITOR_STATUS] = { 0, },
-	[HAL_RXDMA_MONITOR_DESC] = { 0, },
-	[HAL_RXDMA_DIR_BUF] = {
+	{ /* RXDMA_MONITOR_DST */
+		.start_ring_id = HAL_SRNG_RING_ID_WMAC1_RXDMA2SW1,
+		.max_rings = 1,
+		.entry_size = sizeof(struct hal_reo_entrance_ring) >> 2,
+		.lmac_ring = true,
+		.ring_dir = HAL_SRNG_DIR_DST,
+		.max_size = HAL_RXDMA_RING_MAX_SIZE,
+	},
+	{ /* RXDMA_MONITOR_DESC */
+		.start_ring_id = HAL_SRNG_RING_ID_WMAC1_SW2RXDMA1_DESC,
+		.max_rings = 1,
+		.entry_size = sizeof(struct hal_wbm_buffer_ring) >> 2,
+		.lmac_ring = true,
+		.ring_dir = HAL_SRNG_DIR_SRC,
+		.max_size = HAL_RXDMA_RING_MAX_SIZE,
+	},
+	{ /* RXDMA DIR BUF */
 		.start_ring_id = HAL_SRNG_RING_ID_RXDMA_DIR_BUF,
-		.max_rings = 2,
+		.max_rings = 1,
 		.entry_size = 8 >> 2, /* TODO: Define the struct */
-		.mac_type = ATH12K_HAL_SRNG_PMAC,
+		.lmac_ring = true,
 		.ring_dir = HAL_SRNG_DIR_SRC,
-		.max_size = HAL_RXDMA_RING_MAX_SIZE_BE,
+		.max_size = HAL_RXDMA_RING_MAX_SIZE,
 	},
-	[HAL_PPE2TCL] = {
-		.start_ring_id = HAL_SRNG_RING_ID_PPE2TCL1,
-		.max_rings = 1,
-		.entry_size = sizeof(struct hal_tcl_entrance_from_ppe_ring) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_PMAC,
-		.ring_dir = HAL_SRNG_DIR_SRC,
-		.max_size = HAL_SW2TCL1_RING_BASE_MSB_RING_SIZE,
-	},
-	[HAL_PPE_RELEASE] = {
-		.start_ring_id = HAL_SRNG_RING_ID_WBM_PPE_RELEASE,
-		.max_rings = 1,
-		.entry_size = sizeof(struct hal_wbm_release_ring) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_PMAC,
-		.ring_dir = HAL_SRNG_DIR_SRC,
-		.max_size = HAL_WBM2PPE_RELEASE_RING_BASE_MSB_RING_SIZE,
-	},
-	[HAL_TX_MONITOR_BUF] = {
-		.start_ring_id = HAL_SRNG_SW2TXMON_BUF0,
-		.max_rings = 1,
-		.entry_size = sizeof(struct hal_mon_buf_ring) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_PMAC,
-		.ring_dir = HAL_SRNG_DIR_SRC,
-		.max_size = HAL_RXDMA_RING_MAX_SIZE_BE,
-	},
-	[HAL_RXDMA_MONITOR_DST] = {
-		.start_ring_id = HAL_SRNG_RING_ID_WMAC1_SW2RXMON_BUF0,
-		.max_rings = 1,
-		.entry_size = sizeof(struct hal_mon_dest_desc) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_PMAC,
-		.ring_dir = HAL_SRNG_DIR_DST,
-		.max_size = HAL_RXDMA_RING_MAX_SIZE_BE,
-	},
-	[HAL_TX_MONITOR_DST] = {
-		.start_ring_id = HAL_SRNG_RING_ID_WMAC1_TXMON2SW0_BUF0,
-		.max_rings = 1,
-		.entry_size = sizeof(struct hal_mon_dest_desc) >> 2,
-		.mac_type = ATH12K_HAL_SRNG_PMAC,
-		.ring_dir = HAL_SRNG_DIR_DST,
-		.max_size = HAL_RXDMA_RING_MAX_SIZE_BE,
-	}
 };
 
 int
-qwz_hal_srng_create_config_wcn7850(struct qwz_softc *sc)
+qwz_hal_srng_create_config(struct qwz_softc *sc)
 {
-	struct ath12k_hal *hal = &sc->hal;
+	struct ath11k_hal *hal = &sc->hal;
 	struct hal_srng_config *s;
 
-	if (hal->srng_config == NULL) {
-		hal->srng_config = malloc(sizeof(hw_srng_config_templ),
-		    M_DEVBUF, M_NOWAIT | M_ZERO);
-		if (hal->srng_config == NULL)
-			return ENOMEM;
-	}
-
 	memcpy(hal->srng_config, hw_srng_config_templ,
-	    sizeof(hw_srng_config_templ));
+	    sizeof(hal->srng_config));
 
 	s = &hal->srng_config[HAL_REO_DST];
 	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO1_RING_BASE_LSB(sc);
-	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO1_RING_HP;
+	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO1_RING_HP(sc);
 	s->reg_size[0] = HAL_REO2_RING_BASE_LSB(sc) - HAL_REO1_RING_BASE_LSB(sc);
-	s->reg_size[1] = HAL_REO2_RING_HP - HAL_REO1_RING_HP;
+	s->reg_size[1] = HAL_REO2_RING_HP(sc) - HAL_REO1_RING_HP(sc);
 
 	s = &hal->srng_config[HAL_REO_EXCEPTION];
-	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO_SW0_RING_BASE_LSB(sc);
-	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO_SW0_RING_HP;
+	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO_TCL_RING_BASE_LSB(sc);
+	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO_TCL_RING_HP(sc);
 
 	s = &hal->srng_config[HAL_REO_REINJECT];
-	s->max_rings = 1;
 	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_SW2REO_RING_BASE_LSB(sc);
-	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_SW2REO_RING_HP;
+	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_SW2REO_RING_HP(sc);
 
 	s = &hal->srng_config[HAL_REO_CMD];
 	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO_CMD_RING_BASE_LSB(sc);
-	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO_CMD_HP;
+	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO_CMD_HP(sc);
 
 	s = &hal->srng_config[HAL_REO_STATUS];
 	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO_STATUS_RING_BASE_LSB(sc);
-	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO_STATUS_HP;
+	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_REO_REG + HAL_REO_STATUS_HP(sc);
 
 	s = &hal->srng_config[HAL_TCL_DATA];
-	s->max_rings = 5;
-	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_TCL_REG + HAL_TCL1_RING_BASE_LSB;
+	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_TCL_REG + HAL_TCL1_RING_BASE_LSB(sc);
 	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_TCL_REG + HAL_TCL1_RING_HP;
-	s->reg_size[0] = HAL_TCL2_RING_BASE_LSB - HAL_TCL1_RING_BASE_LSB;
+	s->reg_size[0] = HAL_TCL2_RING_BASE_LSB(sc) - HAL_TCL1_RING_BASE_LSB(sc);
 	s->reg_size[1] = HAL_TCL2_RING_HP - HAL_TCL1_RING_HP;
 
 	s = &hal->srng_config[HAL_TCL_CMD];
@@ -21789,42 +21532,42 @@ qwz_hal_srng_create_config_wcn7850(struct qwz_softc *sc)
 	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_TCL_REG + HAL_TCL_STATUS_RING_HP;
 
 	s = &hal->srng_config[HAL_CE_SRC];
-	s->max_rings = 12;
-	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_CE0_SRC_REG + HAL_CE_DST_RING_BASE_LSB;
-	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_CE0_SRC_REG + HAL_CE_DST_RING_HP;
-	s->reg_size[0] = HAL_SEQ_WCSS_UMAC_CE1_SRC_REG -
-		HAL_SEQ_WCSS_UMAC_CE0_SRC_REG;
-	s->reg_size[1] = HAL_SEQ_WCSS_UMAC_CE1_SRC_REG -
-		HAL_SEQ_WCSS_UMAC_CE0_SRC_REG;
+	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_CE0_SRC_REG(sc) + HAL_CE_DST_RING_BASE_LSB +
+		ATH11K_CE_OFFSET(sc);
+	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_CE0_SRC_REG(sc) + HAL_CE_DST_RING_HP +
+		ATH11K_CE_OFFSET(sc);
+	s->reg_size[0] = HAL_SEQ_WCSS_UMAC_CE1_SRC_REG(sc) -
+		HAL_SEQ_WCSS_UMAC_CE0_SRC_REG(sc);
+	s->reg_size[1] = HAL_SEQ_WCSS_UMAC_CE1_SRC_REG(sc) -
+		HAL_SEQ_WCSS_UMAC_CE0_SRC_REG(sc);
 
 	s = &hal->srng_config[HAL_CE_DST];
-	s->max_rings = 12;
-	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_CE0_DST_REG + HAL_CE_DST_RING_BASE_LSB;
-	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_CE0_DST_REG + HAL_CE_DST_RING_HP;
-	s->reg_size[0] = HAL_SEQ_WCSS_UMAC_CE1_DST_REG -
-		HAL_SEQ_WCSS_UMAC_CE0_DST_REG;
-	s->reg_size[1] = HAL_SEQ_WCSS_UMAC_CE1_DST_REG -
-		HAL_SEQ_WCSS_UMAC_CE0_DST_REG;
+	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_CE0_DST_REG(sc) + HAL_CE_DST_RING_BASE_LSB +
+		ATH11K_CE_OFFSET(sc);
+	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_CE0_DST_REG(sc) + HAL_CE_DST_RING_HP +
+		ATH11K_CE_OFFSET(sc);
+	s->reg_size[0] = HAL_SEQ_WCSS_UMAC_CE1_DST_REG(sc) -
+		HAL_SEQ_WCSS_UMAC_CE0_DST_REG(sc);
+	s->reg_size[1] = HAL_SEQ_WCSS_UMAC_CE1_DST_REG(sc) -
+		HAL_SEQ_WCSS_UMAC_CE0_DST_REG(sc);
 
 	s = &hal->srng_config[HAL_CE_DST_STATUS];
-	s->max_rings = 12;
-	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_CE0_DST_REG +
-		HAL_CE_DST_STATUS_RING_BASE_LSB;
-	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_CE0_DST_REG + HAL_CE_DST_STATUS_RING_HP;
-	s->reg_size[0] = HAL_SEQ_WCSS_UMAC_CE1_DST_REG -
-		HAL_SEQ_WCSS_UMAC_CE0_DST_REG;
-	s->reg_size[1] = HAL_SEQ_WCSS_UMAC_CE1_DST_REG -
-		HAL_SEQ_WCSS_UMAC_CE0_DST_REG;
+	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_CE0_DST_REG(sc) +
+		HAL_CE_DST_STATUS_RING_BASE_LSB + ATH11K_CE_OFFSET(sc);
+	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_CE0_DST_REG(sc) + HAL_CE_DST_STATUS_RING_HP +
+		ATH11K_CE_OFFSET(sc);
+	s->reg_size[0] = HAL_SEQ_WCSS_UMAC_CE1_DST_REG(sc) -
+		HAL_SEQ_WCSS_UMAC_CE0_DST_REG(sc);
+	s->reg_size[1] = HAL_SEQ_WCSS_UMAC_CE1_DST_REG(sc) -
+		HAL_SEQ_WCSS_UMAC_CE0_DST_REG(sc);
 
 	s = &hal->srng_config[HAL_WBM_IDLE_LINK];
 	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_IDLE_LINK_RING_BASE_LSB(sc);
 	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_IDLE_LINK_RING_HP;
 
 	s = &hal->srng_config[HAL_SW2WBM_RELEASE];
-	s->max_rings = 1;
-	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_WBM_REG +
-		HAL_WBM_SW_RELEASE_RING_BASE_LSB(sc);
-	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_SW_RELEASE_RING_HP;
+	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_RELEASE_RING_BASE_LSB(sc);
+	s->reg_start[1] = HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM_RELEASE_RING_HP;
 
 	s = &hal->srng_config[HAL_WBM2SW_RELEASE];
 	s->reg_start[0] = HAL_SEQ_WCSS_UMAC_WBM_REG + HAL_WBM0_RELEASE_RING_BASE_LSB(sc);
@@ -21832,33 +21575,6 @@ qwz_hal_srng_create_config_wcn7850(struct qwz_softc *sc)
 	s->reg_size[0] = HAL_WBM1_RELEASE_RING_BASE_LSB(sc) -
 		HAL_WBM0_RELEASE_RING_BASE_LSB(sc);
 	s->reg_size[1] = HAL_WBM1_RELEASE_RING_HP - HAL_WBM0_RELEASE_RING_HP;
-
-	s = &hal->srng_config[HAL_RXDMA_BUF];
-	s->max_rings = 2;
-	s->mac_type = ATH12K_HAL_SRNG_PMAC;
-
-	s = &hal->srng_config[HAL_RXDMA_DST];
-	s->max_rings = 1;
-	s->entry_size = sizeof(struct hal_reo_entrance_ring) >> 2;
-
-	/* below rings are not used */
-	s = &hal->srng_config[HAL_RXDMA_DIR_BUF];
-	s->max_rings = 0;
-
-	s = &hal->srng_config[HAL_PPE2TCL];
-	s->max_rings = 0;
-
-	s = &hal->srng_config[HAL_PPE_RELEASE];
-	s->max_rings = 0;
-
-	s = &hal->srng_config[HAL_TX_MONITOR_BUF];
-	s->max_rings = 0;
-
-	s = &hal->srng_config[HAL_TX_MONITOR_DST];
-	s->max_rings = 0;
-
-	s = &hal->srng_config[HAL_PPE2TCL];
-	s->max_rings = 0;
 
 	return 0;
 }
@@ -21876,8 +21592,8 @@ qwz_hal_srng_get_ring_id(struct qwz_softc *sc,
 	}
 
 	ring_id = srng_config->start_ring_id + ring_num;
-	if (srng_config->mac_type == ATH12K_HAL_SRNG_PMAC)
-		ring_id += mac_id * HAL_SRNG_RINGS_PER_PMAC;
+	if (srng_config->lmac_ring)
+		ring_id += mac_id * HAL_SRNG_RINGS_PER_LMAC;
 
 	if (ring_id >= HAL_SRNG_RING_ID_MAX) {
 		printf("%s: invalid ring ID :%d\n", __func__, ring_id);
@@ -21892,7 +21608,7 @@ qwz_hal_srng_update_hp_tp_addr(struct qwz_softc *sc, int shadow_cfg_idx,
     enum hal_ring_type ring_type, int ring_num)
 {
 	struct hal_srng *srng;
-	struct ath12k_hal *hal = &sc->hal;
+	struct ath11k_hal *hal = &sc->hal;
 	int ring_id;
 	struct hal_srng_config *srng_config = &hal->srng_config[ring_type];
 
@@ -21904,11 +21620,11 @@ qwz_hal_srng_update_hp_tp_addr(struct qwz_softc *sc, int shadow_cfg_idx,
 
 	if (srng_config->ring_dir == HAL_SRNG_DIR_DST)
 		srng->u.dst_ring.tp_addr = (uint32_t *)(
-		    HAL_SHADOW_REG(shadow_cfg_idx) +
+		    HAL_SHADOW_REG(sc, shadow_cfg_idx) +
 		    (unsigned long)sc->mem);
 	else
 		srng->u.src_ring.hp_addr = (uint32_t *)(
-		    HAL_SHADOW_REG(shadow_cfg_idx) +
+		    HAL_SHADOW_REG(sc, shadow_cfg_idx) +
 		    (unsigned long)sc->mem);
 }
 
@@ -21928,7 +21644,7 @@ int
 qwz_hal_srng_update_shadow_config(struct qwz_softc *sc,
     enum hal_ring_type ring_type, int ring_num)
 {
-	struct ath12k_hal *hal = &sc->hal;
+	struct ath11k_hal *hal = &sc->hal;
 	struct hal_srng_config *srng_config = &hal->srng_config[ring_type];
 	int shadow_cfg_idx = hal->num_shadow_reg_configured;
 	uint32_t target_reg;
@@ -21953,7 +21669,7 @@ qwz_hal_srng_update_shadow_config(struct qwz_softc *sc,
 
 	DPRINTF("%s: target_reg %x, shadow reg 0x%x shadow_idx 0x%x, "
 	    "ring_type %d, ring num %d\n", __func__, target_reg,
-	     HAL_SHADOW_REG(shadow_cfg_idx), shadow_cfg_idx,
+	     HAL_SHADOW_REG(sc, shadow_cfg_idx), shadow_cfg_idx,
 	     ring_type, ring_num);
 
 	return 0;
@@ -21962,7 +21678,7 @@ qwz_hal_srng_update_shadow_config(struct qwz_softc *sc,
 void
 qwz_hal_srng_shadow_config(struct qwz_softc *sc)
 {
-	struct ath12k_hal *hal = &sc->hal;
+	struct ath11k_hal *hal = &sc->hal;
 	int ring_type, ring_num;
 	struct hal_srng_config *cfg;
 
@@ -21975,12 +21691,11 @@ qwz_hal_srng_shadow_config(struct qwz_softc *sc)
 			ring_type == HAL_CE_DST_STATUS)
 			continue;
 
-		if (cfg->mac_type == ATH12K_HAL_SRNG_DMAC ||
-		    cfg->mac_type == ATH12K_HAL_SRNG_PMAC)
+		if (cfg->lmac_ring)
 			continue;
 
 		for (ring_num = 0; ring_num < cfg->max_rings; ring_num++) {
-			qwz_hal_srng_update_shadow_config(sc, (enum hal_ring_type)ring_type,
+			qwz_hal_srng_update_shadow_config(sc, ring_type,
 			    ring_num);
 		}
 	}
@@ -21990,7 +21705,7 @@ void
 qwz_hal_srng_get_shadow_config(struct qwz_softc *sc, uint32_t **cfg,
     uint32_t *len)
 {
-	struct ath12k_hal *hal = &sc->hal;
+	struct ath11k_hal *hal = &sc->hal;
 
 	*len = hal->num_shadow_reg_configured;
 	*cfg = hal->shadow_reg_addr;
@@ -21999,7 +21714,7 @@ qwz_hal_srng_get_shadow_config(struct qwz_softc *sc, uint32_t **cfg,
 int
 qwz_hal_alloc_cont_rdp(struct qwz_softc *sc)
 {
-	struct ath12k_hal *hal = &sc->hal;
+	struct ath11k_hal *hal = &sc->hal;
 	size_t size = sizeof(uint32_t) * HAL_SRNG_RING_ID_MAX;
 
 	if (hal->rdpmem == NULL) {
@@ -22013,7 +21728,7 @@ qwz_hal_alloc_cont_rdp(struct qwz_softc *sc)
 	} else
 		memset(QWZ_DMA_KVA(hal->rdpmem), 0, size);
 
-	hal->rdp.vaddr = (uint32_t *)(QWZ_DMA_KVA(hal->rdpmem));
+	hal->rdp.vaddr = QWZ_DMA_KVA(hal->rdpmem);
 	hal->rdp.paddr = QWZ_DMA_DVA(hal->rdpmem);
 	return 0;
 }
@@ -22021,7 +21736,7 @@ qwz_hal_alloc_cont_rdp(struct qwz_softc *sc)
 void
 qwz_hal_free_cont_rdp(struct qwz_softc *sc)
 {
-	struct ath12k_hal *hal = &sc->hal;
+	struct ath11k_hal *hal = &sc->hal;
 
 	if (hal->rdpmem == NULL)
 		return;
@@ -22035,9 +21750,8 @@ qwz_hal_free_cont_rdp(struct qwz_softc *sc)
 int
 qwz_hal_alloc_cont_wrp(struct qwz_softc *sc)
 {
-	struct ath12k_hal *hal = &sc->hal;
-	size_t size = sizeof(uint32_t) *
-	    (HAL_SRNG_NUM_PMAC_RINGS + HAL_SRNG_NUM_DMAC_RINGS);
+	struct ath11k_hal *hal = &sc->hal;
+	size_t size = sizeof(uint32_t) * HAL_SRNG_NUM_LMAC_RINGS;
 
 	if (hal->wrpmem == NULL) {
 		hal->wrpmem = qwz_dmamem_alloc(sc->sc_dmat, size, PAGE_SIZE);
@@ -22050,7 +21764,7 @@ qwz_hal_alloc_cont_wrp(struct qwz_softc *sc)
 	} else
 		memset(QWZ_DMA_KVA(hal->wrpmem), 0, size);
 
-	hal->wrp.vaddr = (uint32_t *)(QWZ_DMA_KVA(hal->wrpmem));
+	hal->wrp.vaddr = QWZ_DMA_KVA(hal->wrpmem);
 	hal->wrp.paddr = QWZ_DMA_DVA(hal->wrpmem);
 	return 0;
 }
@@ -22058,7 +21772,7 @@ qwz_hal_alloc_cont_wrp(struct qwz_softc *sc)
 void
 qwz_hal_free_cont_wrp(struct qwz_softc *sc)
 {
-	struct ath12k_hal *hal = &sc->hal;
+	struct ath11k_hal *hal = &sc->hal;
 
 	if (hal->wrpmem == NULL)
 		return;
@@ -22072,12 +21786,9 @@ qwz_hal_free_cont_wrp(struct qwz_softc *sc)
 int
 qwz_hal_srng_init(struct qwz_softc *sc)
 {
-	struct ath12k_hal *hal = &sc->hal;
 	int ret;
-	int new_config = hal->srng_config == NULL;
-	int new_rdp = hal->rdpmem == NULL;
 
-	ret = sc->hw_params.hal_ops->create_srng_config(sc);
+	ret = qwz_hal_srng_create_config(sc);
 	if (ret)
 		goto err_hal;
 
@@ -22095,21 +21806,16 @@ qwz_hal_srng_init(struct qwz_softc *sc)
 
 	return 0;
 err_free_cont_rdp:
-	if (new_rdp)
-		qwz_hal_free_cont_rdp(sc);
+	qwz_hal_free_cont_rdp(sc);
 
 err_hal:
-	if (new_config && hal->srng_config) {
-		free(hal->srng_config, M_DEVBUF, 0);
-		hal->srng_config = NULL;
-	}
 	return ret;
 }
 
 void
 qwz_hal_srng_dst_hw_init(struct qwz_softc *sc, struct hal_srng *srng)
 {
-	struct ath12k_hal *hal = &sc->hal;
+	struct ath11k_hal *hal = &sc->hal;
 	uint32_t val;
 	uint64_t hp_addr;
 	uint32_t reg_base;
@@ -22165,7 +21871,7 @@ qwz_hal_srng_dst_hw_init(struct qwz_softc *sc, struct hal_srng *srng)
 	/* Initialize head and tail pointers to indicate ring is empty */
 	reg_base = srng->hwreg_base[HAL_SRNG_REG_GRP_R2];
 	sc->ops.write32(sc, reg_base, 0);
-	sc->ops.write32(sc, reg_base + HAL_REO1_RING_TP_OFFSET, 0);
+	sc->ops.write32(sc, reg_base + HAL_REO1_RING_TP_OFFSET(sc), 0);
 	*srng->u.dst_ring.hp_addr = 0;
 
 	reg_base = srng->hwreg_base[HAL_SRNG_REG_GRP_R0];
@@ -22184,7 +21890,7 @@ qwz_hal_srng_dst_hw_init(struct qwz_softc *sc, struct hal_srng *srng)
 void
 qwz_hal_srng_src_hw_init(struct qwz_softc *sc, struct hal_srng *srng)
 {
-	struct ath12k_hal *hal = &sc->hal;
+	struct ath11k_hal *hal = &sc->hal;
 	uint32_t val;
 	uint64_t tp_addr;
 	uint32_t reg_base;
@@ -22214,10 +21920,21 @@ qwz_hal_srng_src_hw_init(struct qwz_softc *sc, struct hal_srng *srng)
 	    ((uint64_t)srng->ring_base_paddr >> HAL_ADDR_MSB_REG_SHIFT)) |
 	    FIELD_PREP(HAL_TCL1_RING_BASE_MSB_RING_SIZE,
 	    (srng->entry_size * srng->num_entries));
-	sc->ops.write32(sc, reg_base + HAL_TCL1_RING_BASE_MSB_OFFSET, val);
+	sc->ops.write32(sc, reg_base + HAL_TCL1_RING_BASE_MSB_OFFSET(sc), val);
 
 	val = FIELD_PREP(HAL_REO1_RING_ID_ENTRY_SIZE, srng->entry_size);
 	sc->ops.write32(sc, reg_base + HAL_TCL1_RING_ID_OFFSET(sc), val);
+
+	if (srng->ring_id == HAL_SRNG_RING_ID_WBM_IDLE_LINK) {
+		sc->ops.write32(sc, reg_base, (uint32_t)srng->ring_base_paddr);
+		val = FIELD_PREP(HAL_TCL1_RING_BASE_MSB_RING_BASE_ADDR_MSB,
+		    ((uint64_t)srng->ring_base_paddr >>
+		    HAL_ADDR_MSB_REG_SHIFT)) |
+		    FIELD_PREP(HAL_TCL1_RING_BASE_MSB_RING_SIZE,
+		    (srng->entry_size * srng->num_entries));
+		sc->ops.write32(sc,
+		    reg_base + HAL_TCL1_RING_BASE_MSB_OFFSET(sc), val);
+	}
 
 	/* interrupt setup */
 	/* NOTE: IPQ8074 v2 requires the interrupt timer threshold in the
@@ -22271,9 +21988,6 @@ qwz_hal_srng_src_hw_init(struct qwz_softc *sc, struct hal_srng *srng)
 	val |= HAL_TCL1_RING_MISC_MSI_LOOPCNT_DISABLE;
 
 	val |= HAL_TCL1_RING_MISC_SRNG_ENABLE;
-
-	if (srng->ring_id == HAL_SRNG_RING_ID_WBM_IDLE_LINK)
-		val |= HAL_TCL1_RING_MISC_MSI_RING_ID_DISABLE;
 
 	sc->ops.write32(sc, reg_base + HAL_TCL1_RING_MISC_OFFSET(sc), val);
 }
@@ -22341,7 +22055,7 @@ qwz_hal_ce_dst_status_get_length(void *buf)
 	uint32_t len;
 
 	len = FIELD_GET(HAL_CE_DST_STATUS_DESC_FLAGS_LEN, desc->flags);
-	desc->flags &= ~htole32(HAL_CE_DST_STATUS_DESC_FLAGS_LEN);
+	desc->flags &= ~HAL_CE_DST_STATUS_DESC_FLAGS_LEN;
 
 	return len;
 }
@@ -22351,7 +22065,7 @@ int
 qwz_hal_srng_setup(struct qwz_softc *sc, enum hal_ring_type type,
     int ring_num, int mac_id, struct hal_srng_params *params)
 {
-	struct ath12k_hal *hal = &sc->hal;
+	struct ath11k_hal *hal = &sc->hal;
 	struct hal_srng_config *srng_config = &sc->hal.srng_config[type];
 	struct hal_srng *srng;
 	int ring_id;
@@ -22404,10 +22118,15 @@ qwz_hal_srng_setup(struct qwz_softc *sc, enum hal_ring_type type,
 		srng->u.src_ring.hp = 0;
 		srng->u.src_ring.cached_tp = 0;
 		srng->u.src_ring.reap_hp = srng->ring_size - srng->entry_size;
-		srng->u.src_ring.tp_addr = (uint32_t *)((void *)(hal->rdp.vaddr + ring_id));
+		srng->u.src_ring.tp_addr = (void *)(hal->rdp.vaddr + ring_id);
 		srng->u.src_ring.low_threshold = params->low_threshold *
 		    srng->entry_size;
-		if (srng_config->mac_type == ATH12K_HAL_SRNG_UMAC) {
+		if (srng_config->lmac_ring) {
+			lmac_idx = ring_id - HAL_SRNG_RING_ID_LMAC1_ID_START;
+			srng->u.src_ring.hp_addr = (void *)(hal->wrp.vaddr +
+			    lmac_idx);
+			srng->flags |= HAL_SRNG_FLAGS_LMAC_RING;
+		} else {
 			if (!sc->hw_params.supports_shadow_regs)
 				srng->u.src_ring.hp_addr =
 				    (uint32_t *)((unsigned long)sc->mem +
@@ -22418,11 +22137,6 @@ qwz_hal_srng_setup(struct qwz_softc *sc, enum hal_ring_type type,
 				    sc->sc_dev.dv_xname, type, ring_num, reg_base,
 				   (unsigned long)srng->u.src_ring.hp_addr -
 				   (unsigned long)sc->mem);
-		} else {
-			lmac_idx = ring_id - HAL_SRNG_RING_ID_DMAC_CMN_ID_START;
-			srng->u.src_ring.hp_addr = (uint32_t *)((void *)(hal->wrp.vaddr +
-			    lmac_idx));
-			srng->flags |= HAL_SRNG_FLAGS_LMAC_RING;
 		}
 	} else {
 		/* During initialization loop count in all the descriptors
@@ -22436,33 +22150,33 @@ qwz_hal_srng_setup(struct qwz_softc *sc, enum hal_ring_type type,
 		srng->u.dst_ring.loop_cnt = 1;
 		srng->u.dst_ring.tp = 0;
 		srng->u.dst_ring.cached_hp = 0;
-		srng->u.dst_ring.hp_addr = (volatile uint32_t *)((void *)(hal->rdp.vaddr + ring_id));
-		if (srng_config->mac_type == ATH12K_HAL_SRNG_UMAC) {
+		srng->u.dst_ring.hp_addr = (void *)(hal->rdp.vaddr + ring_id);
+		if (srng_config->lmac_ring) {
+			/* For LMAC rings, tail pointer updates will be done
+			 * through FW by writing to a shared memory location
+			 */
+			lmac_idx = ring_id - HAL_SRNG_RING_ID_LMAC1_ID_START;
+			srng->u.dst_ring.tp_addr = (void *)(hal->wrp.vaddr +
+			    lmac_idx);
+			srng->flags |= HAL_SRNG_FLAGS_LMAC_RING;
+		} else {
 			if (!sc->hw_params.supports_shadow_regs)
 				srng->u.dst_ring.tp_addr =
 				    (uint32_t *)((unsigned long)sc->mem +
-				    reg_base + (HAL_REO1_RING_TP -
-				    HAL_REO1_RING_HP));
+				    reg_base + (HAL_REO1_RING_TP(sc) -
+				    HAL_REO1_RING_HP(sc)));
 			else
 				DPRINTF("%s: type %d ring_num %d target_reg "
 				    "0x%x shadow 0x%lx\n", sc->sc_dev.dv_xname,
 				    type, ring_num,
-				    reg_base + (HAL_REO1_RING_TP -
-				    HAL_REO1_RING_HP),
+				    reg_base + (HAL_REO1_RING_TP(sc) -
+				    HAL_REO1_RING_HP(sc)),
 				    (unsigned long)srng->u.dst_ring.tp_addr -
 				    (unsigned long)sc->mem);
-		} else {
-			/* For LMAC rings, tail pointer updates will be done
-			 * through FW by writing to a shared memory location
-			 */
-			lmac_idx = ring_id - HAL_SRNG_RING_ID_DMAC_CMN_ID_START;
-			srng->u.dst_ring.tp_addr = (uint32_t *)((void *)(hal->wrp.vaddr +
-			    lmac_idx));
-			srng->flags |= HAL_SRNG_FLAGS_LMAC_RING;
 		}
 	}
 
-	if (srng_config->mac_type != ATH12K_HAL_SRNG_UMAC)
+	if (srng_config->lmac_ring)
 		return ring_id;
 
 	qwz_hal_srng_hw_init(sc, srng);
@@ -22488,6 +22202,12 @@ qwz_hal_ce_get_desc_size(enum hal_ce_desc type)
 	}
 
 	return 0;
+}
+
+void
+qwz_htc_tx_completion_handler(struct qwz_softc *sc, struct mbuf *m)
+{
+	printf("%s: not implemented\n", __func__);
 }
 
 struct qwz_tx_data *
@@ -22532,17 +22252,32 @@ err_unlock:
 }
 
 int
-qwz_ce_send_done_cb(struct qwz_ce_pipe *pipe)
+qwz_ce_tx_process_cb(struct qwz_ce_pipe *pipe)
 {
 	struct qwz_softc *sc = pipe->sc;
 	struct qwz_tx_data *tx_data;
+	struct mbuf *m;
+	struct mbuf_list ml = MBUF_LIST_INITIALIZER();
 	int ret = 0;
 
 	while ((tx_data = qwz_ce_completed_send_next(pipe)) != NULL) {
 		bus_dmamap_unload(sc->sc_dmat, tx_data->map);
-		m_freem(tx_data->m);
+		m = tx_data->m;
 		tx_data->m = NULL;
+
+		if ((!pipe->send_cb) || sc->hw_params.credit_flow) {
+			m_freem(m);
+			continue;
+		}
+
+		ml_enqueue(&ml, m);
 		ret = 1;
+	}
+
+	while ((m = ml_dequeue(&ml))) {
+		DNPRINTF(QWZ_D_CE, "%s: tx ce pipe %d len %d\n", __func__,
+		    pipe->pipe_num, M_LEN(m));
+		pipe->send_cb(sc, m);
 	}
 
 	return ret;
@@ -22552,15 +22287,16 @@ void
 qwz_ce_poll_send_completed(struct qwz_softc *sc, uint8_t pipe_id)
 {
 	struct qwz_ce_pipe *pipe = &sc->ce.ce_pipe[pipe_id];
+	const struct ce_attr *attr =  &sc->hw_params.host_ce_config[pipe_id];
 
-	if ((pipe->attr_flags & CE_ATTR_DIS_INTR) && pipe->send_cb)
-		pipe->send_cb(pipe);
+	if ((pipe->attr_flags & CE_ATTR_DIS_INTR) && attr->src_nentries)
+		qwz_ce_tx_process_cb(pipe);
 }
 
 void
 qwz_htc_process_credit_report(struct qwz_htc *htc,
-    const struct ath12k_htc_credit_report *report, int len,
-    enum ath12k_htc_ep_id eid)
+    const struct ath11k_htc_credit_report *report, int len,
+    enum ath11k_htc_ep_id eid)
 {
 	struct qwz_softc *sc = htc->sc;
 	struct qwz_htc_ep *ep;
@@ -22574,12 +22310,14 @@ qwz_htc_process_credit_report(struct qwz_htc *htc,
 	spin_lock_bh(&htc->tx_lock);
 #endif
 	for (i = 0; i < n_reports; i++, report++) {
-		if (report->eid >= ATH12K_HTC_EP_COUNT)
+		if (report->eid >= ATH11K_HTC_EP_COUNT)
 			break;
 
 		ep = &htc->endpoint[report->eid];
 		ep->tx_credits += report->credits;
-		qwz_mon_lat_credit(sc, report->eid, report->credits, 1);	/* K1 W2b: evidence only */
+
+		DNPRINTF(QWZ_D_HTC, "%s: ep %d credits got %d total %d\n",
+		    __func__, report->eid, report->credits, ep->tx_credits);
 
 		if (ep->ep_ops.ep_tx_credits) {
 #ifdef notyet
@@ -22598,14 +22336,15 @@ qwz_htc_process_credit_report(struct qwz_htc *htc,
 
 int
 qwz_htc_process_trailer(struct qwz_htc *htc, uint8_t *buffer, int length,
-    enum ath12k_htc_ep_id src_eid)
+    enum ath11k_htc_ep_id src_eid)
 {
+	struct qwz_softc *sc = htc->sc;
 	int status = 0;
-	struct ath12k_htc_record *record;
+	struct ath11k_htc_record *record;
 	size_t len;
 
 	while (length > 0) {
-		record = (struct ath12k_htc_record *)buffer;
+		record = (struct ath11k_htc_record *)buffer;
 
 		if (length < sizeof(record->hdr)) {
 			status = EINVAL;
@@ -22620,23 +22359,25 @@ qwz_htc_process_trailer(struct qwz_htc *htc, uint8_t *buffer, int length,
 			break;
 		}
 
-		switch (record->hdr.id) {
-		case ATH12K_HTC_RECORD_CREDITS:
-			len = sizeof(struct ath12k_htc_credit_report);
-			if (record->hdr.len < len) {
-				printf("%s: Credit report too long\n",
-				    __func__);
-				status = EINVAL;
+		if (sc->hw_params.credit_flow) {
+			switch (record->hdr.id) {
+			case ATH11K_HTC_RECORD_CREDITS:
+				len = sizeof(struct ath11k_htc_credit_report);
+				if (record->hdr.len < len) {
+					printf("%s: Credit report too long\n",
+					    __func__);
+					status = EINVAL;
+					break;
+				}
+				qwz_htc_process_credit_report(htc,
+				    record->credit_report,
+				    record->hdr.len, src_eid);
+				break;
+			default:
+				printf("%s: unhandled record: id:%d length:%d\n",
+				    __func__, record->hdr.id, record->hdr.len);
 				break;
 			}
-			qwz_htc_process_credit_report(htc,
-			    record->credit_report,
-			    record->hdr.len, src_eid);
-			break;
-		default:
-			printf("%s: unhandled record: id:%d length:%d\n",
-			    __func__, record->hdr.id, record->hdr.len);
-			break;
 		}
 
 		if (status)
@@ -22667,25 +22408,25 @@ void
 qwz_htc_rx_completion_handler(struct qwz_softc *sc, struct mbuf *m)
 {
 	struct qwz_htc *htc = &sc->htc;
-	struct ath12k_htc_hdr *hdr;
+	struct ath11k_htc_hdr *hdr;
 	struct qwz_htc_ep *ep;
 	uint16_t payload_len;
 	uint32_t message_id, trailer_len = 0;
 	uint8_t eid;
 	int trailer_present;
 
-	m = m_pullup(m, sizeof(struct ath12k_htc_hdr));
+	m = m_pullup(m, sizeof(struct ath11k_htc_hdr));
 	if (m == NULL) {
 		printf("%s: m_pullup failed\n", __func__);
 		m = NULL; /* already freed */
 		goto out;
 	}
 
-	hdr = mtod(m, struct ath12k_htc_hdr *);
+	hdr = mtod(m, struct ath11k_htc_hdr *);
 
 	eid = FIELD_GET(HTC_HDR_ENDPOINTID, hdr->htc_info);
 
-	if (eid >= ATH12K_HTC_EP_COUNT) {
+	if (eid >= ATH11K_HTC_EP_COUNT) {
 		printf("%s: HTC Rx: invalid eid %d\n", __func__, eid);
 		printf("%s: HTC info: 0x%x\n", __func__, hdr->htc_info);
 		printf("%s: CTRL info: 0x%x\n", __func__, hdr->ctrl_info);
@@ -22696,7 +22437,7 @@ qwz_htc_rx_completion_handler(struct qwz_softc *sc, struct mbuf *m)
 
 	payload_len = FIELD_GET(HTC_HDR_PAYLOADLEN, hdr->htc_info);
 
-	if (payload_len + sizeof(*hdr) > ATH12K_HTC_MAX_LEN) {
+	if (payload_len + sizeof(*hdr) > ATH11K_HTC_MAX_LEN) {
 		printf("%s: HTC rx frame too long, len: %zu\n", __func__,
 		    payload_len + sizeof(*hdr));
 		goto out;
@@ -22710,7 +22451,7 @@ qwz_htc_rx_completion_handler(struct qwz_softc *sc, struct mbuf *m)
 
 	/* get flags to check for trailer */
 	trailer_present = (FIELD_GET(HTC_HDR_FLAGS, hdr->htc_info)) &
-	    ATH12K_HTC_FLAG_TRAILER_PRESENT;
+	    ATH11K_HTC_FLAG_TRAILER_PRESENT;
 
 	DNPRINTF(QWZ_D_HTC, "%s: rx ep %d mbuf %p trailer_present %d\n",
 	    __func__, eid, m, trailer_present);
@@ -22722,7 +22463,7 @@ qwz_htc_rx_completion_handler(struct qwz_softc *sc, struct mbuf *m)
 		size_t min_len;
 
 		trailer_len = FIELD_GET(HTC_HDR_CONTROLBYTES0, hdr->ctrl_info);
-		min_len = sizeof(struct ath12k_htc_record_hdr);
+		min_len = sizeof(struct ath11k_htc_record_hdr);
 
 		if ((trailer_len < min_len) ||
 		    (trailer_len > payload_len)) {
@@ -22736,7 +22477,7 @@ qwz_htc_rx_completion_handler(struct qwz_softc *sc, struct mbuf *m)
 		trailer += payload_len;
 		trailer -= trailer_len;
 		status = qwz_htc_process_trailer(htc, trailer,
-		    trailer_len, (enum ath12k_htc_ep_id)eid);
+		    trailer_len, eid);
 		if (status)
 			goto out;
 
@@ -22750,18 +22491,18 @@ qwz_htc_rx_completion_handler(struct qwz_softc *sc, struct mbuf *m)
 
 	m_adj(m, sizeof(*hdr));
 
-	if (eid == ATH12K_HTC_EP_0) {
-		struct ath12k_htc_msg *msg;
+	if (eid == ATH11K_HTC_EP_0) {
+		struct ath11k_htc_msg *msg;
 
-		msg = mtod(m, struct ath12k_htc_msg *);
+		msg = mtod(m, struct ath11k_htc_msg *);
 		message_id = FIELD_GET(HTC_MSG_MESSAGEID, msg->msg_svc_id);
 
 		DNPRINTF(QWZ_D_HTC, "%s: rx ep %d mbuf %p message_id %d\n",
 		    __func__, eid, m, message_id);
 
 		switch (message_id) {
-		case ATH12K_HTC_MSG_READY_ID:
-		case ATH12K_HTC_MSG_CONNECT_SERVICE_RESP_ID:
+		case ATH11K_HTC_MSG_READY_ID:
+		case ATH11K_HTC_MSG_CONNECT_SERVICE_RESP_ID:
 			/* handle HTC control message */
 			if (sc->ctl_resp) {
 				/* this is a fatal error, target should not be
@@ -22773,7 +22514,7 @@ qwz_htc_rx_completion_handler(struct qwz_softc *sc, struct mbuf *m)
 			}
 
 			htc->control_resp_len =
-			    MIN(M_PKTLEN(m), ATH12K_HTC_MAX_CTRL_MSG_LEN);
+			    MIN(M_PKTLEN(m), ATH11K_HTC_MAX_CTRL_MSG_LEN);
 
 			m_copydata(m, 0, htc->control_resp_len,
 			    htc->control_resp_buffer);
@@ -22781,13 +22522,13 @@ qwz_htc_rx_completion_handler(struct qwz_softc *sc, struct mbuf *m)
 			sc->ctl_resp = 1;
 			wakeup(&sc->ctl_resp);
 			break;
-		case ATH12K_HTC_MSG_SEND_SUSPEND_COMPLETE:
+		case ATH11K_HTC_MSG_SEND_SUSPEND_COMPLETE:
 			qwz_htc_suspend_complete(sc, 1);
 			break;
-		case ATH12K_HTC_MSG_NACK_SUSPEND:
+		case ATH11K_HTC_MSG_NACK_SUSPEND:
 			qwz_htc_suspend_complete(sc, 0);
 			break;
-		case ATH12K_HTC_MSG_WAKEUP_FROM_SUSPEND_ID:
+		case ATH11K_HTC_MSG_WAKEUP_FROM_SUSPEND_ID:
 			qwz_htc_wakeup_from_suspend(sc);
 			break;
 		default:
@@ -22817,7 +22558,7 @@ qwz_ce_free_ring(struct qwz_softc *sc, struct qwz_ce_ring *ring)
 {
 	bus_size_t dsize;
 	size_t size;
-
+	
 	if (ring == NULL)
 		return;
 
@@ -22835,6 +22576,26 @@ qwz_ce_free_ring(struct qwz_softc *sc, struct qwz_ce_ring *ring)
 	free(ring, M_DEVBUF, size);
 }
 
+static inline int
+qwz_ce_need_shadow_fix(int ce_id)
+{
+	/* only ce4 needs shadow workaround */
+	return (ce_id == 4);
+}
+
+void
+qwz_ce_stop_shadow_timers(struct qwz_softc *sc)
+{
+	int i;
+
+	if (!sc->hw_params.supports_shadow_regs)
+		return;
+
+	for (i = 0; i < sc->hw_params.ce_count; i++)
+		if (qwz_ce_need_shadow_fix(i))
+			qwz_dp_shadow_stop_timer(sc, &sc->ce.hp_timer[i]);
+}
+
 void
 qwz_ce_free_pipes(struct qwz_softc *sc)
 {
@@ -22843,6 +22604,8 @@ qwz_ce_free_pipes(struct qwz_softc *sc)
 
 	for (i = 0; i < sc->hw_params.ce_count; i++) {
 		pipe = &sc->ce.ce_pipe[i];
+		if (qwz_ce_need_shadow_fix(i))
+			qwz_dp_shadow_stop_timer(sc, &sc->ce.hp_timer[i]);
 		if (pipe->src_ring) {
 			qwz_ce_free_ring(sc, pipe->src_ring);
 			pipe->src_ring = NULL;
@@ -22879,8 +22642,8 @@ qwz_ce_alloc_src_ring_transfer_contexts(struct qwz_ce_pipe *pipe,
 	for (i = 0; i < pipe->src_ring->nentries; i++) {
 		struct qwz_tx_data *ctx = &txdata[i];
 		ret = bus_dmamap_create(sc->sc_dmat, attr->src_sz_max, 1,
-		    attr->src_sz_max, 0,
-		    BUS_DMA_WAITOK | BUS_DMA_ALLOCNOW, &ctx->map);
+		    attr->src_sz_max, 0, BUS_DMA_WAITOK | BUS_DMA_ALLOCNOW,
+		    &ctx->map);
 		if (ret) {
 			int j;
 			for (j = 0; j < i; j++) {
@@ -22915,8 +22678,8 @@ qwz_ce_alloc_dest_ring_transfer_contexts(struct qwz_ce_pipe *pipe,
 	for (i = 0; i < pipe->dest_ring->nentries; i++) {
 		struct qwz_rx_data *ctx = &rxdata[i];
 		ret = bus_dmamap_create(sc->sc_dmat, attr->src_sz_max, 1,
-		    attr->src_sz_max, 0,
-		    BUS_DMA_WAITOK | BUS_DMA_ALLOCNOW, &ctx->map);
+		    attr->src_sz_max, 0, BUS_DMA_WAITOK | BUS_DMA_ALLOCNOW,
+		    &ctx->map);
 		if (ret) {
 			int j;
 			for (j = 0; j < i; j++) {
@@ -22941,7 +22704,6 @@ qwz_ce_alloc_ring(struct qwz_softc *sc, int nentries, size_t desc_sz)
 	bus_size_t dsize;
 
 	ce_ring = malloc(size, M_DEVBUF, M_WAITOK | M_ZERO);
-
 	ce_ring->nentries = nentries;
 	ce_ring->nentries_mask = nentries - 1;
 	ce_ring->desc_sz = desc_sz;
@@ -22966,8 +22728,8 @@ qwz_ce_alloc_ring(struct qwz_softc *sc, int nentries, size_t desc_sz)
 		return NULL;
 	}
 
-	if (bus_dmamap_load(sc->sc_dmat, ce_ring->dmap, ce_ring->base_addr,
-	    dsize, NULL, BUS_DMA_WAITOK)) {
+	if (bus_dmamap_load_raw(sc->sc_dmat, ce_ring->dmap, &ce_ring->dsegs,
+	    ce_ring->nsegs, dsize, BUS_DMA_WAITOK)) {
 		qwz_ce_free_ring(sc, ce_ring);
 		return NULL;
 	}
@@ -22987,7 +22749,7 @@ qwz_ce_alloc_pipe(struct qwz_softc *sc, int ce_id)
 	pipe->attr_flags = attr->flags;
 
 	if (attr->src_nentries) {
-		pipe->send_cb = qwz_ce_send_done_cb;
+		pipe->send_cb = attr->send_cb;
 		nentries = qwz_roundup_pow_of_two(attr->src_nentries);
 		desc_sz = qwz_hal_ce_get_desc_size(HAL_CE_DESC_SRC);
 		ring = qwz_ce_alloc_ring(sc, nentries, desc_sz);
@@ -23091,30 +22853,17 @@ void
 qwz_ce_cleanup_pipes(struct qwz_softc *sc)
 {
 	struct qwz_ce_pipe *pipe;
-	int pipe_num, i;
+	int pipe_num;
+
+	qwz_ce_stop_shadow_timers(sc);
 
 	for (pipe_num = 0; pipe_num < sc->hw_params.ce_count; pipe_num++) {
 		pipe = &sc->ce.ce_pipe[pipe_num];
 		qwz_ce_rx_pipe_cleanup(pipe);
 
 		/* Cleanup any src CE's which have interrupts disabled */
-		if (sc->ce_initialized)
+		if (!test_bit(ATH11K_FLAG_QMI_FAIL, sc->sc_flags))
 			qwz_ce_poll_send_completed(sc, pipe_num);
-		else if (pipe->src_ring) {
-			for (i = 0; i < pipe->src_ring->nentries; i++) {
-				struct qwz_tx_data *tx_data =
-				    (struct qwz_tx_data *)(pipe->src_ring->per_transfer_context[i]);
-
-				if (tx_data == NULL || tx_data->m == NULL)
-					continue;
-				bus_dmamap_sync(sc->sc_dmat, tx_data->map, 0,
-				    tx_data->map->dm_mapsize,
-				    BUS_DMASYNC_POSTWRITE);
-				bus_dmamap_unload(sc->sc_dmat, tx_data->map);
-				m_freem(tx_data->m);
-				tx_data->m = NULL;
-			}
-		}
 	}
 }
 
@@ -23163,7 +22912,7 @@ qwz_ce_srng_msi_ring_params_setup(struct qwz_softc *sc, uint32_t ce_id,
 	int ret;
 
 	ret = sc->ops.get_user_msi_vector(sc, "CE",
-	    (int *)(&msi_data_count), &msi_data_start, &msi_irq_start);
+	    &msi_data_count, &msi_data_start, &msi_irq_start);
 	if (ret)
 		return;
 
@@ -23230,6 +22979,11 @@ qwz_ce_init_ring(struct qwz_softc *sc, struct qwz_ce_ring *ce_ring,
 
 	ce_ring->hal_ring_id = ret;
 
+	if (sc->hw_params.supports_shadow_regs &&
+	    qwz_ce_need_shadow_fix(ce_id))
+		qwz_dp_shadow_init_timer(sc, &sc->ce.hp_timer[ce_id],
+		    ATH11K_SHADOW_CTRL_TIMER_INTERVAL, ce_ring->hal_ring_id);
+
 	return 0;
 }
 
@@ -23239,11 +22993,6 @@ qwz_ce_init_pipes(struct qwz_softc *sc)
 	struct qwz_ce_pipe *pipe;
 	int i;
 	int ret;
-
-	sc->ce_initialized = 0;
-
-	qwz_ce_get_shadow_config(sc, &sc->qmi_ce_cfg.shadow_reg_v3,
-	    &sc->qmi_ce_cfg.shadow_reg_v3_len);
 
 	for (i = 0; i < sc->hw_params.ce_count; i++) {
 		pipe = &sc->ce.ce_pipe[i];
@@ -23294,7 +23043,6 @@ qwz_ce_init_pipes(struct qwz_softc *sc)
 		}
 	}
 
-	sc->ce_initialized = 1;
 	return 0;
 }
 
@@ -23350,7 +23098,7 @@ qwz_ce_rx_buf_enqueue_pipe(struct qwz_ce_pipe *pipe, bus_dmamap_t map)
 		goto exit;
 	}
 
-	desc = (uint32_t *)(qwz_hal_srng_src_get_next_entry(sc, srng));
+	desc = qwz_hal_srng_src_get_next_entry(sc, srng);
 	if (!desc) {
 		ret = ENOSPC;
 		goto exit;
@@ -23457,7 +23205,7 @@ qwz_ce_rx_post_buf(struct qwz_softc *sc)
 			    sc->sc_dev.dv_xname, i, ret);
 #ifdef notyet
 			mod_timer(&ab->rx_replenish_retry,
-				  jiffies + ATH12K_CE_RX_POST_RETRY_JIFFIES);
+				  jiffies + ATH11K_CE_RX_POST_RETRY_JIFFIES);
 #endif
 
 			return;
@@ -23526,16 +23274,14 @@ qwz_ce_recv_process_cb(struct qwz_ce_pipe *pipe)
 	int ret = 0, err;
 
 	while (qwz_ce_completed_recv_next(pipe, &transfer_context,
-	    (int *)&nbytes) == 0) {
-		struct qwz_rx_data *rx_data = (struct qwz_rx_data *)(transfer_context);
+	    &nbytes) == 0) {
+		struct qwz_rx_data *rx_data = transfer_context;
 
 		bus_dmamap_unload(sc->sc_dmat, rx_data->map);
 		m = rx_data->m;
 		rx_data->m = NULL;
 
 		max_nbytes = M_PKTLEN(m);
-		DNPRINTF(QWZ_D_CE, "%s: pipe %d completion %u bytes (buffer %u)\n",
-		    __func__, pipe->pipe_num, nbytes, max_nbytes);
 		if (nbytes == 0 || max_nbytes < nbytes) {
 			ifp->if_ierrors++;
 			m_freem(m);
@@ -23544,9 +23290,6 @@ qwz_ce_recv_process_cb(struct qwz_ce_pipe *pipe)
 		M_SETLEN(m, nbytes);
 		ml_enqueue(&ml, m);
 		ret = 1;
-		/* M0 (C07): "the firmware is alive" (WMI events, HTC credit reports, HTT messages: anything it sent) */
-		if (!(sc->sc_inject & QWZ_INJ_IGNORE_EV))	/* inject 2/7: the window in which the firmware "says nothing" */
-			sc->sc_fw_rx_events++;
 	}
 
 	while ((m = ml_dequeue(&ml))) {
@@ -23561,7 +23304,7 @@ qwz_ce_recv_process_cb(struct qwz_ce_pipe *pipe)
 		    __func__, pipe->pipe_num, err);
 #ifdef notyet
 		mod_timer(&ab->rx_replenish_retry,
-			  jiffies + ATH12K_CE_RX_POST_RETRY_JIFFIES);
+			  jiffies + ATH11K_CE_RX_POST_RETRY_JIFFIES);
 #endif
 	}
 
@@ -23572,10 +23315,11 @@ int
 qwz_ce_per_engine_service(struct qwz_softc *sc, uint16_t ce_id)
 {
 	struct qwz_ce_pipe *pipe = &sc->ce.ce_pipe[ce_id];
+	const struct ce_attr *attr = &sc->hw_params.host_ce_config[ce_id];
 	int ret = 0;
 
-	if (pipe->send_cb) {
-		if (pipe->send_cb(pipe))
+	if (attr->src_nentries) {
+		if (qwz_ce_tx_process_cb(pipe))
 			ret = 1;
 	}
 
@@ -23623,11 +23367,11 @@ qwz_ce_send(struct qwz_softc *sc, struct mbuf *m, uint8_t pipe_id,
 #ifdef notyet
 		spin_unlock_bh(&ab->ce.ce_lock);
 #endif
-		if (num_used > ATH12K_CE_USAGE_THRESHOLD)
+		if (num_used > ATH11K_CE_USAGE_THRESHOLD)
 			qwz_ce_poll_send_completed(sc, pipe->pipe_num);
 	}
 
-	if (QWZ_CRASHED(sc))
+	if (test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags))
 		return ESHUTDOWN;
 #ifdef notyet
 	spin_lock_bh(&ab->ce.ce_lock);
@@ -23669,6 +23413,9 @@ qwz_ce_send(struct qwz_softc *sc, struct mbuf *m, uint8_t pipe_id,
 
 	qwz_hal_srng_access_end(sc, srng);
 
+	if (qwz_ce_need_shadow_fix(pipe_id))
+		qwz_dp_shadow_start_timer(sc, srng, &sc->ce.hp_timer[pipe_id]);
+
 err_unlock:
 #ifdef notyet
 	spin_unlock_bh(&srng->lock);
@@ -23703,8 +23450,8 @@ qwz_set_antenna(struct qwz_pdev *pdev, uint32_t tx_ant, uint32_t rx_ant)
 	sc->cfg_tx_chainmask = tx_ant;
 	sc->cfg_rx_chainmask = rx_ant;
 #if 0
-	if (ar->state != ATH12K_STATE_ON &&
-	    ar->state != ATH12K_STATE_RESTARTED)
+	if (ar->state != ATH11K_STATE_ON &&
+	    ar->state != ATH11K_STATE_RESTARTED)
 		return 0;
 #endif
 	ret = qwz_wmi_pdev_set_param(sc, WMI_PDEV_PARAM_TX_CHAIN_MASK,
@@ -23728,8 +23475,8 @@ qwz_set_antenna(struct qwz_pdev *pdev, uint32_t tx_ant, uint32_t rx_ant)
 	sc->num_rx_chains = qwz_get_num_chains(rx_ant);
 #if 0
 	/* Reload HT/VHT/HE capability */
-	ath12k_mac_setup_ht_vht_cap(ar, &ar->pdev->cap, NULL);
-	ath12k_mac_setup_he_cap(ar, &ar->pdev->cap);
+	ath11k_mac_setup_ht_vht_cap(ar, &ar->pdev->cap, NULL);
+	ath11k_mac_setup_he_cap(ar, &ar->pdev->cap);
 #endif
 	return 0;
 }
@@ -23746,7 +23493,7 @@ qwz_reg_update_chan_list(struct qwz_softc *sc, uint8_t pdev_id)
 	int ret;
 	int scan_2ghz = 1, scan_5ghz = 1;
 #if 0
-	if (ar->state == ATH12K_STATE_RESTARTING)
+	if (ar->state == ATH11K_STATE_RESTARTING)
 		return 0;
 #endif
 	/*
@@ -23754,7 +23501,8 @@ qwz_reg_update_chan_list(struct qwz_softc *sc, uint8_t pdev_id)
 	 * in a fixed, user-specified phy mode.
 	 */
 	if (IFM_MODE(ic->ic_media.ifm_cur->ifm_media) != IFM_AUTO) {
-		if (ic->ic_curmode == IEEE80211_MODE_11A)
+		if (ic->ic_curmode == IEEE80211_MODE_11A ||
+		    ic->ic_curmode == IEEE80211_MODE_11AC)
 			scan_2ghz = 0;
 		if (ic->ic_curmode == IEEE80211_MODE_11B ||
 		    ic->ic_curmode == IEEE80211_MODE_11G)
@@ -23796,13 +23544,12 @@ qwz_reg_update_chan_list(struct qwz_softc *sc, uint8_t pdev_id)
 		if ((!scan_2ghz && IEEE80211_IS_CHAN_2GHZ(channel)) ||
 		    (!scan_5ghz && IEEE80211_IS_CHAN_5GHZ(channel)))
 			continue;
-		/*
-		 * XXX We do not populate 6 GHz channels here yet.
-		 * Linux sets these scan capability bits unconditionally too.
-		 */
+
 		ch->allow_ht = true;
+#ifdef notyet
 		ch->allow_vht = true;
 		ch->allow_he = true;
+#endif
 		ch->dfs_set = !!(IEEE80211_IS_CHAN_5GHZ(channel) &&
 		    (channel->ic_flags & IEEE80211_CHAN_PASSIVE));
 		ch->is_chan_passive = !!(channel->ic_flags &
@@ -23813,7 +23560,7 @@ qwz_reg_update_chan_list(struct qwz_softc *sc, uint8_t pdev_id)
 		ch->cfreq1 = ch->mhz;
 		ch->minpower = 0;
 		ch->maxpower = 40; /* XXX from Linux debug trace */
-		ch->maxregpower = ch->maxpower;
+		ch->maxregpower = ch->maxpower; 
 		ch->antennamax = 0;
 
 		switch (IFM_MODE(ic->ic_media.ifm_cur->ifm_media)) {
@@ -23873,7 +23620,7 @@ qwz_mac_register(struct qwz_softc *sc)
 	/* Initialize channel counters frequency value in hertz */
 	sc->cc_freq_hz = IPQ8074_CC_FREQ_HERTZ;
 
-	sc->free_vdev_map = (1U << (sc->num_radios * TARGET_NUM_VDEVS)) - 1;
+	sc->free_vdev_map = (1U << (sc->num_radios * TARGET_NUM_VDEVS(sc))) - 1;
 
 	if (IEEE80211_ADDR_EQ(etheranyaddr, sc->sc_ic.ic_myaddr))
 		IEEE80211_ADDR_COPY(sc->sc_ic.ic_myaddr, sc->mac_addr);
@@ -23905,7 +23652,7 @@ qwz_mac_config_mon_status_default(struct qwz_softc *sc, int enable)
 
 	if (enable && !sc->hw_params.rxdma1_enable) {
 		timeout_add_msec(&sc->mon_reap_timer,
-		    ATH12K_MON_TIMER_INTERVAL);
+		    ATH11K_MON_TIMER_INTERVAL);
 	}
 #endif
 	return ret;
@@ -23915,7 +23662,7 @@ int
 qwz_mac_txpower_recalc(struct qwz_softc *sc, struct qwz_pdev *pdev)
 {
 	struct qwz_vif *arvif = &sc->sc_vif;
-	int ret, txpower;
+	int ret, txpower = -1;
 	uint32_t param;
 	uint32_t min_tx_power = sc->target_caps.hw_min_tx_power;
 	uint32_t max_tx_power = sc->target_caps.hw_max_tx_power;
@@ -23924,7 +23671,11 @@ qwz_mac_txpower_recalc(struct qwz_softc *sc, struct qwz_pdev *pdev)
 #endif
 	if (arvif->txpower <= 0)
 		return 0;
-	txpower = arvif->txpower;
+
+	txpower = MIN(txpower, arvif->txpower);
+
+	if (txpower == -1)
+		return 0;
 
 	/* txpwr is set as 2 units per dBm in FW*/
 	txpower = MIN(MAX(min_tx_power, txpower), max_tx_power) * 2;
@@ -23956,328 +23707,6 @@ fail:
 	return ret;
 }
 
-/*
- * macOS: advertise the HT extras and the 802.11ac (VHT) capabilities the
- * firmware reports, as ath12k_mac_setup_ht_vht_cap() does for mac80211.
- * OpenBSD's net80211 has no VHT station support; itlwm's does.  Called once
- * the chain masks are known.  VHT160 and 80+80 stay off, as in ath12k.
- */
-void
-qwz_mac_setup_ht_vht_cap(struct qwz_softc *sc, struct qwz_pdev *pdev)
-{
-	struct ieee80211com *ic = &sc->sc_ic;
-	struct ath12k_pdev_cap *cap = &pdev->cap;
-	uint32_t ht_cap = 0, vht_cap = cap->vht_cap, stbc;
-	uint16_t rxmcs_map = 0, txmcs_map = 0;
-	int i, subfer, subfee, sound_dim;
-
-	if (cap->supported_bands & WMI_HOST_WLAN_5G_CAP)
-		ht_cap = cap->band[1].ht_cap_info;
-	else if (cap->supported_bands & WMI_HOST_WLAN_2G_CAP)
-		ht_cap = cap->band[0].ht_cap_info;
-
-	ic->ic_htcaps &= ~(IEEE80211_HTCAP_LDPC | IEEE80211_HTCAP_TXSTBC |
-	    IEEE80211_HTCAP_RXSTBC_MASK);
-	if (ht_cap & WMI_HT_CAP_RX_LDPC)
-		ic->ic_htcaps |= IEEE80211_HTCAP_LDPC;
-	if ((ht_cap & WMI_HT_CAP_TX_STBC) && sc->num_tx_chains > 1)
-		ic->ic_htcaps |= IEEE80211_HTCAP_TXSTBC;
-	if (ht_cap & WMI_HT_CAP_RX_STBC) {
-		stbc = (ht_cap & WMI_HT_CAP_RX_STBC) >>
-		    WMI_HT_CAP_RX_STBC_MASK_SHIFT;
-		ic->ic_htcaps |= (stbc << IEEE80211_HTCAP_RXSTBC_SHIFT) &
-		    IEEE80211_HTCAP_RXSTBC_MASK;
-	}
-
-	ic->ic_vhtcaps = 0;
-	ic->ic_flags &= ~IEEE80211_F_VHTON;
-	if ((cap->supported_bands & WMI_HOST_WLAN_5G_CAP) == 0 ||
-	    vht_cap == 0) {
-		printf("%s: no 802.11ac capability reported (bands 0x%x)\n",
-		    sc->sc_dev.dv_xname, cap->supported_bands);
-		return;
-	}
-
-	/* ath12k_set_vht_txbf_cap() */
-	subfer = !!(vht_cap & IEEE80211_VHTCAP_SU_BEAMFORMER_CAPABLE);
-	subfee = !!(vht_cap & IEEE80211_VHTCAP_SU_BEAMFORMEE_CAPABLE);
-	if (sc->num_tx_chains < 2) {
-		vht_cap &= ~IEEE80211_VHTCAP_SU_BEAMFORMER_CAPABLE;
-		subfer = 0;
-	}
-	if (!subfer)
-		vht_cap &= ~IEEE80211_VHTCAP_MU_BEAMFORMER_CAPABLE;
-	if (!subfee)
-		vht_cap &= ~IEEE80211_VHTCAP_MU_BEAMFORMEE_CAPABLE;
-	sound_dim = (vht_cap & IEEE80211_VHTCAP_SOUNDING_DIMENSIONS_MASK) >>
-	    IEEE80211_VHTCAP_SOUNDING_DIMENSIONS_SHIFT;
-	vht_cap &= ~IEEE80211_VHTCAP_SOUNDING_DIMENSIONS_MASK;
-	if (subfer) {
-		if (sound_dim > sc->num_tx_chains - 1)
-			sound_dim = sc->num_tx_chains - 1;
-		vht_cap |= sound_dim <<
-		    IEEE80211_VHTCAP_SOUNDING_DIMENSIONS_SHIFT;
-	}
-	if (!subfee)
-		vht_cap &= ~IEEE80211_VHTCAP_BEAMFORMEE_STS_MASK;
-
-	/* ath12k_create_vht_cap(): VHT160 and VHT80+80 disabled. */
-	vht_cap &= ~IEEE80211_VHTCAP_SUPP_CHAN_WIDTH_MASK;
-	vht_cap &= ~IEEE80211_VHTCAP_SHORT_GI_160;
-	if (sc->num_tx_chains <= 1)
-		vht_cap &= ~IEEE80211_VHTCAP_TXSTBC;
-
-	for (i = 0; i < 8; i++) {
-		txmcs_map |= (i < sc->num_tx_chains ?
-		    IEEE80211_VHT_MCS_SUPPORT_0_9 :
-		    IEEE80211_VHT_MCS_NOT_SUPPORTED) << (i * 2);
-		rxmcs_map |= (i < sc->num_rx_chains ?
-		    IEEE80211_VHT_MCS_SUPPORT_0_9 :
-		    IEEE80211_VHT_MCS_NOT_SUPPORTED) << (i * 2);
-	}
-
-	ic->ic_vhtcaps = vht_cap;
-	ic->ic_vht_rx_mcs_map = htole16(rxmcs_map);
-	ic->ic_vht_tx_mcs_map = htole16(txmcs_map);
-	ic->ic_vht_rx_highest = 0;
-	ic->ic_vht_tx_highest = 0;
-	memset(ic->ic_vht_sup_mcs, 0, sizeof(ic->ic_vht_sup_mcs));
-	for (i = 0; i < sc->num_rx_chains && i < nitems(ic->ic_vht_sup_mcs);
-	    i++)
-		ic->ic_vht_sup_mcs[i] = 0x03ff;	/* MCS 0-9 */
-
-	if ((ic->ic_userflags & IEEE80211_F_NOVHT) == 0)
-		ic->ic_flags |= IEEE80211_F_VHTON;
-
-	printf("%s: 802.11ac: fw ht_cap 0x%x vht_cap 0x%x -> htcaps 0x%x "
-	    "vhtcaps 0x%x, %d tx / %d rx chains%s\n", sc->sc_dev.dv_xname,
-	    ht_cap, cap->vht_cap, ic->ic_htcaps, ic->ic_vhtcaps,
-	    sc->num_tx_chains, sc->num_rx_chains,
-	    (ic->ic_flags & IEEE80211_F_VHTON) ? "" : " (disabled: -novht)");
-}
-
-/* ath12k_gen_ppe_thresh(): the firmware's PPE thresholds as the HE capabilities element carries them. */
-void
-qwz_gen_ppe_thresh(struct ath12k_ppe_threshold *fw_ppet, uint8_t *he_ppet)
-{
-	uint32_t numss_m1 = fw_ppet->numss_m1;
-	uint32_t nss;
-	int ru, i;
-	uint8_t bit = 7;
-
-	/* The firmware's value indexes ppet16_ppet8_ru3_ru0[8]; never trust it past that. */
-	if (numss_m1 > PSOC_HOST_MAX_NUM_SS - 1)
-		numss_m1 = PSOC_HOST_MAX_NUM_SS - 1;
-
-	he_ppet[0] = numss_m1 & IEEE80211_PPE_THRES_NSS_MASK;
-	he_ppet[0] |= (fw_ppet->ru_bit_mask <<
-	    IEEE80211_PPE_THRES_RU_INDEX_BITMASK_POS) &
-	    IEEE80211_PPE_THRES_RU_INDEX_BITMASK_MASK;
-	for (nss = 0; nss <= numss_m1; nss++) {
-		for (ru = 0; ru < 4; ru++) {
-			uint8_t val;
-
-			if ((fw_ppet->ru_bit_mask & BIT(ru)) == 0)
-				continue;
-			val = (fw_ppet->ppet16_ppet8_ru3_ru0[nss] >> (ru * 6)) &
-			    0x3f;
-			val = (uint8_t)(((val >> 3) & 0x7) | ((val & 0x7) << 3));
-			for (i = 5; i >= 0; i--) {
-				he_ppet[bit / 8] |= (uint8_t)
-				    (((val >> i) & 0x1) << ((bit % 8)));
-				bit++;
-			}
-		}
-	}
-}
-
-/*
- * macOS: the station's 802.11ax capabilities, built from the firmware's HE
- * capabilities the way ath12k_mac_copy_he_cap() (NL80211_IFTYPE_STATION),
- * ath12k_mac_set_hemcsmap() and ath12k_gen_ppe_thresh() build them for
- * mac80211.  net80211 sends them in the association request.
- *
- * OFF unless the itlwm_he=1 boot-arg left IEEE80211_F_HEON in ic_userflags
- * (AirportItlwm::start): without it this returns before touching net80211,
- * so no C_HE, no MODE_11AX in ic_modecaps and no HE element in the
- * association request.  Called before ieee80211_channel_init (which adds
- * MODE_11AX/C_HE when HEON is set) and again after qwz_mac_setup_ht_vht_cap.
- *
- * First build, deliberately narrower than ath12k: no TWT (not even the
- * requester bit ath12k sets), no 160 MHz, no 80+80, 80 MHz maps only.
- * The stream count is popcount(chain mask): sc->num_tx_chains is only set
- * later, in qwz_set_antenna().
- */
-/* ath12k_get_nss_160mhz(): how many of max_nss streams the firmware runs on a 160 MHz channel. */
-uint8_t
-qwz_get_nss_160mhz(struct ath12k_pdev_cap *cap, int max_nss)
-{
-	switch (cap->nss_ratio_info) {
-	case WMI_NSS_RATIO_1BY2_NSS:
-		return (uint8_t)(max_nss >> 1);
-	case WMI_NSS_RATIO_1_NSS:
-		return (uint8_t)max_nss;
-	case WMI_NSS_RATIO_3BY4_NSS:	/* not supported by ath12k either */
-	case WMI_NSS_RATIO_2_NSS:
-	default:
-		return 0;
-	}
-}
-
-/*
- * macOS (160 MHz): bring this station's HE capabilities in line with debug.qwz.he160. With it on, and a firmware
- * that offers HE on 160 MHz, the capabilities hold the 160 MHz channel width and the rate maps for the streams
- * the firmware runs there, and ic_vhtcaps_he160 the VHT bits that go with them; otherwise none of it, as up to
- * w2. Called when the capabilities are set up and at the start of every join macOS asks for, never during an
- * association. The association request offers 160 MHz only to a BSS the join runs it on (ni_he160_cf).
- */
-void
-qwz_he160_sync(struct ieee80211com *ic)
-{
-	struct qwz_softc *sc = (struct qwz_softc *)ic->ic_softc;
-	struct ieee80211_he_cap_elem *he = &ic->ic_he_cap_elem;
-	uint16_t tx = 0xffff, rx = 0xffff;
-	int i;
-
-	if (qwz_he160 != 0 && sc->he160_fw && (ic->ic_flags & IEEE80211_F_HEON)) {
-		for (tx = 0, rx = 0, i = 0; i < 8; i++) {
-			tx |= (i < sc->he160_txnss ? IEEE80211_HE_MCS_SUPPORT_0_11 :
-			    IEEE80211_HE_MCS_NOT_SUPPORTED) << (i * 2);
-			rx |= (i < sc->he160_rxnss ? IEEE80211_HE_MCS_SUPPORT_0_11 :
-			    IEEE80211_HE_MCS_NOT_SUPPORTED) << (i * 2);
-		}
-		he->phy_cap_info[0] |= IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
-		ic->ic_vhtcaps_he160 = sc->vht160_bits;
-	} else {
-		he->phy_cap_info[0] &= ~IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
-		ic->ic_vhtcaps_he160 = 0;
-	}
-	ic->ic_he_mcs_nss_supp.rx_mcs_160 = htole16(rx);
-	ic->ic_he_mcs_nss_supp.tx_mcs_160 = htole16(tx);
-}
-
-void
-qwz_mac_setup_he_cap(struct qwz_softc *sc, struct qwz_pdev *pdev)
-{
-	struct ieee80211com *ic = &sc->sc_ic;
-	struct ath12k_pdev_cap *cap = &pdev->cap;
-	struct ath12k_band_cap *band = NULL, *band2g = NULL;
-	struct ieee80211_he_cap_elem *he = &ic->ic_he_cap_elem;
-	uint16_t txmcs_map = 0, rxmcs_map = 0;
-	int i, ntx, nrx;
-
-	if ((ic->ic_userflags & IEEE80211_F_HEON) == 0)
-		return;
-
-	/* 5 GHz caps as the base (the superset); the 2 GHz band adds 40 MHz in 2G. */
-	if (cap->supported_bands & WMI_HOST_WLAN_5G_CAP) {
-		band = &cap->band[1];
-		if (cap->supported_bands & WMI_HOST_WLAN_2G_CAP)
-			band2g = &cap->band[0];
-	} else if (cap->supported_bands & WMI_HOST_WLAN_2G_CAP)
-		band = &cap->band[0];
-
-	if (band == NULL || (band->he_cap_info[0] == 0 &&
-	    band->he_cap_info[1] == 0 && band->he_cap_phy_info[0] == 0 &&
-	    band->he_cap_phy_info[1] == 0 && band->he_cap_phy_info[2] == 0)) {
-		qwz_log("%s: 802.11ax: firmware reports no HE capabilities "
-		    "(bands 0x%x); HE stays off\n", sc->sc_dev.dv_xname,
-		    cap->supported_bands);
-		return;
-	}
-
-	ntx = (int)hweight32(cap->tx_chain_mask);
-	nrx = (int)hweight32(cap->rx_chain_mask);
-	if (ntx < 1)
-		ntx = 1;
-	if (nrx < 1)
-		nrx = 1;
-
-	/* ath12k_mac_copy_he_cap() */
-	memset(he, 0, sizeof(*he));
-	memcpy(he->mac_cap_info, band->he_cap_info, sizeof(he->mac_cap_info));
-	memcpy(he->phy_cap_info, band->he_cap_phy_info,
-	    sizeof(he->phy_cap_info));
-	if (band2g != NULL)
-		he->phy_cap_info[0] |=
-		    ((const uint8_t *)band2g->he_cap_phy_info)[0] &
-		    IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
-
-	he->mac_cap_info[1] &= IEEE80211_HE_MAC_CAP1_TF_MAC_PAD_DUR_MASK;
-	he->phy_cap_info[0] &=
-	    IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G |
-	    IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G |
-	    IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
-	/* 80PLUS80 is not supported */
-	he->phy_cap_info[0] &=
-	    ~IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_80PLUS80_MHZ_IN_5G;
-	he->phy_cap_info[5] &=
-	    ~IEEE80211_HE_PHY_CAP5_BEAMFORMEE_NUM_SND_DIM_UNDER_80MHZ_MASK;
-	he->phy_cap_info[5] |= ntx - 1;
-
-	/* NL80211_IFTYPE_STATION; ath12k also sets TWT_REQ here, off for now. */
-	he->mac_cap_info[0] &= ~(IEEE80211_HE_MAC_CAP0_TWT_RES |
-	    IEEE80211_HE_MAC_CAP0_TWT_REQ);
-	he->phy_cap_info[9] |=
-	    IEEE80211_HE_PHY_CAP9_TX_1024_QAM_LESS_THAN_242_TONE_RU;
-
-	/*
-	 * 160 MHz, as current ath12k (ath12k_mac_set_hemcsmap, ath12k_get_nss_160mhz): offered where the firmware's
-	 * HE capabilities have it, with the stream count its NSS ratio gives. Recorded here; whether it is offered
-	 * to an AP is debug.qwz.he160's decision (qwz_he160_sync, below and at the start of every join).
-	 */
-	sc->he160_txnss = qwz_get_nss_160mhz(cap, ntx);
-	sc->he160_rxnss = qwz_get_nss_160mhz(cap, nrx);
-	sc->he160_fw = (he->phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) != 0 &&
-	    (cap->supported_bands & WMI_HOST_WLAN_5G_CAP) != 0 && sc->he160_txnss > 0 && sc->he160_rxnss > 0;
-	sc->vht160_bits = cap->vht_cap & (IEEE80211_VHTCAP_SUPP_CHAN_WIDTH_160MHZ | IEEE80211_VHTCAP_SHORT_GI_160);
-	if ((sc->vht160_bits & IEEE80211_VHTCAP_SUPP_CHAN_WIDTH_160MHZ) == 0)
-		sc->vht160_bits = 0;	/* the short guard interval bit alone means nothing */
-
-	/* ath12k_mac_set_hemcsmap(): MCS 0-11 per chain; the 160 MHz maps are set by qwz_he160_sync. */
-	for (i = 0; i < 8; i++) {
-		txmcs_map |= (i < ntx ? IEEE80211_HE_MCS_SUPPORT_0_11 :
-		    IEEE80211_HE_MCS_NOT_SUPPORTED) << (i * 2);
-		rxmcs_map |= (i < nrx ? IEEE80211_HE_MCS_SUPPORT_0_11 :
-		    IEEE80211_HE_MCS_NOT_SUPPORTED) << (i * 2);
-	}
-	ic->ic_he_mcs_nss_supp.rx_mcs_80 = htole16(rxmcs_map);
-	ic->ic_he_mcs_nss_supp.tx_mcs_80 = htole16(txmcs_map);
-	ic->ic_he_mcs_nss_supp.rx_mcs_160 = htole16(0xffff);
-	ic->ic_he_mcs_nss_supp.tx_mcs_160 = htole16(0xffff);
-	ic->ic_he_mcs_nss_supp.rx_mcs_80p80 = htole16(0xffff);
-	ic->ic_he_mcs_nss_supp.tx_mcs_80p80 = htole16(0xffff);
-
-	memset(ic->ic_ppe_thres, 0, sizeof(ic->ic_ppe_thres));
-	if (he->phy_cap_info[6] & IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT)
-		qwz_gen_ppe_thresh(&band->he_ppet, ic->ic_ppe_thres);
-
-	ic->ic_flags |= IEEE80211_F_HEON;
-	qwz_he160_sync(ic);
-	qwz_log("%s: 802.11ax: 160 MHz: firmware %s it (HE phy cap0 0x%02x, VHT cap 0x%08x, nss ratio enabled %d info %u): %u tx / %u rx streams at 160 MHz; debug.qwz.he160 %d -> %s\n",
-	    sc->sc_dev.dv_xname, sc->he160_fw ? "offers" : "does not offer", (unsigned)(band->he_cap_phy_info[0] & 0xff),
-	    cap->vht_cap, cap->nss_ratio_enabled, (unsigned)cap->nss_ratio_info, sc->he160_txnss, sc->he160_rxnss,
-	    qwz_he160, (he->phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) ? "offered to access points that run it" : "not offered");
-
-	qwz_log("%s: 802.11ax: fw bands 0x%x he mac 0x%x/0x%x phy 0x%x/0x%x/0x%x "
-	    "mcs5g 0x%x ppet nss-1 %u ru 0x%x svc11ax %d -> mac %02x%02x%02x%02x%02x%02x "
-	    "phy %02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x mcs rx 0x%04x tx 0x%04x, "
-	    "%d tx / %d rx chains, no TWT\n", sc->sc_dev.dv_xname,
-	    cap->supported_bands, band->he_cap_info[0], band->he_cap_info[1],
-	    band->he_cap_phy_info[0], band->he_cap_phy_info[1],
-	    band->he_cap_phy_info[2], cap->he_mcs, band->he_ppet.numss_m1,
-	    band->he_ppet.ru_bit_mask,
-	    isset(sc->wmi.svc_map, WMI_TLV_SERVICE_11AX) ? 1 : 0,
-	    he->mac_cap_info[0], he->mac_cap_info[1], he->mac_cap_info[2],
-	    he->mac_cap_info[3], he->mac_cap_info[4], he->mac_cap_info[5],
-	    he->phy_cap_info[0], he->phy_cap_info[1], he->phy_cap_info[2],
-	    he->phy_cap_info[3], he->phy_cap_info[4], he->phy_cap_info[5],
-	    he->phy_cap_info[6], he->phy_cap_info[7], he->phy_cap_info[8],
-	    he->phy_cap_info[9], he->phy_cap_info[10],
-	    le16toh(ic->ic_he_mcs_nss_supp.rx_mcs_80),
-	    le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80), ntx, nrx);
-}
-
 int
 qwz_mac_op_start(struct qwz_pdev *pdev)
 {
@@ -24299,6 +23728,17 @@ qwz_mac_op_start(struct qwz_pdev *pdev)
 		printf("%s: failed to enable dynamic bw for pdev %d: %d\n",
 		    sc->sc_dev.dv_xname, pdev->pdev_id, ret);
 		goto err;
+	}
+
+	if (isset(sc->wmi.svc_map, WMI_TLV_SERVICE_SPOOF_MAC_SUPPORT)) {
+		ret = qwz_wmi_scan_prob_req_oui(sc, ic->ic_myaddr,
+		    pdev->pdev_id);
+		if (ret) {
+			printf("%s: failed to set prob req oui for "
+			    "pdev %d: %i\n", sc->sc_dev.dv_xname,
+			    pdev->pdev_id, ret);
+			goto err;
+		}
 	}
 
 	ret = qwz_wmi_pdev_set_param(sc, WMI_PDEV_PARAM_ARP_AC_OVERRIDE, 0,
@@ -24337,14 +23777,12 @@ qwz_mac_op_start(struct qwz_pdev *pdev)
 	memset(ic->ic_sup_mcs, 0, sizeof(ic->ic_sup_mcs));
 	ic->ic_sup_mcs[0] = 0xff;		/* MCS 0-7 */
 	if (sc->num_rx_chains > 1)
-		ic->ic_sup_mcs[1] = 0xff;	/* MCS 8-15 */
+		ic->ic_sup_mcs[1] = 0xff;		/* MCS 8-15 */
 	if (sc->num_rx_chains > 2)
-		ic->ic_sup_mcs[2] = 0xff;	/* MCS 16-23 */
+		ic->ic_sup_mcs[2] = 0xff;		/* MCS 16-23 */
 	if (sc->num_rx_chains > 3)
-		ic->ic_sup_mcs[3] = 0xff;	/* MCS 24-31 */
-
-	qwz_mac_setup_ht_vht_cap(sc, pdev);	/* macOS: 11ac */
-	qwz_mac_setup_he_cap(sc, pdev);		/* macOS: 11ax, only with itlwm_he=1 */
+		ic->ic_sup_mcs[3] = 0xff;		/* MCS 24-31 */
+	
 
 	/* TODO: Do we need to enable ANI? */
 
@@ -24391,7 +23829,7 @@ qwz_mac_op_start(struct qwz_pdev *pdev)
 	return 0;
 err:
 #ifdef notyet
-	ar->state = ATH12K_STATE_OFF;
+	ar->state = ATH11K_STATE_OFF;
 	mutex_unlock(&ar->conf_mutex);
 #endif
 	return ret;
@@ -24453,10 +23891,10 @@ qwz_mac_op_update_vif_offload(struct qwz_softc *sc, struct qwz_pdev *pdev,
 	int ret;
 
 	param_id = WMI_VDEV_PARAM_TX_ENCAP_TYPE;
-	if (test_bit(ATH12K_FLAG_RAW_MODE, sc->sc_flags))
-		param_value = ATH12K_HW_TXRX_RAW;
+	if (test_bit(ATH11K_FLAG_RAW_MODE, sc->sc_flags))
+		param_value = ATH11K_HW_TXRX_RAW;
 	else
-		param_value = ATH12K_HW_TXRX_NATIVE_WIFI;
+		param_value = ATH11K_HW_TXRX_NATIVE_WIFI;
 
 	ret = qwz_wmi_vdev_set_param_cmd(sc, arvif->vdev_id, pdev->pdev_id,
 	    param_id, param_value);
@@ -24467,10 +23905,10 @@ qwz_mac_op_update_vif_offload(struct qwz_softc *sc, struct qwz_pdev *pdev,
 	}
 
 	param_id = WMI_VDEV_PARAM_RX_DECAP_TYPE;
-	if (test_bit(ATH12K_FLAG_RAW_MODE, sc->sc_flags))
-		param_value = ATH12K_HW_TXRX_RAW;
+	if (test_bit(ATH11K_FLAG_RAW_MODE, sc->sc_flags))
+		param_value = ATH11K_HW_TXRX_RAW;
 	else
-		param_value = ATH12K_HW_TXRX_NATIVE_WIFI;
+		param_value = ATH11K_HW_TXRX_NATIVE_WIFI;
 
 	ret = qwz_wmi_vdev_set_param_cmd(sc, arvif->vdev_id, pdev->pdev_id,
 	    param_id, param_value);
@@ -24497,7 +23935,7 @@ qwz_mac_vdev_setup_sync(struct qwz_softc *sc)
 #ifdef notyet
 	lockdep_assert_held(&ar->conf_mutex);
 #endif
-	if (QWZ_CRASHED(sc))
+	if (test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags))
 		return ESHUTDOWN;
 
 	while (!sc->vdev_setup_done) {
@@ -24514,46 +23952,10 @@ qwz_mac_vdev_setup_sync(struct qwz_softc *sc)
 }
 
 int
-qwz_mac_set_txbf_conf(struct qwz_softc *sc, struct qwz_vif *arvif,
-    int pdev_id)
+qwz_mac_set_txbf_conf(struct qwz_vif *arvif)
 {
-	uint32_t vht_cap = sc->pdevs[0].cap.vht_cap;
-	uint32_t value = 0;
-	int nsts, sound_dim;
-
-	/* ath12k_mac_set_txbf_conf(), station vdev. */
-	if (vht_cap & IEEE80211_VHTCAP_SU_BEAMFORMEE_CAPABLE) {
-		nsts = (vht_cap & IEEE80211_VHTCAP_BEAMFORMEE_STS_MASK) >>
-		    IEEE80211_VHTCAP_BEAMFORMEE_STS_SHIFT;
-		value |= FIELD_PREP(WMI_TXBF_STS_CAP_OFFSET_MASK, nsts);
-	}
-
-	if (vht_cap & IEEE80211_VHTCAP_SU_BEAMFORMER_CAPABLE) {
-		sound_dim = (vht_cap &
-		    IEEE80211_VHTCAP_SOUNDING_DIMENSIONS_MASK) >>
-		    IEEE80211_VHTCAP_SOUNDING_DIMENSIONS_SHIFT;
-		if (sound_dim > sc->num_tx_chains - 1)
-			sound_dim = sc->num_tx_chains - 1;
-		value |= FIELD_PREP(WMI_BF_SOUND_DIM_OFFSET_MASK, sound_dim);
-	}
-
-	if (!value)
-		return 0;
-
-	if (vht_cap & IEEE80211_VHTCAP_SU_BEAMFORMER_CAPABLE)
-		value |= WMI_VDEV_PARAM_TXBF_SU_TX_BFER;
-
-	if (vht_cap & IEEE80211_VHTCAP_SU_BEAMFORMEE_CAPABLE) {
-		value |= WMI_VDEV_PARAM_TXBF_SU_TX_BFEE;
-		if (vht_cap & IEEE80211_VHTCAP_MU_BEAMFORMEE_CAPABLE)
-			value |= WMI_VDEV_PARAM_TXBF_MU_TX_BFEE;
-	}
-
-	DNPRINTF(QWZ_D_MAC, "%s: vdev %d txbf 0x%x\n", __func__,
-	    arvif->vdev_id, value);
-
-	return qwz_wmi_vdev_set_param_cmd(sc, arvif->vdev_id, pdev_id,
-	    WMI_VDEV_PARAM_TXBF, value);
+	/* TX beamforming is not yet supported. */
+	return 0;
 }
 
 int
@@ -24566,9 +23968,6 @@ qwz_mac_vdev_stop(struct qwz_softc *sc, struct qwz_vif *arvif, int pdev_id)
 #if 0
 	reinit_completion(&ar->vdev_setup_done);
 #endif
-	if (!arvif->is_started)
-		return 0;
-
 	sc->vdev_setup_done = 0;
 	ret = qwz_wmi_vdev_stop(sc, arvif->vdev_id, pdev_id);
 	if (ret) {
@@ -24584,222 +23983,19 @@ qwz_mac_vdev_stop(struct qwz_softc *sc, struct qwz_vif *arvif, int pdev_id)
 		return ret;
 	}
 
-	arvif->is_started = 0;
 	if (sc->num_started_vdevs > 0)
 		sc->num_started_vdevs--;
 
 	DNPRINTF(QWZ_D_MAC, "%s: vdev vdev_id %d stopped\n", __func__,
 	    arvif->vdev_id);
 
-	if (test_bit(ATH12K_CAC_RUNNING, sc->sc_flags)) {
-		clear_bit(ATH12K_CAC_RUNNING, sc->sc_flags);
+	if (test_bit(ATH11K_CAC_RUNNING, sc->sc_flags)) {
+		clear_bit(ATH11K_CAC_RUNNING, sc->sc_flags);
 		DNPRINTF(QWZ_D_MAC, "%s: CAC Stopped for vdev %d\n", __func__,
 		    arvif->vdev_id);
 	}
 
 	return 0;
-}
-
-/*
- * Centre frequency of the 80 MHz block that holds a 5 GHz primary channel,
- * for the case where net80211 recorded none.
- */
-uint32_t
-qwz_vht80_center_freq(uint32_t freq)
-{
-	int chan = (freq - 5000) / 5, base;
-
-	if (chan >= 149)
-		base = 149 + ((chan - 149) / 16) * 16;
-	else
-		base = 36 + ((chan - 36) / 16) * 16;
-	return 5000 + (base + 6) * 5;
-}
-
-/*
- * Channel width (MHz) the vdev was started with; 0 when it is not running.
- */
-int
-qwz_vdev_width(struct qwz_vif *arvif)
-{
-	if (!arvif->is_started)
-		return 0;
-	switch (arvif->chan_mode) {
-	case MODE_11AX_HE160:		/* macOS (160 MHz): the only 160 MHz mode a vdev is started in */
-		return 160;
-	case MODE_11AC_VHT80:
-	case MODE_11AC_VHT80_2G:
-	case MODE_11AC_VHT80_80:
-	case MODE_11AC_VHT160:
-	case MODE_11AX_HE80:
-	case MODE_11AX_HE80_2G:
-	case MODE_11AX_HE80_80:
-		return 80;
-	case MODE_11NA_HT40:
-	case MODE_11NG_HT40:
-	case MODE_11AC_VHT40:
-	case MODE_11AC_VHT40_2G:
-	case MODE_11AX_HE40:
-	case MODE_11AX_HE40_2G:
-		return 40;
-	default:
-		return 20;
-	}
-}
-
-/*
- * Whether the BSS runs 40 MHz for us: the negotiated width once HT has
- * been negotiated, the HT operation element's secondary channel offset
- * before that (peer assoc runs before the association response too).
- */
-int
-qwz_node_ht40(struct qwz_softc *sc, struct ieee80211_node *ni)
-{
-	struct ieee80211com *ic = &sc->sc_ic;
-	uint8_t sco;
-
-	if (ni->ni_flags & (IEEE80211_NODE_HT | IEEE80211_NODE_VHT))
-		return ni->ni_chw == IEEE80211_CHAN_WIDTH_40;
-	if (ic->ic_userflags & IEEE80211_F_NOHT40)
-		return 0;
-	if (!IEEE80211_CHAN_40MHZ_ALLOWED(ni->ni_chan) ||
-	    !ieee80211_node_supports_ht_chan40(ni))
-		return 0;
-	sco = ni->ni_htop0 & IEEE80211_HTOP0_SCO_MASK;
-	return (sco == IEEE80211_HTOP0_SCO_SCA ||
-	    sco == IEEE80211_HTOP0_SCO_SCB);
-}
-
-/*
- * Fill in the channel part of a vdev start request from the BSS node:
- * frequency, centre frequencies and WMI phy mode.  Also used by qwz_run()
- * to see whether the running vdev needs a restart after association
- * settled the channel width (VHT80 is only negotiated there).
- */
-void
-qwz_mac_vdev_chan_args(struct qwz_softc *sc, struct ieee80211_node *ni,
-    struct wmi_vdev_start_req_arg *arg)
-{
-	struct ieee80211_channel *chan = ni->ni_chan;
-	uint32_t cf40 = chan->ic_freq;
-	uint8_t sco = IEEE80211_HTOP0_SCO_SCN;
-	int ht40 = 0;
-
-	arg->channel.freq = chan->ic_freq;
-	arg->channel.band_center_freq1 = chan->ic_freq;
-	arg->channel.band_center_freq2 = chan->ic_freq;
-	arg->channel.allow_ht = false;
-	arg->channel.allow_vht = false;
-
-	if (qwz_node_ht40(sc, ni)) {
-		sco = ni->ni_htop0 & IEEE80211_HTOP0_SCO_MASK;
-		if (sco == IEEE80211_HTOP0_SCO_SCA) {
-			cf40 = chan->ic_freq + 10;
-			ht40 = 1;
-		} else if (sco == IEEE80211_HTOP0_SCO_SCB) {
-			cf40 = chan->ic_freq - 10;
-			ht40 = 1;
-		}
-	}
-
-	if ((ni->ni_flags & IEEE80211_NODE_VHT) &&
-	    IEEE80211_IS_CHAN_5GHZ(chan) &&
-	    (chan->ic_flags & IEEE80211_CHAN_VHT)) {
-		arg->channel.allow_ht = true;
-		arg->channel.allow_vht = true;
-		switch (ni->ni_chw) {
-		case IEEE80211_CHAN_WIDTH_80:
-		case IEEE80211_CHAN_WIDTH_80P80:
-		case IEEE80211_CHAN_WIDTH_160:
-			/* VHT160/80+80 are not advertised: stay in the
-			 * 80 MHz segment that holds the primary channel. */
-			arg->channel.mode = MODE_11AC_VHT80;
-			if (chan->ic_center_freq1 == 0)
-				arg->channel.band_center_freq1 =
-				    qwz_vht80_center_freq(chan->ic_freq);
-			else if (ni->ni_chw == IEEE80211_CHAN_WIDTH_160)
-				arg->channel.band_center_freq1 =
-				    chan->ic_freq > chan->ic_center_freq1 ?
-				    chan->ic_center_freq1 + 40 :
-				    chan->ic_center_freq1 - 40;
-			else
-				arg->channel.band_center_freq1 =
-				    chan->ic_center_freq1;
-			break;
-		case IEEE80211_CHAN_WIDTH_40:
-			if (ht40) {
-				arg->channel.mode = MODE_11AC_VHT40;
-				arg->channel.band_center_freq1 = cf40;
-			} else
-				arg->channel.mode = MODE_11AC_VHT20;
-			break;
-		default:
-			arg->channel.mode = MODE_11AC_VHT20;
-			break;
-		}
-	} else if (ieee80211_node_supports_ht(ni) &&
-	    (chan->ic_flags & IEEE80211_CHAN_HT)) {
-		arg->channel.allow_ht = true;
-		if (ht40) {
-			arg->channel.band_center_freq1 = cf40;
-			arg->channel.mode = IEEE80211_IS_CHAN_5GHZ(chan) ?
-			    MODE_11NA_HT40 : MODE_11NG_HT40;
-		} else
-			arg->channel.mode = IEEE80211_IS_CHAN_5GHZ(chan) ?
-			    MODE_11NA_HT20 : MODE_11NG_HT20;
-	} else if (IEEE80211_IS_CHAN_5GHZ(chan))
-		arg->channel.mode = MODE_11A;
-	else if (ni->ni_flags & IEEE80211_NODE_ERP)
-		arg->channel.mode = MODE_11G;
-	else
-		arg->channel.mode = MODE_11B;
-
-	/*
-	 * macOS: an HE BSS (qwz_auth decided from the scan-time elements, so
-	 * only with itlwm_he=1 and debug.qwz.he=1) starts the vdev in the HE
-	 * phy mode of the width chosen above, centre frequencies unchanged.
-	 * ath12k starts station vdevs in an HE/EHT mode whatever the AP runs;
-	 * a peer may still end up VHT on an HE vdev.
-	 */
-	if (sc->sc_vif.he_bss && arg->channel.allow_ht) {
-		switch (arg->channel.mode) {
-		case MODE_11AC_VHT80:
-			arg->channel.mode = MODE_11AX_HE80;
-			break;
-		case MODE_11AC_VHT40:
-		case MODE_11NA_HT40:
-			arg->channel.mode = MODE_11AX_HE40;
-			break;
-		case MODE_11AC_VHT20:
-		case MODE_11NA_HT20:
-			arg->channel.mode = MODE_11AX_HE20;
-			break;
-		case MODE_11NG_HT40:
-			arg->channel.mode = MODE_11AX_HE40_2G;
-			break;
-		case MODE_11NG_HT20:
-			arg->channel.mode = MODE_11AX_HE20_2G;
-			break;
-		default:
-			break;
-		}
-		/*
-		 * macOS (160 MHz): qwz_auth found that this HE join runs on the BSS's 160 MHz channel. The centre
-		 * given here is the 160 MHz one; qwz_wmi_put_wmi_channel derives the primary 80 MHz centre from it,
-		 * as ath12k does.
-		 */
-		if (ni->ni_he160_cf != 0 && ni->ni_chw == IEEE80211_CHAN_WIDTH_160 &&
-		    IEEE80211_IS_CHAN_5GHZ(chan) && arg->channel.mode == MODE_11AX_HE80) {
-			arg->channel.mode = MODE_11AX_HE160;
-			arg->channel.band_center_freq1 = ni->ni_he160_cf;
-		}
-		if (arg->channel.mode >= MODE_11AX_HE20 &&
-		    arg->channel.mode <= MODE_11AX_HE80_2G) {
-			arg->channel.allow_he = true;
-			if (IEEE80211_IS_CHAN_5GHZ(chan))
-				arg->channel.allow_vht = true;
-		}
-	}
 }
 
 int
@@ -24809,6 +24005,7 @@ qwz_mac_vdev_start_restart(struct qwz_softc *sc, struct qwz_vif *arvif,
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ieee80211_channel *chan = ic->ic_bss->ni_chan;
 	struct wmi_vdev_start_req_arg arg = {};
+	uint8_t sco = IEEE80211_HTOP0_SCO_SCN;
 	int ret = 0;
 #ifdef notyet
 	lockdep_assert_held(&ar->conf_mutex);
@@ -24820,7 +24017,35 @@ qwz_mac_vdev_start_restart(struct qwz_softc *sc, struct qwz_vif *arvif,
 	arg.dtim_period = ic->ic_dtim_period;
 	arg.bcn_intval = ic->ic_lintval;
 
-	qwz_mac_vdev_chan_args(sc, ic->ic_bss, &arg);
+	arg.channel.freq = chan->ic_freq;
+	arg.channel.band_center_freq1 = chan->ic_freq;
+	arg.channel.band_center_freq2 = chan->ic_freq;
+
+	/* Deduce a legacy mode based on the channel characteristics. */
+	if (ieee80211_node_supports_ht(ic->ic_bss) &&
+	    (chan->ic_flags & IEEE80211_CHAN_HT)) {
+		arg.channel.allow_ht = 1;
+		if (IEEE80211_CHAN_40MHZ_ALLOWED(chan) &&
+		    ieee80211_node_supports_ht_chan40(ic->ic_bss))
+			sco = ic->ic_bss->ni_htop0 &
+			    IEEE80211_HTOP0_SCO_MASK;
+		if (sco == IEEE80211_HTOP0_SCO_SCA) {
+			arg.channel.band_center_freq1 = chan->ic_freq + 10;
+			arg.channel.mode = IEEE80211_IS_CHAN_5GHZ(chan) ?
+			    MODE_11NA_HT40 : MODE_11NG_HT40;
+		} else if (sco == IEEE80211_HTOP0_SCO_SCB) {
+			arg.channel.band_center_freq1 = chan->ic_freq - 10;
+			arg.channel.mode = IEEE80211_IS_CHAN_5GHZ(chan) ?
+			    MODE_11NA_HT40 : MODE_11NG_HT40;
+		} else
+			arg.channel.mode = IEEE80211_IS_CHAN_5GHZ(chan) ?
+			    MODE_11NA_HT20 : MODE_11NG_HT20;
+	} else if (IEEE80211_IS_CHAN_5GHZ(chan))
+		arg.channel.mode = MODE_11A;
+	else if (ic->ic_bss->ni_flags & IEEE80211_NODE_ERP)
+		arg.channel.mode = MODE_11G;
+	else
+		arg.channel.mode = MODE_11B;
 
 	arg.channel.min_power = 0;
 	arg.channel.max_power = 20; /* XXX */
@@ -24865,10 +24090,6 @@ qwz_mac_vdev_start_restart(struct qwz_softc *sc, struct qwz_vif *arvif,
 	    __func__, arg.vdev_id, arg.channel.freq,
 	    qwz_wmi_phymode_str(arg.channel.mode));
 
-	/* M0 (C27): the parameter set of every vdev start and restart (the MCC and channel-width suspects) */
-	qwz_log("qwz: evt: vdev %u %s: freq %u cfreq1 %u mode %u passive %u max_power %u dtim %u bcn_intval %u\n", arg.vdev_id,
-	    restart ? "restart" : "start", arg.channel.freq, arg.channel.band_center_freq1, (unsigned int)arg.channel.mode,
-	    (unsigned int)arg.channel.passive, arg.channel.max_power, arg.dtim_period, arg.bcn_intval);
 	sc->vdev_setup_done = 0;
 	ret = qwz_wmi_vdev_start(sc, &arg, pdev_id, restart);
 	if (ret) {
@@ -24887,9 +24108,6 @@ qwz_mac_vdev_start_restart(struct qwz_softc *sc, struct qwz_vif *arvif,
 
 	if (!restart)
 		sc->num_started_vdevs++;
-	arvif->is_started = 1;
-	arvif->chan_mode = arg.channel.mode;
-	arvif->chan_cfreq1 = arg.channel.band_center_freq1;
 
 	DNPRINTF(QWZ_D_MAC, "%s: vdev %d started\n", __func__, arvif->vdev_id);
 
@@ -24904,13 +24122,13 @@ qwz_mac_vdev_start_restart(struct qwz_softc *sc, struct qwz_vif *arvif,
 	if (arvif->vdev_type == WMI_VDEV_TYPE_AP &&
 	    chandef->chan->dfs_cac_ms &&
 	    chandef->chan->dfs_state == NL80211_DFS_USABLE) {
-		set_bit(ATH12K_CAC_RUNNING, &ar->dev_flags);
-		ath12k_dbg(ab, ATH12K_DBG_MAC,
+		set_bit(ATH11K_CAC_RUNNING, &ar->dev_flags);
+		ath11k_dbg(ab, ATH11K_DBG_MAC,
 			   "CAC Started in chan_freq %d for vdev %d\n",
 			   arg.channel.freq, arg.vdev_id);
 	}
 #endif
-	ret = qwz_mac_set_txbf_conf(sc, arvif, pdev_id);
+	ret = qwz_mac_set_txbf_conf(arvif);
 	if (ret)
 		printf("%s: failed to set txbf conf for vdev %d: %d\n",
 		    sc->sc_dev.dv_xname, arvif->vdev_id, ret);
@@ -24931,36 +24149,13 @@ qwz_mac_vdev_start(struct qwz_softc *sc, struct qwz_vif *arvif, int pdev_id)
 }
 
 void
-qwz_vif_purge(struct qwz_softc *sc)
-{
-	struct qwz_txmgmt_queue *txmgmt = &sc->sc_vif.txmgmt;
-	int i;
-
-	for (i = 0; i < nitems(txmgmt->data); i++) {
-		struct qwz_tx_data *tx_data = &txmgmt->data[i];
-
-		if (tx_data->m) {
-			bus_dmamap_sync(sc->sc_dmat, tx_data->map, 0,
-			    tx_data->map->dm_mapsize, BUS_DMASYNC_POSTWRITE);
-			bus_dmamap_unload(sc->sc_dmat, tx_data->map);
-			m_freem(tx_data->m);
-			tx_data->m = NULL;
-		}
-		if (tx_data->ni) {
-			ieee80211_release_node(&sc->sc_ic, tx_data->ni);
-			tx_data->ni = NULL;
-		}
-	}
-	txmgmt->cur = txmgmt->queued = 0;
-}
-
-void
 qwz_vif_free(struct qwz_softc *sc)
 {
-	struct qwz_txmgmt_queue *txmgmt = &sc->sc_vif.txmgmt;
+	struct qwz_vif *arvif = &sc->sc_vif;
+	struct qwz_txmgmt_queue *txmgmt;
 	int i;
 
-	qwz_vif_purge(sc);
+	txmgmt = &arvif->txmgmt;
 	for (i = 0; i < nitems(txmgmt->data); i++) {
 		struct qwz_tx_data *tx_data = &txmgmt->data[i];
 
@@ -24971,16 +24166,15 @@ qwz_vif_free(struct qwz_softc *sc)
 	}
 }
 
-int
+int 
 qwz_vif_alloc(struct qwz_softc *sc)
 {
 	struct qwz_vif *arvif = &sc->sc_vif;
-	struct qwz_txmgmt_queue *txmgmt;
+	struct qwz_txmgmt_queue *txmgmt; 
 	int i, ret = 0;
 	const bus_size_t size = IEEE80211_MAX_LEN;
 
-	arvif->bank_id = -1;
-
+	/* Allocate DMA maps used when sending management frames. */
 	txmgmt = &arvif->txmgmt;
 	for (i = 0; i < nitems(txmgmt->data); i++) {
 		struct qwz_tx_data *tx_data = &txmgmt->data[i];
@@ -24989,7 +24183,7 @@ qwz_vif_alloc(struct qwz_softc *sc)
 		    BUS_DMA_WAITOK | BUS_DMA_ALLOCNOW, &tx_data->map);
 		if (ret) {
 			qwz_vif_free(sc);
-			return ret;
+			return ENOMEM;
 		}
 	}
 
@@ -25019,25 +24213,22 @@ qwz_mac_op_add_interface(struct qwz_pdev *pdev)
 #if 0
 	if (vif->type == NL80211_IFTYPE_AP &&
 	    ar->num_peers > (ar->max_num_peers - 1)) {
-		ath12k_warn(ab, "failed to create vdev due to insufficient peer entry resource in firmware\n");
+		ath11k_warn(ab, "failed to create vdev due to insufficient peer entry resource in firmware\n");
 		ret = -ENOBUFS;
 		goto err;
 	}
 #endif
-	if (sc->num_created_vdevs > (TARGET_NUM_VDEVS - 1)) {
+	if (sc->num_created_vdevs > (TARGET_NUM_VDEVS(sc) - 1)) {
 		printf("%s: failed to create vdev %u, reached vdev limit %d\n",
 		    sc->sc_dev.dv_xname, sc->num_created_vdevs,
-		    TARGET_NUM_VDEVS);
+		    TARGET_NUM_VDEVS(sc));
 		ret = EBUSY;
 		goto err;
 	}
 
-	/* Management DMA maps persist across firmware VDEV creation. */
-	memset(arvif, 0, offsetof(struct qwz_vif, txmgmt));
-	arvif->bank_id = -1;
 #if 0
 	INIT_DELAYED_WORK(&arvif->connection_loss_work,
-			  ath12k_mac_vif_sta_connection_loss_work);
+			  ath11k_mac_vif_sta_connection_loss_work);
 	for (i = 0; i < ARRAY_SIZE(arvif->bitrate_mask.control); i++) {
 		arvif->bitrate_mask.control[i].legacy = 0xffffffff;
 		arvif->bitrate_mask.control[i].gi = 0;
@@ -25104,14 +24295,12 @@ qwz_mac_op_add_interface(struct qwz_pdev *pdev)
 		goto err;
 	}
 
-#ifdef __APPLE__
-	IEEE80211_ADDR_COPY(arvif->vdev_addr, ic->ic_myaddr);
-#endif
 	sc->num_created_vdevs++;
 	DNPRINTF(QWZ_D_MAC, "%s: vdev %s created, vdev_id %d\n", __func__,
 	    ether_sprintf(ic->ic_myaddr), arvif->vdev_id);
 	sc->allocated_vdev_map |= 1U << arvif->vdev_id;
 	sc->free_vdev_map &= ~(1U << arvif->vdev_id);
+
 	ret = qwz_mac_op_update_vif_offload(sc, pdev, arvif);
 	if (ret)
 		goto err_vdev_del;
@@ -25132,21 +24321,21 @@ qwz_mac_op_add_interface(struct qwz_pdev *pdev)
 		peer_param.vdev_id = arvif->vdev_id;
 		peer_param.peer_addr = vif->addr;
 		peer_param.peer_type = WMI_PEER_TYPE_DEFAULT;
-		ret = ath12k_peer_create(ar, arvif, NULL, &peer_param);
+		ret = ath11k_peer_create(ar, arvif, NULL, &peer_param);
 		if (ret) {
-			ath12k_warn(ab, "failed to vdev %d create peer for AP: %d\n",
+			ath11k_warn(ab, "failed to vdev %d create peer for AP: %d\n",
 				    arvif->vdev_id, ret);
 			goto err_vdev_del;
 		}
 
-		ret = ath12k_mac_set_kickout(arvif);
+		ret = ath11k_mac_set_kickout(arvif);
 		if (ret) {
-			ath12k_warn(ar->ab, "failed to set vdev %i kickout parameters: %d\n",
+			ath11k_warn(ar->ab, "failed to set vdev %i kickout parameters: %d\n",
 				    arvif->vdev_id, ret);
 			goto err_peer_del;
 		}
 
-		ath12k_mac_11d_scan_stop_all(ar->ab);
+		ath11k_mac_11d_scan_stop_all(ar->ab);
 		break;
 #endif
 	case WMI_VDEV_TYPE_STA:
@@ -25191,12 +24380,12 @@ qwz_mac_op_add_interface(struct qwz_pdev *pdev)
 
 		if (isset(sc->wmi.svc_map, WMI_TLV_SERVICE_11D_OFFLOAD)) {
 			sc->completed_11d_scan = 0;
-			sc->state_11d = ATH12K_11D_PREPARING;
+			sc->state_11d = ATH11K_11D_PREPARING;
 		}
 		break;
 #if 0
 	case WMI_VDEV_TYPE_MONITOR:
-		set_bit(ATH12K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags);
+		set_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags);
 		break;
 #endif
 	default:
@@ -25224,10 +24413,10 @@ qwz_mac_op_add_interface(struct qwz_pdev *pdev)
 	qwz_dp_vdev_tx_attach(sc, pdev, arvif);
 #if 0
 	if (vif->type != NL80211_IFTYPE_MONITOR &&
-	    test_bit(ATH12K_FLAG_MONITOR_CONF_ENABLED, &ar->monitor_flags)) {
-		ret = ath12k_mac_monitor_vdev_create(ar);
+	    test_bit(ATH11K_FLAG_MONITOR_CONF_ENABLED, &ar->monitor_flags)) {
+		ret = ath11k_mac_monitor_vdev_create(ar);
 		if (ret)
-			ath12k_warn(ar->ab, "failed to create monitor vdev during add interface: %d",
+			ath11k_warn(ar->ab, "failed to create monitor vdev during add interface: %d",
 				    ret);
 	}
 
@@ -25249,7 +24438,6 @@ err_peer_del:
 #endif
 err_vdev_del:
 	qwz_mac_vdev_delete(sc, arvif);
-
 err:
 #ifdef notyet
 	mutex_unlock(&ar->conf_mutex);
@@ -25294,28 +24482,6 @@ qwz_init_task(void *arg)
 		return;
 	}
 
-	/*
-	 * M0 (C05): do not run the legacy one-shot recovery beside the engine
-	 * (with recover=0 or m0=0 DEAD is never set, so the legacy path is
-	 * unchanged).
-	 */
-	if (qwz_is_dead(sc)) {
-		qwz_log("qwz: life: init_task: firmware DEAD: the engine restarts it, not this task\n");
-		rw_exit(&sc->ioctl_rwl);
-		splx(s);
-		return;
-	}
-
-	/*
-	 * awdl-m0-m1 hold mode (debug.qwz.monhold): the faked IFF_RUNNING would make this task stop the interface and start the station,
-	 * which ends the capture cell. ItlQwz's enableGated and disableGated own the hold flag.
-	 */
-	if (qwz_mon_holding(&sc->sc_ic)) {
-		rw_exit(&sc->ioctl_rwl);
-		splx(s);
-		return;
-	}
-
 	if (ifp->if_flags & IFF_RUNNING)
 		qwz_stop(ifp);
 
@@ -25329,12 +24495,6 @@ qwz_init_task(void *arg)
 void
 qwz_mac_11d_scan_start(struct qwz_softc *sc, struct qwz_vif *arvif)
 {
-/*
- * XXX:
- * The 802.11d scanning command is currently causing a firmware error,
- * hence disabling this function for now.
- */
-#if 0
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct wmi_11d_scan_start_params param;
 	int ret;
@@ -25372,17 +24532,16 @@ qwz_mac_11d_scan_start(struct qwz_softc *sc, struct qwz_vif *arvif)
 		}
 	} else {
 		sc->vdev_id_11d_scan = arvif->vdev_id;
-		if (sc->state_11d == ATH12K_11D_PREPARING)
-			sc->state_11d = ATH12K_11D_RUNNING;
+		if (sc->state_11d == ATH11K_11D_PREPARING)
+			sc->state_11d = ATH11K_11D_RUNNING;
 	}
 fin:
-	if (sc->state_11d == ATH12K_11D_PREPARING) {
-		sc->state_11d = ATH12K_11D_IDLE;
+	if (sc->state_11d == ATH11K_11D_PREPARING) {
+		sc->state_11d = ATH11K_11D_IDLE;
 		sc->completed_11d_scan = 0;
 	}
 #ifdef notyet
 	mutex_unlock(&ar->ab->vdev_id_11d_lock);
-#endif
 #endif
 }
 
@@ -25391,40 +24550,32 @@ qwz_mac_scan_finish(struct qwz_softc *sc)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ifnet *ifp = &ic->ic_if;
-	enum ath12k_scan_state ostate;
+	enum ath11k_scan_state ostate;
 
 #ifdef notyet
 	lockdep_assert_held(&ar->data_lock);
 #endif
 	ostate = sc->scan.state;
-#ifdef __APPLE__
-	if (ostate != ATH12K_SCAN_IDLE && qwz_awdltx_eff >= 2)	/* WP4 (M2a): a frame with tx_params is RAW on a non-pausable TID: the lane stays closed to those 30 ms after a scan */
-		sc->sc_awdl_pool.scan_end_ns = getnsecuptime();
-#endif
 	switch (ostate) {
-	case ATH12K_SCAN_IDLE:
+	case ATH11K_SCAN_IDLE:
 		break;
-	case ATH12K_SCAN_RUNNING:
-	case ATH12K_SCAN_ABORTING:
+	case ATH11K_SCAN_RUNNING:
+	case ATH11K_SCAN_ABORTING:
 #if 0
 		if (ar->scan.is_roc && ar->scan.roc_notify)
 			ieee80211_remain_on_channel_expired(ar->hw);
 		fallthrough;
 #endif
-	case ATH12K_SCAN_STARTING:
-		sc->scan.state = ATH12K_SCAN_IDLE;
+	case ATH11K_SCAN_STARTING:
+		sc->scan.state = ATH11K_SCAN_IDLE;
 		sc->scan_channel = 0;
 		sc->scan.roc_freq = 0;
-		qwz_mon_radio_scan_finished(sc);
-		qwz_mon_scanfix_scan_finished(sc);	/* W9: a same-channel AirDrop cell is put back after this scan */
 
 		timeout_del(&sc->scan.timeout);
-		wakeup(&sc->scan.state);
 		if (!sc->scan.is_roc)
 			ieee80211_end_scan(ifp);
-#if 0
-		complete_all(&ar->scan.completed);
-#endif
+
+		wakeup(&sc->scan.state);
 		break;
 	}
 }
@@ -25448,111 +24599,98 @@ qwz_mac_get_rate_hw_value(struct ieee80211com *ic,
 
 	switch (bitrate) {
 	case 2:
-		hw_value = ATH12K_HW_RATE_CCK_LP_1M;
+		hw_value = ATH11K_HW_RATE_CCK_LP_1M;
 		break;
 	case 4:
 		if (shortpre)
-			hw_value = ATH12K_HW_RATE_CCK_SP_2M;
+			hw_value = ATH11K_HW_RATE_CCK_SP_2M;
 		else
-			hw_value = ATH12K_HW_RATE_CCK_LP_2M;
+			hw_value = ATH11K_HW_RATE_CCK_LP_2M;
 		break;
 	case 11:
 		if (shortpre)
-			hw_value = ATH12K_HW_RATE_CCK_SP_5_5M;
+			hw_value = ATH11K_HW_RATE_CCK_SP_5_5M;
 		else
-			hw_value = ATH12K_HW_RATE_CCK_LP_5_5M;
+			hw_value = ATH11K_HW_RATE_CCK_LP_5_5M;
 		break;
 	case 22:
 		if (shortpre)
-			hw_value = ATH12K_HW_RATE_CCK_SP_11M;
+			hw_value = ATH11K_HW_RATE_CCK_SP_11M;
 		else
-			hw_value = ATH12K_HW_RATE_CCK_LP_11M;
+			hw_value = ATH11K_HW_RATE_CCK_LP_11M;
 		break;
 	case 12:
-		hw_value = ATH12K_HW_RATE_OFDM_6M;
+		hw_value = ATH11K_HW_RATE_OFDM_6M;
 		break;
 	case 18:
-		hw_value = ATH12K_HW_RATE_OFDM_9M;
+		hw_value = ATH11K_HW_RATE_OFDM_9M;
 		break;
 	case 24:
-		hw_value = ATH12K_HW_RATE_OFDM_12M;
+		hw_value = ATH11K_HW_RATE_OFDM_12M;
 		break;
 	case 36:
-		hw_value = ATH12K_HW_RATE_OFDM_18M;
+		hw_value = ATH11K_HW_RATE_OFDM_18M;
 		break;
 	case 48:
-		hw_value = ATH12K_HW_RATE_OFDM_24M;
+		hw_value = ATH11K_HW_RATE_OFDM_24M;
 		break;
 	case 72:
-		hw_value = ATH12K_HW_RATE_OFDM_36M;
+		hw_value = ATH11K_HW_RATE_OFDM_36M;
 		break;
 	case 96:
-		hw_value = ATH12K_HW_RATE_OFDM_48M;
+		hw_value = ATH11K_HW_RATE_OFDM_48M;
 		break;
 	case 108:
-		hw_value = ATH12K_HW_RATE_OFDM_54M;
+		hw_value = ATH11K_HW_RATE_OFDM_54M;
 		break;
 	default:
 		return -1;
 	}
 
-	return ATH12K_HW_RATE_CODE(hw_value, 0, preamble);
+	return ATH11K_HW_RATE_CODE(hw_value, 0, preamble);
 }
 
 int
 qwz_peer_delete(struct qwz_softc *sc, uint32_t vdev_id, uint8_t pdev_id,
-    struct ath12k_peer *peer)
+    struct ath11k_peer *peer)
 {
 	int ret;
 
-	if (!peer->delete_pending) {
-		peer->delete_pending = 1;
-		ret = qwz_wmi_send_peer_delete_cmd(sc, peer->addr, vdev_id,
-		    pdev_id);
-		if (ret) {
-			peer->delete_pending = 0;
-			if (ret != ESHUTDOWN)	/* M0.1 (F3) */
-				printf("%s: failed to delete peer vdev_id %d addr %s "
-				    "ret %d\n", sc->sc_dev.dv_xname, vdev_id,
-				    ether_sprintf(peer->addr), ret);
-			return ret;
-		}
-	}
+	sc->peer_mapped = 0;
+	sc->peer_delete_done = 0;
 
-	while (peer->is_mapped) {
-		ret = tsleep_nsec(&sc->peer_mapped, 0, "qwzpeer",
-		    SEC_TO_NSEC(3));
-		if (ret) {
-			if (ret != ESHUTDOWN)	/* M0.1 (F3) */
-				printf("%s: peer delete unmap timeout\n",
-				    sc->sc_dev.dv_xname);
-			return ret;
-		}
-	}
-
-	while (!peer->delete_done) {
-		ret = tsleep_nsec(&sc->peer_delete_done, 0, "qwzpeerd",
-		    SEC_TO_NSEC(3));
-		if (ret) {
-			if (ret != ESHUTDOWN)	/* M0.1 (F3) */
-				printf("%s: peer delete command timeout\n",
-				    sc->sc_dev.dv_xname);
-			return ret;
-		}
-	}
-
-	ret = qwz_peer_rx_tid_cleanup(sc, peer);
+	ret = qwz_wmi_send_peer_delete_cmd(sc, peer->addr, vdev_id, pdev_id);
 	if (ret) {
-		if (ret != ESHUTDOWN)	/* M0.1 (F3) */
-			printf("%s: failed to retire peer RX queues: %d\n",
-			    sc->sc_dev.dv_xname, ret);
+		printf("%s: failed to delete peer vdev_id %d addr %s ret %d\n",
+		    sc->sc_dev.dv_xname, vdev_id, ether_sprintf(peer->addr),
+		    ret);
 		return ret;
 	}
 
+	while (!sc->peer_mapped) {
+		ret = tsleep_nsec(&sc->peer_mapped, 0, "qwzpeer",
+		    SEC_TO_NSEC(3));
+		if (ret) {
+			printf("%s: peer delete unmap timeout\n",
+			    sc->sc_dev.dv_xname);
+			return ret;
+		}
+	}
+
+	while (!sc->peer_delete_done) {
+		ret = tsleep_nsec(&sc->peer_delete_done, 0, "qwzpeerd",
+		    SEC_TO_NSEC(3));
+		if (ret) {
+			printf("%s: peer delete command timeout\n",
+			    sc->sc_dev.dv_xname);
+			return ret;
+		}
+	}
+
 	TAILQ_REMOVE(&sc->peers, peer, entry);
+	sc->num_peers--;
 	qwz_node_clear_peer_id(sc, peer);
 	free(peer, M_DEVBUF, sizeof(*peer));
-	sc->num_peers--;
 	return 0;
 }
 
@@ -25560,28 +24698,51 @@ int
 qwz_peer_create(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
     struct ieee80211_node *ni, struct peer_create_params *param)
 {
+	struct ieee80211com *ic = &sc->sc_ic;
 	struct qwz_node *nq = (struct qwz_node *)ni;
-	struct ath12k_peer *peer;
+	struct ath11k_peer *peer;
 	int ret;
-
-	if (sc->num_peers >= qwz_core_get_max_peers_per_radio(sc))
+#ifdef notyet
+	lockdep_assert_held(&ar->conf_mutex);
+#endif
+	if (sc->num_peers > (TARGET_NUM_PEERS_PDEV(sc) - 1)) {
+		DPRINTF("%s: failed to create peer due to insufficient "
+		    "peer entry resource in firmware\n", __func__);
 		return ENOBUFS;
-	/* One BSS peer per vdev; awdl0's peers live on their own vdev. */
-	TAILQ_FOREACH(peer, &sc->peers, entry)
-		if (peer->vdev_id == param->vdev_id)
-			return EBUSY;
+	}
+#ifdef notyet
+	mutex_lock(&ar->ab->tbl_mtx_lock);
+	spin_lock_bh(&ar->ab->base_lock);
+#endif
+	peer = qwz_peer_find_by_id(sc, nq->peer_id);
+	if (peer) {
+		if (peer->peer_id != HAL_INVALID_PEERID &&
+		    peer->vdev_id == param->vdev_id) {
+#ifdef notyet
+			spin_unlock_bh(&ar->ab->base_lock);
+			mutex_unlock(&ar->ab->tbl_mtx_lock);
+#endif
+			return EINVAL;
+		}
+#if 0
+		/* Assume sta is transitioning to another band.
+		 * Remove here the peer from rhash.
+		 */
+		ath11k_peer_rhash_delete(ar->ab, peer);
+#endif
+	} else {
+		peer = malloc(sizeof(*peer), M_DEVBUF, M_ZERO | M_NOWAIT);
+		if (peer == NULL)
+			return ENOMEM;
 
-	peer = malloc(sizeof(*peer), M_DEVBUF, M_ZERO | M_NOWAIT);
-	if (peer == NULL)
-		return ENOMEM;
-	peer->peer_id = HAL_INVALID_PEERID;
-	peer->sec_type = HAL_ENCRYPT_TYPE_OPEN;
-	peer->sec_type_grp = HAL_ENCRYPT_TYPE_OPEN;
-	peer->vdev_id = param->vdev_id;
-	peer->pdev_id = pdev_id;
-	IEEE80211_ADDR_COPY(peer->addr, param->peer_addr);
-	TAILQ_INSERT_TAIL(&sc->peers, peer, entry);
-	sc->num_peers++;
+		peer->peer_id = HAL_INVALID_PEERID;
+		TAILQ_INSERT_TAIL(&sc->peers, peer, entry);
+		sc->num_peers++;
+	}
+#ifdef notyet
+	spin_unlock_bh(&ar->ab->base_lock);
+	mutex_unlock(&ar->ab->tbl_mtx_lock);
+#endif
 	sc->peer_mapped = 0;
 
 	ret = qwz_wmi_send_peer_create_cmd(sc, pdev_id, param);
@@ -25594,11 +24755,13 @@ qwz_peer_create(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 		return ret;
 	}
 
-	while (peer->peer_id == HAL_INVALID_PEERID) {
+	while (!sc->peer_mapped) {
 		ret = tsleep_nsec(&sc->peer_mapped, 0, "qwzpeer",
 		    SEC_TO_NSEC(3));
 		if (ret) {
-			/* Firmware may still own this peer after a timeout. */
+			TAILQ_REMOVE(&sc->peers, peer, entry);
+			sc->num_peers--;
+			free(peer, M_DEVBUF, sizeof(*peer));
 			printf("%s: peer create command timeout\n",
 			    sc->sc_dev.dv_xname);
 			return ret;
@@ -25606,36 +24769,114 @@ qwz_peer_create(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 	}
 
 	nq->peer_id = peer->peer_id;
+
+#ifdef notyet
+	mutex_lock(&ar->ab->tbl_mtx_lock);
+	spin_lock_bh(&ar->ab->base_lock);
+#endif
+#if 0
+	peer = ath11k_peer_find(ar->ab, param->vdev_id, param->peer_addr);
+	if (!peer) {
+		spin_unlock_bh(&ar->ab->base_lock);
+		mutex_unlock(&ar->ab->tbl_mtx_lock);
+		ath11k_warn(ar->ab, "failed to find peer %pM on vdev %i after creation\n",
+			    param->peer_addr, param->vdev_id);
+
+		ret = -ENOENT;
+		goto cleanup;
+	}
+
+	ret = ath11k_peer_rhash_add(ar->ab, peer);
+	if (ret) {
+		spin_unlock_bh(&ar->ab->base_lock);
+		mutex_unlock(&ar->ab->tbl_mtx_lock);
+		goto cleanup;
+	}
+#endif
+	peer->pdev_id = pdev_id;
+#if 0
+	peer->sta = sta;
+#endif
+	if (ic->ic_opmode == IEEE80211_M_STA) {
+		arvif->ast_hash = peer->ast_hash;
+		arvif->ast_idx = peer->hw_peer_id;
+	}
+
+	peer->sec_type = HAL_ENCRYPT_TYPE_OPEN;
+	peer->sec_type_grp = HAL_ENCRYPT_TYPE_OPEN;
+#if 0
+	if (sta) {
+		struct ath11k_sta *arsta = (struct ath11k_sta *)sta->drv_priv;
+		arsta->tcl_metadata |= FIELD_PREP(HTT_TCL_META_DATA_TYPE, 0) |
+				       FIELD_PREP(HTT_TCL_META_DATA_PEER_ID,
+						  peer->peer_id);
+
+		/* set HTT extension valid bit to 0 by default */
+		arsta->tcl_metadata &= ~HTT_TCL_META_DATA_VALID_HTT;
+	}
+#endif
+#ifdef notyet
+	spin_unlock_bh(&ar->ab->base_lock);
+	mutex_unlock(&ar->ab->tbl_mtx_lock);
+#endif
 	return 0;
+#if 0
+cleanup:
+	int fbret = qwz_peer_delete(sc, param->vdev_id, param->peer_addr);
+	if (fbret) {
+		printf("%s: failed peer %s delete vdev_id %d fallback ret %d\n",
+		    sc->sc_dev.dv_xname, ether_sprintf(ni->ni_macaddr),
+		    param->vdev_id, fbret);
+	}
+
+	return ret;
+#endif
 }
 
 int
 qwz_dp_tx_send_reo_cmd(struct qwz_softc *sc, struct dp_rx_tid *rx_tid,
-    enum hal_reo_cmd_type type, struct ath12k_hal_reo_cmd *cmd,
+    enum hal_reo_cmd_type type, struct ath11k_hal_reo_cmd *cmd,
     void (*cb)(struct qwz_dp *, void *, enum hal_reo_cmd_status))
 {
 	struct qwz_dp *dp = &sc->dp;
-	struct dp_reo_cmd *dp_cmd = NULL;
+	struct dp_reo_cmd *dp_cmd;
 	struct hal_srng *cmd_ring;
 	int cmd_num;
 
-	if (QWZ_CRASHED(sc))
+	if (test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags))
 		return ESHUTDOWN;
 
-	if (cmd->flag & HAL_REO_CMD_FLG_NEED_STATUS) {
-		dp_cmd = malloc(sizeof(*dp_cmd), M_DEVBUF, M_ZERO | M_NOWAIT);
-		if (dp_cmd == NULL)
-			return ENOMEM;
-		memcpy(&dp_cmd->data, rx_tid, sizeof(*rx_tid));
-		dp_cmd->handler = cb;
-	}
-
 	cmd_ring = &sc->hal.srng_list[dp->reo_cmd_ring.ring_id];
-	cmd_num = qwz_hal_reo_cmd_send(sc, cmd_ring, type, cmd, dp_cmd);
-	if (cmd_num < 0) {
-		free(dp_cmd, M_DEVBUF, sizeof(*dp_cmd));
+	cmd_num = qwz_hal_reo_cmd_send(sc, cmd_ring, type, cmd);
+	/* cmd_num should start from 1, during failure return the error code */
+	if (cmd_num < 0)
 		return cmd_num;
-	}
+
+	/* reo cmd ring descriptors has cmd_num starting from 1 */
+	if (cmd_num == 0)
+		return EINVAL;
+
+	if (!cb)
+		return 0;
+
+	/* Can this be optimized so that we keep the pending command list only
+	 * for tid delete command to free up the resource on the command status
+	 * indication?
+	 */
+	dp_cmd = malloc(sizeof(*dp_cmd), M_DEVBUF, M_ZERO | M_NOWAIT);
+	if (!dp_cmd)
+		return ENOMEM;
+
+	memcpy(&dp_cmd->data, rx_tid, sizeof(struct dp_rx_tid));
+	dp_cmd->cmd_num = cmd_num;
+	dp_cmd->handler = cb;
+#ifdef notyet
+	spin_lock_bh(&dp->reo_cmd_lock);
+#endif
+	TAILQ_INSERT_TAIL(&dp->reo_cmd_list, dp_cmd, entry);
+#ifdef notyet
+	spin_unlock_bh(&dp->reo_cmd_lock);
+#endif
 	return 0;
 }
 
@@ -25750,138 +24991,141 @@ qwz_hal_reo_qdesc_setup(void *vaddr, int tid, uint32_t ba_window_size,
 }
 
 void
-qwz_dp_rx_tid_retire_done(struct qwz_dp *dp, void *ctx,
+qwz_dp_reo_cmd_free(struct qwz_dp *dp, void *ctx,
     enum hal_reo_cmd_status status)
 {
-	struct dp_rx_tid *rx_tid = (struct dp_rx_tid *)(ctx);
-	struct qwz_rx_tid_retire *retire = &dp->rx_tid_retire[rx_tid->tid];
+	struct qwz_softc *sc = dp->sc;
+	struct dp_rx_tid *rx_tid = ctx;
 
-	if (QWZ_RBAD(retire->data.mem != rx_tid->mem) ||
-	    QWZ_RBAD(retire->state != QWZ_RX_TID_DELETE_PENDING &&
-	    retire->state != QWZ_RX_TID_FLUSH_PENDING)) {
-		wakeup(dp->rx_tid_retire);
-		return;
-	}
+	if (status != HAL_REO_CMD_SUCCESS)
+		printf("%s: failed to flush rx tid hw desc, tid %d status %d\n",
+		    sc->sc_dev.dv_xname, rx_tid->tid, status);
 
-	if (status != HAL_REO_CMD_SUCCESS) {
-		retire->state = QWZ_RX_TID_RETIRE_FAILED;
-		printf("%s: RX queue retirement failed, tid %u status %d\n",
-		    dp->sc->sc_dev.dv_xname, rx_tid->tid, status);
-	} else if (retire->state == QWZ_RX_TID_DELETE_PENDING) {
-		retire->flush_offset = retire->data.size;
-		retire->state = QWZ_RX_TID_FLUSH_READY;
-	} else if (retire->flush_offset != 0) {
-		retire->state = QWZ_RX_TID_FLUSH_READY;
-	} else {
-		memset(retire, 0, sizeof(*retire));
-	}
-	wakeup(dp->rx_tid_retire);
+	qwz_dp_rx_tid_clear(sc, rx_tid);
 }
 
-int
-qwz_dp_rx_tid_retire_submit(struct qwz_softc *sc,
-    struct qwz_rx_tid_retire *retire)
+void
+qwz_dp_reo_cache_flush(struct qwz_softc *sc, struct dp_rx_tid *rx_tid)
 {
-	struct ath12k_hal_reo_cmd cmd = {0};
-	enum qwz_rx_tid_retire_state state = retire->state;
-	enum hal_reo_cmd_type type;
-	uint32_t offset = retire->flush_offset;
-	uint64_t paddr = retire->data.paddr;
+	struct ath11k_hal_reo_cmd cmd = {0};
+	unsigned long tot_desc_sz, desc_sz;
 	int ret;
 
-	cmd.flag = HAL_REO_CMD_FLG_NEED_STATUS;
-	if (state == QWZ_RX_TID_DELETE_READY) {
-		/* WCN7850 requires VLD to remain set until the cache flush. */
-		cmd.upd0 = HAL_REO_CMD_UPD0_VLD;
-		cmd.upd1 = HAL_REO_CMD_UPD1_VLD;
-		type = HAL_REO_CMD_UPDATE_RX_QUEUE;
-		retire->state = QWZ_RX_TID_DELETE_PENDING;
-	} else {
-		if (QWZ_RBAD(state != QWZ_RX_TID_FLUSH_READY) ||
-		    QWZ_RBAD(offset < sizeof(struct hal_rx_reo_queue))) {
-			memset(retire, 0, sizeof(*retire));	/* QWZ_RX_TID_REUSABLE is 0; the queue memory of that slot leaks */
-			return EINVAL;
+	tot_desc_sz = rx_tid->size;
+	desc_sz = qwz_hal_reo_qdesc_size(0, HAL_DESC_REO_NON_QOS_TID);
+
+	while (tot_desc_sz > desc_sz) {
+		tot_desc_sz -= desc_sz;
+		cmd.addr_lo = (rx_tid->paddr + tot_desc_sz) & 0xffffffff;
+		cmd.addr_hi = rx_tid->paddr >> 32;
+		ret = qwz_dp_tx_send_reo_cmd(sc, rx_tid,
+		    HAL_REO_CMD_FLUSH_CACHE, &cmd, NULL);
+		if (ret) {
+			printf("%s: failed to send HAL_REO_CMD_FLUSH_CACHE, "
+			    "tid %d (%d)\n", sc->sc_dev.dv_xname, rx_tid->tid,
+			    ret);
 		}
-		retire->flush_offset -= sizeof(struct hal_rx_reo_queue);
-		paddr += retire->flush_offset;
-		if (retire->flush_offset == 0)
-			cmd.flag |= HAL_REO_CMD_FLG_FLUSH_FWD_ALL_MPDUS;
-		type = HAL_REO_CMD_FLUSH_CACHE;
-		retire->state = QWZ_RX_TID_FLUSH_PENDING;
 	}
-	cmd.addr_lo = paddr & 0xffffffff;
-	cmd.addr_hi = paddr >> 32;
-	ret = qwz_dp_tx_send_reo_cmd(sc, &retire->data, type, &cmd,
-	    qwz_dp_rx_tid_retire_done);
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.addr_lo = rx_tid->paddr & 0xffffffff;
+	cmd.addr_hi = rx_tid->paddr >> 32;
+	cmd.flag |= HAL_REO_CMD_FLG_NEED_STATUS;
+	ret = qwz_dp_tx_send_reo_cmd(sc, rx_tid, HAL_REO_CMD_FLUSH_CACHE,
+	    &cmd, qwz_dp_reo_cmd_free);
 	if (ret) {
-		retire->state = state;
-		retire->flush_offset = offset;
-	}
-	return ret;
-}
-
-int
-qwz_dp_rx_tid_retire_wait(struct qwz_softc *sc)
-{
-	struct qwz_dp *dp = &sc->dp;
-	struct qwz_rx_tid_retire *retire;
-	uint64_t deadline = getnsecuptime() + SEC_TO_NSEC(3);
-	uint64_t now;
-	int i, pending, error, ret;
-
-	for (;;) {
-		pending = 0;
-		error = 0;
-		for (i = 0; i < nitems(dp->rx_tid_retire); i++) {
-			retire = &dp->rx_tid_retire[i];
-			switch (retire->state) {
-			case QWZ_RX_TID_REUSABLE:
-				break;
-			case QWZ_RX_TID_DELETE_READY:
-			case QWZ_RX_TID_FLUSH_READY:
-				ret = qwz_dp_rx_tid_retire_submit(sc, retire);
-				if (ret && !error)
-					error = ret;
-				pending = 1;
-				break;
-			case QWZ_RX_TID_DELETE_PENDING:
-			case QWZ_RX_TID_FLUSH_PENDING:
-				pending = 1;
-				break;
-			case QWZ_RX_TID_RETIRE_FAILED:
-				error = EIO;
-				break;
-			}
-		}
-		if (error)
-			return error;
-		if (!pending)
-			return 0;
-		now = getnsecuptime();
-		if (now >= deadline)
-			return ETIMEDOUT;
-		ret = tsleep_nsec(dp->rx_tid_retire, 0, "qwzreo",
-		    deadline - now);
-		if (ret)
-			return ret;
+		printf("%s: failed to send HAL_REO_CMD_FLUSH_CACHE cmd, "
+		    "tid %d (%d)\n", sc->sc_dev.dv_xname, rx_tid->tid, ret);
+		qwz_dp_rx_tid_clear(sc, rx_tid);
 	}
 }
 
 void
-qwz_peer_rx_tid_delete(struct qwz_softc *sc, struct ath12k_peer *peer,
+qwz_dp_rx_tid_del_func(struct qwz_dp *dp, void *ctx,
+    enum hal_reo_cmd_status status)
+{
+	struct qwz_softc *sc = dp->sc;
+	struct dp_rx_tid *rx_tid = ctx;
+	struct dp_reo_cache_flush_elem *elem, *tmp;
+	uint64_t now;
+
+	if (status == HAL_REO_CMD_DRAIN) {
+		qwz_dp_rx_tid_clear(sc, rx_tid);
+		return;
+	} else if (status != HAL_REO_CMD_SUCCESS) {
+		/* Shouldn't happen! Cleanup in case of other failure? */
+		printf("%s: failed to delete rx tid %d hw descriptor %d\n",
+		    sc->sc_dev.dv_xname, rx_tid->tid, status);
+		return;
+	}
+
+	elem = malloc(sizeof(*elem), M_DEVBUF, M_ZERO | M_NOWAIT);
+	if (!elem) {
+		qwz_dp_rx_tid_clear(sc, rx_tid);
+		return;
+	}
+
+	now = getnsecuptime();
+	elem->ts = now;
+	memcpy(&elem->data, rx_tid, sizeof(*rx_tid));
+
+	qwz_dp_rx_tid_clear(sc, rx_tid);
+
+#ifdef notyet
+	spin_lock_bh(&dp->reo_cmd_lock);
+#endif
+	TAILQ_INSERT_TAIL(&dp->reo_cmd_cache_flush_list, elem, entry);
+	dp->reo_cmd_cache_flush_count++;
+
+	/* Flush and invalidate aged REO desc from HW cache */
+	TAILQ_FOREACH_SAFE(elem, &dp->reo_cmd_cache_flush_list, entry, tmp) {
+		if (dp->reo_cmd_cache_flush_count > DP_REO_DESC_FREE_THRESHOLD ||
+		    now >= elem->ts + MSEC_TO_NSEC(DP_REO_DESC_FREE_TIMEOUT_MS)) {
+			TAILQ_REMOVE(&dp->reo_cmd_cache_flush_list, elem, entry);
+			dp->reo_cmd_cache_flush_count--;
+#ifdef notyet
+			spin_unlock_bh(&dp->reo_cmd_lock);
+#endif
+			qwz_dp_reo_cache_flush(sc, &elem->data);
+			free(elem, M_DEVBUF, sizeof(*elem));
+#ifdef notyet
+			spin_lock_bh(&dp->reo_cmd_lock);
+#endif
+		}
+	}
+#ifdef notyet
+	spin_unlock_bh(&dp->reo_cmd_lock);
+#endif
+}
+
+void
+qwz_peer_rx_tid_delete(struct qwz_softc *sc, struct ath11k_peer *peer,
     uint8_t tid)
 {
+	struct ath11k_hal_reo_cmd cmd = {0};
 	struct dp_rx_tid *rx_tid = &peer->rx_tid[tid];
-	struct qwz_rx_tid_retire *retire = &sc->dp.rx_tid_retire[tid];
+	int ret;
 
 	if (!rx_tid->active)
 		return;
 
-	if (QWZ_RBAD(retire->state != QWZ_RX_TID_REUSABLE))
-		memset(retire, 0, sizeof(*retire));	/* the old queue memory leaks; the slot is reused below */
-	retire->data = *rx_tid;
-	retire->state = QWZ_RX_TID_DELETE_READY;
 	rx_tid->active = 0;
+
+	cmd.flag = HAL_REO_CMD_FLG_NEED_STATUS;
+	cmd.addr_lo = rx_tid->paddr & 0xffffffff;
+	cmd.addr_hi = rx_tid->paddr >> 32;
+	cmd.upd0 |= HAL_REO_CMD_UPD0_VLD;
+	ret = qwz_dp_tx_send_reo_cmd(sc, rx_tid, HAL_REO_CMD_UPDATE_RX_QUEUE,
+	    &cmd, qwz_dp_rx_tid_del_func);
+	if (ret) {
+		if (ret != ESHUTDOWN) {
+			printf("%s: failed to send "
+			    "HAL_REO_CMD_UPDATE_RX_QUEUE cmd, tid %d (%d)\n",
+			    sc->sc_dev.dv_xname, tid, ret);
+		}
+
+		qwz_dp_rx_tid_clear(sc, rx_tid);
+	}
 }
 
 void
@@ -25894,7 +25138,7 @@ qwz_dp_rx_frags_cleanup(struct qwz_softc *sc, struct dp_rx_tid *rx_tid,
 #if 0
 	if (rx_tid->dst_ring_desc) {
 		if (rel_link_desc)
-			ath12k_dp_rx_link_desc_return(ab, (u32 *)rx_tid->dst_ring_desc,
+			ath11k_dp_rx_link_desc_return(ab, (u32 *)rx_tid->dst_ring_desc,
 						      HAL_WBM_REL_BM_ACT_PUT_IN_IDLE);
 		kfree(rx_tid->dst_ring_desc);
 		rx_tid->dst_ring_desc = NULL;
@@ -25909,14 +25153,14 @@ qwz_dp_rx_frags_cleanup(struct qwz_softc *sc, struct dp_rx_tid *rx_tid,
 }
 
 void
-qwz_peer_frags_flush(struct qwz_softc *sc, struct ath12k_peer *peer)
+qwz_peer_frags_flush(struct qwz_softc *sc, struct ath11k_peer *peer)
 {
 	struct dp_rx_tid *rx_tid;
 	int i;
 #ifdef notyet
 	lockdep_assert_held(&ar->ab->base_lock);
 #endif
-	for (i = 0; i <= HAL_DESC_REO_NON_QOS_TID; i++) {
+	for (i = 0; i < IEEE80211_NUM_TID; i++) {
 		rx_tid = &peer->rx_tid[i];
 
 		qwz_dp_rx_frags_cleanup(sc, rx_tid, 1);
@@ -25928,15 +25172,15 @@ qwz_peer_frags_flush(struct qwz_softc *sc, struct ath12k_peer *peer)
 	}
 }
 
-int
-qwz_peer_rx_tid_cleanup(struct qwz_softc *sc, struct ath12k_peer *peer)
+void
+qwz_peer_rx_tid_cleanup(struct qwz_softc *sc, struct ath11k_peer *peer)
 {
 	struct dp_rx_tid *rx_tid;
-	int i, ret;
+	int i;
 #ifdef notyet
 	lockdep_assert_held(&ar->ab->base_lock);
 #endif
-	for (i = 0; i <= HAL_DESC_REO_NON_QOS_TID; i++) {
+	for (i = 0; i < IEEE80211_NUM_TID; i++) {
 		rx_tid = &peer->rx_tid[i];
 
 		qwz_peer_rx_tid_delete(sc, peer, i);
@@ -25947,20 +25191,14 @@ qwz_peer_rx_tid_cleanup(struct qwz_softc *sc, struct ath12k_peer *peer)
 		spin_lock_bh(&ar->ab->base_lock);
 #endif
 	}
-	ret = qwz_dp_rx_tid_retire_wait(sc);
-	if (ret)
-		return ret;
-	for (i = 0; i <= HAL_DESC_REO_NON_QOS_TID; i++)
-		qwz_dp_rx_tid_clear(sc, &peer->rx_tid[i]);
-	return 0;
 }
 
 int
-qwz_peer_rx_tid_reo_update(struct qwz_softc *sc, struct ath12k_peer *peer,
+qwz_peer_rx_tid_reo_update(struct qwz_softc *sc, struct ath11k_peer *peer,
     struct dp_rx_tid *rx_tid, uint32_t ba_win_sz, uint16_t ssn,
     int update_ssn)
 {
-	struct ath12k_hal_reo_cmd cmd = {0};
+	struct ath11k_hal_reo_cmd cmd = {0};
 	int ret;
 
 	cmd.addr_lo = rx_tid->paddr & 0xffffffff;
@@ -25992,25 +25230,23 @@ qwz_dp_rx_tid_mem_free(struct qwz_softc *sc, struct ieee80211_node *ni,
     int vdev_id, uint8_t tid)
 {
 	struct qwz_node *nq = (struct qwz_node *)ni;
-	struct ath12k_peer *peer;
+	struct ath11k_peer *peer;
 	struct dp_rx_tid *rx_tid;
-
-	peer = qwz_peer_find_by_id(sc, nq->peer_id);
-	if (peer == NULL)
-		return;
-
 #ifdef notyet
 	spin_lock_bh(&ab->base_lock);
 #endif
-	rx_tid = &peer->rx_tid[tid];
+	peer = qwz_peer_find_by_id(sc, nq->peer_id);
+	if (peer) {
+		rx_tid = &peer->rx_tid[tid];
 
-	/*
-	 * Nothing to free here since DMA memory pointers are
-	 * managed as part of qwz_softc.
-	 */
-	qwz_dp_rx_tid_clear(sc, rx_tid);
+		/*
+		 * Nothing to free here since DMA memory pointers are
+		 * managed as part of qwz_softc.
+		 */
+		qwz_dp_rx_tid_clear(sc, rx_tid);
 
-	rx_tid->active = 0;
+		rx_tid->active = 0;
+	}
 #ifdef notyet
 	spin_unlock_bh(&ab->base_lock);
 #endif
@@ -26023,23 +25259,23 @@ qwz_peer_rx_tid_setup(struct qwz_softc *sc, struct ieee80211_node *ni,
 {
 	struct qwz_dp *dp = &sc->dp;
 	struct qwz_node *nq = (struct qwz_node *)ni;
-	struct ath12k_peer *peer;
+	struct ath11k_peer *peer;
 	struct dp_rx_tid *rx_tid;
 	uint32_t hw_desc_sz;
 	void *vaddr;
 	uint64_t paddr;
 	int ret;
-
-	peer = qwz_peer_find_by_id(sc, nq->peer_id);
-	if (peer == NULL)
-		return ENOENT;
-	if (peer->delete_pending || !peer->is_mapped ||
-	    dp->rx_tid_retire[tid].state != QWZ_RX_TID_REUSABLE)
-		return EBUSY;
-
 #ifdef notyet
 	spin_lock_bh(&ab->base_lock);
 #endif
+	peer = qwz_peer_find_by_id(sc, nq->peer_id);
+	if (peer == NULL) {
+#ifdef notyet
+		spin_unlock_bh(&ab->base_lock);
+#endif
+		return EINVAL;
+	}
+
 	rx_tid = &peer->rx_tid[tid];
 	/* Update the tid queue if it is already setup */
 	if (rx_tid->active) {
@@ -26099,7 +25335,7 @@ qwz_peer_rx_tid_setup(struct qwz_softc *sc, struct ieee80211_node *ni,
 
 	paddr = QWZ_DMA_DVA(rx_tid->mem);
 
-	rx_tid->vaddr = (uint32_t *)(vaddr);
+	rx_tid->vaddr = vaddr;
 	rx_tid->paddr = paddr;
 	rx_tid->size = hw_desc_sz;
 	rx_tid->active = 1;
@@ -26123,22 +25359,25 @@ qwz_peer_rx_frag_setup(struct qwz_softc *sc, struct ieee80211_node *ni,
     int vdev_id)
 {
 	struct qwz_node *nq = (struct qwz_node *)ni;
-	struct ath12k_peer *peer;
+	struct ath11k_peer *peer;
 	struct dp_rx_tid *rx_tid;
 	int i;
-
-	peer = qwz_peer_find_by_id(sc, nq->peer_id);
-	if (peer == NULL)
-		return ENOENT;
-
 #ifdef notyet
 	spin_lock_bh(&ab->base_lock);
 #endif
-	for (i = 0; i < nitems(peer->rx_tid); i++) {
+	peer = qwz_peer_find_by_id(sc, nq->peer_id);
+	if (peer == NULL) {
+#ifdef notyet
+		spin_unlock_bh(&ab->base_lock);
+#endif
+		return EINVAL;
+	}
+
+	for (i = 0; i <= nitems(peer->rx_tid); i++) {
 		rx_tid = &peer->rx_tid[i];
 #if 0
 		rx_tid->ab = ab;
-		timer_setup(&rx_tid->frag_timer, ath12k_dp_rx_frag_timer, 0);
+		timer_setup(&rx_tid->frag_timer, ath11k_dp_rx_frag_timer, 0);
 #endif
 	}
 #if 0
@@ -26155,13 +25394,13 @@ qwz_dp_peer_setup(struct qwz_softc *sc, int vdev_id, int pdev_id,
     struct ieee80211_node *ni)
 {
 	struct qwz_node *nq = (struct qwz_node *)ni;
-	struct ath12k_peer *peer;
+	struct ath11k_peer *peer;
 	uint32_t reo_dest;
 	int ret = 0, tid;
 
 	peer = qwz_peer_find_by_id(sc, nq->peer_id);
 	if (peer == NULL)
-		return ENOENT;
+		return EINVAL;
 
 	/* reo_dest ring id starts from 1 unlike mac_id which starts from 0 */
 	reo_dest = sc->pdev_dp.mac_id + 1;
@@ -26174,7 +25413,7 @@ qwz_dp_peer_setup(struct qwz_softc *sc, int vdev_id, int pdev_id,
 		return ret;
 	}
 
-	for (tid = 0; tid <= HAL_DESC_REO_NON_QOS_TID; tid++) {
+	for (tid = 0; tid < IEEE80211_NUM_TID; tid++) {
 		ret = qwz_peer_rx_tid_setup(sc, ni, vdev_id, pdev_id,
 		    tid, 1, 0, HAL_PN_TYPE_NONE);
 		if (ret) {
@@ -26201,9 +25440,9 @@ peer_clean:
 	spin_lock_bh(&ab->base_lock);
 #endif
 #if 0
-	peer = ath12k_peer_find(ab, vdev_id, addr);
+	peer = ath11k_peer_find(ab, vdev_id, addr);
 	if (!peer) {
-		ath12k_warn(ab, "failed to find the peer to del rx tid\n");
+		ath11k_warn(ab, "failed to find the peer to del rx tid\n");
 		spin_unlock_bh(&ab->base_lock);
 		return -ENOENT;
 	}
@@ -26220,24 +25459,12 @@ int
 qwz_dp_peer_rx_pn_replay_config(struct qwz_softc *sc, struct qwz_vif *arvif,
     struct ieee80211_node *ni, struct ieee80211_key *k, int delete_key)
 {
-	struct ath12k_hal_reo_cmd cmd = {0};
+	struct ath11k_hal_reo_cmd cmd = {0};
 	struct qwz_node *nq = (struct qwz_node *)ni;
-	struct ath12k_peer *peer;
+	struct ath11k_peer *peer;
 	struct dp_rx_tid *rx_tid;
 	uint8_t tid;
 	int ret = 0;
-
-	peer = qwz_peer_find_by_id(sc, nq->peer_id);
-	if (peer == NULL)
-		return ENOENT;
-
-	/*
-	 * NOTE: Enable PN/TSC replay check offload only for unicast frames.
-	 * We use net80211 PN/TSC replay check functionality for bcast/mcast
-	 * for now.
-	 */
-	if (k->k_flags & IEEE80211_KEY_GROUP)
-		return 0;
 
 	cmd.flag |= HAL_REO_CMD_FLG_NEED_STATUS;
 	cmd.upd0 |= HAL_REO_CMD_UPD0_PN |
@@ -26265,6 +25492,10 @@ qwz_dp_peer_rx_pn_replay_config(struct qwz_softc *sc, struct qwz_vif *arvif,
 		return EOPNOTSUPP;
 	}
 
+	peer = qwz_peer_find_by_id(sc, nq->peer_id);
+	if (peer == NULL)
+		return EINVAL;
+
 	for (tid = 0; tid < IEEE80211_NUM_TID; tid++) {
 		rx_tid = &peer->rx_tid[tid];
 		if (!rx_tid->active)
@@ -26287,7 +25518,7 @@ qwz_dp_peer_rx_pn_replay_config(struct qwz_softc *sc, struct qwz_vif *arvif,
 enum hal_tcl_encap_type
 qwz_dp_tx_get_encap_type(struct qwz_softc *sc)
 {
-	if (test_bit(ATH12K_FLAG_RAW_MODE, sc->sc_flags))
+	if (test_bit(ATH11K_FLAG_RAW_MODE, sc->sc_flags))
 		return HAL_TCL_ENCAP_TYPE_RAW;
 #if 0
 	if (tx_info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP)
@@ -26301,73 +25532,16 @@ qwz_dp_tx_get_tid(struct mbuf *m)
 {
 	struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
 
-	/*
-	 * Mirror of Linux ath12k_dp_tx_get_tid: non-QoS data frames go
-	 * onto the special HAL_DESC_REO_NON_QOS_TID (=16), not TID 0.
-	 * qwz used to return 0 for every frame, which made the FW believe
-	 * the non-QoS DHCP/ARP frames belonged in TID 0 (AC_BE) queue;
-	 * the resulting mismatch (TCL desc says TID 0, frame has no QoS
-	 * Control field) tripped a QURT internal-state assertion after
-	 * a handful of such frames post-AUTHORIZE.
-	 */
-	if (!ieee80211_has_qos(wh))
-		return HAL_DESC_REO_NON_QOS_TID;
+	if (ieee80211_has_qos(wh)) {
+		uint16_t qos = ieee80211_get_qos(wh);
+		uint8_t tid = qos & IEEE80211_QOS_TID;
 
-	return ieee80211_get_qos(wh) & IEEE80211_QOS_TID;
+		return tid;
+	}
+
+	return HAL_DESC_REO_NON_QOS_TID;
 }
 
-int
-qwz_dp_tx_encap_nwifi(struct mbuf **mp)
-{
-	struct mbuf *m = *mp;
-	struct ieee80211_frame *wh;
-	uint8_t *qos_ctl;
-	int hdrlen;
-
-	if (M_LEN(m) < sizeof(*wh) &&
-	    (m = m_pullup(m, sizeof(*wh))) == NULL) {
-		*mp = NULL;
-		return ENOBUFS;
-	}
-
-	wh = mtod(m, struct ieee80211_frame *);
-	if (!ieee80211_has_qos(wh)) {
-		*mp = m;
-		return 0;
-	}
-
-	hdrlen = ieee80211_get_hdrlen(wh);
-	if (M_LEN(m) < hdrlen &&
-	    (m = m_pullup(m, hdrlen)) == NULL) {
-		*mp = NULL;
-		return ENOBUFS;
-	}
-
-	wh = mtod(m, struct ieee80211_frame *);
-	if (ieee80211_has_addr4(wh))
-		qos_ctl = ((struct ieee80211_qosframe_addr4 *)wh)->i_qos;
-	else
-		qos_ctl = ((struct ieee80211_qosframe *)wh)->i_qos;
-
-	memmove(mtod(m, uint8_t *) + sizeof(uint16_t), mtod(m, uint8_t *),
-	    qos_ctl - mtod(m, uint8_t *));
-	m_adj(m, sizeof(uint16_t));
-
-	wh = mtod(m, struct ieee80211_frame *);
-	wh->i_fc[0] &= ~IEEE80211_FC0_SUBTYPE_QOS;
-
-	*mp = m;
-	return 0;
-}
-
-/*
- * Build a WCN7850 / ath12k WiFi7 TCL data descriptor. Encap/encrypt/
- * search settings live in the bank addressed by ti->bank_id; the
- * descriptor only carries DESC_TYPE | BANK_ID + per-frame fields.
- * Each TCL_DATA ring slot is just a hal_tcl_data_cmd (no per-entry
- * TLV header, unlike ath11k); FW reads info0 from offset 0.
- * Mirror of Linux ath12k_wifi7_hal_tx_cmd_desc_setup().
- */
 void
 qwz_hal_tx_cmd_desc_setup(struct qwz_softc *sc, void *cmd,
     struct hal_tx_info *ti)
@@ -26384,24 +25558,50 @@ qwz_hal_tx_cmd_desc_setup(struct qwz_softc *sc, void *cmd,
 
 	tcl_cmd->info0 =
 	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO0_DESC_TYPE, ti->type) |
-	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO0_BANK_ID, ti->bank_id);
+	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO0_ENCAP_TYPE, ti->encap_type) |
+	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO0_ENCRYPT_TYPE, ti->encrypt_type) |
+	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO0_SEARCH_TYPE, ti->search_type) |
+	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO0_ADDR_EN, ti->addr_search_flags) |
+	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO0_CMD_NUM, ti->meta_data_flags);
 
-	tcl_cmd->info1 = FIELD_PREP(HAL_TCL_DATA_CMD_INFO1_CMD_NUM,
-	    ti->meta_data_flags);
+	tcl_cmd->info1 = ti->flags0 |
+	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO1_DATA_LEN, ti->data_len) |
+	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO1_PKT_OFFSET, ti->pkt_offset);
 
-	tcl_cmd->info2 = ti->flags0 |
-	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO2_DATA_LEN, ti->data_len) |
-	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO2_PKT_OFFSET, ti->pkt_offset);
+	tcl_cmd->info2 = ti->flags1 |
+	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO2_TID, ti->tid) |
+	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO2_LMAC_ID, ti->lmac_id);
 
-	tcl_cmd->info3 = ti->flags1 |
-	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO3_TID, ti->tid) |
-	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO3_PMAC_ID, ti->lmac_id) |
-	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO3_VDEV_ID, ti->vdev_id);
+	tcl_cmd->info3 = FIELD_PREP(HAL_TCL_DATA_CMD_INFO3_DSCP_TID_TABLE_IDX,
+	    ti->dscp_tid_tbl_idx) |
+	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO3_SEARCH_INDEX, ti->bss_ast_idx) |
+	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO3_CACHE_SET_NUM, ti->bss_ast_hash);
+	tcl_cmd->info4 = 0;
+#ifdef notyet
+	if (ti->enable_mesh)
+		ab->hw_params.hw_ops->tx_mesh_enable(ab, tcl_cmd);
+#endif
+}
 
-	tcl_cmd->info4 =
-	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO4_SEARCH_INDEX, ti->bss_ast_idx) |
-	    FIELD_PREP(HAL_TCL_DATA_CMD_INFO4_CACHE_SET_NUM, ti->bss_ast_hash);
-	tcl_cmd->info5 = 0;
+void
+qwz_dp_tx_encap_nwifi(struct mbuf *m)
+{
+	struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+	struct ieee80211_qosframe *qwh;
+	uint8_t *qos_ctl;
+
+	if (!ieee80211_has_qos(wh))
+		return;
+
+	/* Trim QoS info. */
+	qwh = (struct ieee80211_qosframe *)wh;
+	qos_ctl = &qwh->i_qos[0];
+	memmove(mtod(m, void *) + 2, mtod(m, void *),
+	    (void *)qos_ctl - mtod(m, void *));
+	m_adj(m, 2);
+
+	wh = mtod(m, struct ieee80211_frame *);
+	wh->i_fc[0] &= ~IEEE80211_FC0_SUBTYPE_QOS;
 }
 
 int
@@ -26419,32 +25619,14 @@ qwz_dp_tx(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 	void *hal_tcl_desc;
 	uint8_t pool_id;
 	uint8_t hal_ring_id;
-	int ret, msdu_id, off, n;	/* n: M0 (C20), the slot scan */
+	int ret, msdu_id, off;
 	uint32_t ring_selector = 0;
 	uint8_t ring_map = 0;
-	const int is_eapol = arvif == &sc->sc_vif && qwz_frame_is_eapol(m);	/* JL: read before the encapsulation changes the frame */
 
-	if (QWZ_CRASHED(sc)) {		/* M0 (C05): the transient flag or DEAD */
+	if (test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags)) {
 		m_freem(m);
 		return ESHUTDOWN;
 	}
-
-	if (arvif->bank_id < 0) {
-		printf("%s: TX before TX bank is configured, dropping\n",
-		    sc->sc_dev.dv_xname);
-		m_freem(m);
-		return EIO;
-	}
-
-	/*
-	 * Default to no encryption. enum hal_encrypt_type starts with
-	 * HAL_ENCRYPT_TYPE_WEP_40 = 0, and the {0} initializer would
-	 * otherwise silently select WEP40.
-	 */
-	ti.encrypt_type = HAL_ENCRYPT_TYPE_OPEN;
-	ti.bank_id = arvif->bank_id;
-	ti.vdev_id = arvif->vdev_id;
-
 #if 0
 	if (unlikely(!(info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
 		     !ieee80211_is_data(hdr->frame_control)))
@@ -26454,7 +25636,7 @@ qwz_dp_tx(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 	ring_selector = 0;
 
 	ti.ring_id = ring_selector % sc->hw_params.max_tx_ring;
-	ti.rbm_id = sc->hw_params.hal_ops->tcl_to_wbm_rbm_map[ti.ring_id].rbm_id;
+	ti.rbm_id = sc->hw_params.hal_params->tcl2wbm_rbm_map[ti.ring_id].rbm_id;
 
 	ring_map |= (1 << ti.ring_id);
 
@@ -26465,30 +25647,12 @@ qwz_dp_tx(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 		return ENOSPC;
 	}
 
-	/*
-	 * M0 (C20): ONE sequential allocator serves infra and AWDL, and it used
-	 * to give up when the slot at `cur` was still occupied: a single slot
-	 * the firmware never completed blackholed all TX once the cursor came
-	 * round to it. Scan forward (bounded by the ring size) for a free slot;
-	 * the completion paths index by the descriptor cookie, so a slot used
-	 * out of order is safe. With the slot at `cur` free (every run without
-	 * a stuck slot) the loop ends at once and nothing changes.
-	 */
 	msdu_id = tx_ring->cur;
-	for (n = 0; n < (int)sc->hw_params.tx_ring_size; n++) {
-		tx_data = &tx_ring->data[msdu_id];
-		if (tx_data->m == NULL)
-			break;
-		sc->sc_stat[QWZ_STAT_TXWALL]++;
-		msdu_id = (int)(((uint32_t)msdu_id + 1) % sc->hw_params.tx_ring_size);
-	}
-	if (n == (int)sc->hw_params.tx_ring_size) {
-		sc->sc_stat[QWZ_STAT_ENOSPC]++;
+	tx_data = &tx_ring->data[msdu_id];
+	if (tx_data->m != NULL) {
 		m_freem(m);
 		return ENOSPC;
 	}
-	tx_data = &tx_ring->data[msdu_id];	/* the free slot the scan stopped at */
-	tx_ring->cur = msdu_id;		/* the publish below advances from the slot actually used */
 
 	ti.desc_id = FIELD_PREP(DP_TX_DESC_ID_MAC_ID, pdev_id) |
 	    FIELD_PREP(DP_TX_DESC_ID_MSDU_ID, msdu_id) |
@@ -26497,52 +25661,37 @@ qwz_dp_tx(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 
 	ti.meta_data_flags = arvif->tcl_metadata;
 
-	/*
-	 * Set the per-frame encrypt_type so the FW knows which cipher
-	 * to apply.  This must run for ALL encap types, not only RAW:
-	 * leaving encrypt_type at HAL_ENCRYPT_TYPE_OPEN for protected
-	 * data frames in NATIVE_WIFI encap caused the FW to crash on
-	 * the first post-AUTHORIZE data TX (e.g. DHCP DISCOVER) because
-	 * the FW saw a frame with FC1_PROTECTED=1 but a TX descriptor
-	 * saying "no encryption" -- inconsistent state -> dlpager fault.
-	 *
-	 * For RAW encap with HW crypto, we additionally need to make
-	 * room in the mbuf for the cipher MIC (FW writes it in place).
-	 * For NATIVE_WIFI encap the FW does the full encrypt path on
-	 * its side, so no host-side space reservation is required.
-	 */
-	if (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) {
+	if ((wh->i_fc[1] & IEEE80211_FC1_PROTECTED) &&
+	    ti.encap_type == HAL_TCL_ENCAP_TYPE_RAW) {
 		k = ieee80211_get_txkey(ic, wh, ni);
-		if (test_bit(ATH12K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags)) {
+		if (test_bit(ATH11K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags)) {
 			ti.encrypt_type = HAL_ENCRYPT_TYPE_OPEN;
 		} else {
 			switch (k->k_cipher) {
 			case IEEE80211_CIPHER_CCMP:
 				ti.encrypt_type = HAL_ENCRYPT_TYPE_CCMP_128;
-				if (ti.encap_type == HAL_TCL_ENCAP_TYPE_RAW &&
-				    m_makespace(m, M_PKTLEN(m),
-					IEEE80211_CCMP_MICLEN, &off) == NULL) {
+				if (m_makespace(m, M_PKTLEN(m),
+				    IEEE80211_CCMP_MICLEN, &off) == NULL) {
 					m_freem(m);
 					return ENOSPC;
 				}
 				break;
 			case IEEE80211_CIPHER_TKIP:
 				ti.encrypt_type = HAL_ENCRYPT_TYPE_TKIP_MIC;
-				if (ti.encap_type == HAL_TCL_ENCAP_TYPE_RAW &&
-				    m_makespace(m, M_PKTLEN(m),
-					IEEE80211_TKIP_MICLEN, &off) == NULL) {
+				if (m_makespace(m, M_PKTLEN(m),
+				    IEEE80211_TKIP_MICLEN, &off) == NULL) {
 					m_freem(m);
 					return ENOSPC;
 				}
 				break;
+			case IEEE80211_CIPHER_BIP:
 			default:
 				ti.encrypt_type = HAL_ENCRYPT_TYPE_OPEN;
 				break;
 			}
 		}
 
-		if (ti.encrypt_type == HAL_ENCRYPT_TYPE_OPEN &&
-		    ti.encap_type == HAL_TCL_ENCAP_TYPE_RAW) {
+		if (ti.encrypt_type == HAL_ENCRYPT_TYPE_OPEN) {
 			/* Using software crypto. */
 			if ((m = ieee80211_encrypt(ic, m, k)) == NULL)
 				return ENOBUFS;
@@ -26572,17 +25721,28 @@ qwz_dp_tx(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 	if (ieee80211_vif_is_mesh(arvif->vif))
 		ti.enable_mesh = true;
 #endif
-	ti.flags1 |= FIELD_PREP(HAL_TCL_DATA_CMD_INFO3_TID_OVERWRITE, 1);
+	ti.flags1 |= FIELD_PREP(HAL_TCL_DATA_CMD_INFO2_TID_OVERWRITE, 1);
 
 	ti.tid = qwz_dp_tx_get_tid(m);
-	if (ti.encap_type == HAL_TCL_ENCAP_TYPE_NATIVE_WIFI) {
-		ret = qwz_dp_tx_encap_nwifi(&m);
-		if (ret) {
+	switch (ti.encap_type) {
+	case HAL_TCL_ENCAP_TYPE_NATIVE_WIFI:
+		qwz_dp_tx_encap_nwifi(m);
+		break;
+	case HAL_TCL_ENCAP_TYPE_RAW:
+		if (!test_bit(ATH11K_FLAG_RAW_MODE, sc->sc_flags)) {
 			m_freem(m);
-			return ret;
+			return EINVAL;
 		}
+		break;
+	case HAL_TCL_ENCAP_TYPE_ETHERNET:
+		/* no need to encap */
+		break;
+	case HAL_TCL_ENCAP_TYPE_802_3:
+	default:
+		/* TODO: Take care of other encap modes as well */
+		m_freem(m);
+		return EINVAL;
 	}
-
 	ret = bus_dmamap_load_mbuf(sc->sc_dmat, tx_data->map,
 	    m, BUS_DMA_WRITE | BUS_DMA_NOWAIT);
 	if (ret && ret != EFBIG) {
@@ -26607,9 +25767,6 @@ qwz_dp_tx(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 		}
 	}
 	ti.paddr = tx_data->map->dm_segs[0].ds_addr;
-
-	bus_dmamap_sync(sc->sc_dmat, tx_data->map, 0,
-	    tx_data->map->dm_mapsize, BUS_DMASYNC_PREWRITE);
 
 	ti.data_len = M_PKTLEN(m);
 
@@ -26639,28 +25796,13 @@ qwz_dp_tx(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 
 	tx_data->m = m;
 	tx_data->ni = ni;
-	tx_data->t_ms = (uint32_t)(getnsecuptime() / 1000000ULL);	/* M0 (C20): submit time, for the slot age of the health line */
-	sc->sc_dp_last_slot = (int)msdu_id;	/* W5 probe: the slot this frame took, for the caller's own bookkeeping */
-	if (arvif != &sc->sc_vif) {		/* M0 (C20): the AWDL listen vif; the infra path never sets the tag */
-		tx_data->flags |= QWZ_TXF_AWDL;
-		sc->sc_awdl_inflight++;
-		sc->sc_stat[QWZ_STAT_AWDL_TX]++;
-	}
-	if (is_eapol)
-		tx_data->flags |= QWZ_TXF_EAPOL;	/* JL */
-	else
-		tx_data->flags &= ~QWZ_TXF_EAPOL;
 
-	qwz_hal_tx_cmd_desc_setup(sc, hal_tcl_desc, &ti);
-	if (arvif != &sc->sc_vif || qwz_awdlx.tcl_left[1] != 0) {	/* M2a (WP3, I9): the first AWDL descriptors, and a few infra ones to compare; log only */
-		const struct hal_tcl_data_cmd *tcl = (const struct hal_tcl_data_cmd *)hal_tcl_desc;
-		uint32_t info[5] = { tcl->info0, tcl->info1, tcl->info2, tcl->info3, tcl->info4 };
-
-		qwz_awdlx_tcl(arvif != &sc->sc_vif, msdu_id, ti.vdev_id, ti.bank_id, info, ti.data_len, ti.tid, mtod(m, const uint8_t *), (size_t)M_LEN(m));
-	}
+	qwz_hal_tx_cmd_desc_setup(sc,
+	    hal_tcl_desc + sizeof(struct hal_tlv_hdr), &ti);
 
 	qwz_hal_srng_access_end(sc, tcl_ring);
 
+	qwz_dp_shadow_start_timer(sc, tcl_ring, &dp->tx_ring_timer[ti.ring_id]);
 #ifdef notyet
 	spin_unlock_bh(&tcl_ring->lock);
 #endif
@@ -26668,23 +25810,23 @@ qwz_dp_tx(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 	tx_ring->cur = (tx_ring->cur + 1) % sc->hw_params.tx_ring_size;
 
 	if (tx_ring->queued >= sc->hw_params.tx_ring_size - 1)
-		sc->qfullmsk |= (1 << ti.ring_id);
+		sc->qfullmsk |= (1 << ti.ring_id); 
 
 	return 0;
 }
 
 int
 qwz_mac_station_remove(struct qwz_softc *sc, struct qwz_vif *arvif,
-    uint8_t pdev_id, struct ath12k_peer *peer)
+    uint8_t pdev_id, struct ath11k_peer *peer)
 {
 	int ret;
 
+	qwz_peer_rx_tid_cleanup(sc, peer);
+
 	ret = qwz_peer_delete(sc, arvif->vdev_id, pdev_id, peer);
 	if (ret) {
-		sc->sc_peer_del_fail++;		/* counted always: the sleep path's dirty-teardown test reads it */
-		if (ret != ESHUTDOWN)	/* M0.1 (F3) */
-			printf("%s: unable to delete BSS peer: %d\n",
-			   sc->sc_dev.dv_xname, ret);
+		printf("%s: unable to delete BSS peer: %d\n",
+		   sc->sc_dev.dv_xname, ret);
 		return ret;
 	}
 
@@ -26696,7 +25838,6 @@ qwz_mac_station_add(struct qwz_softc *sc, struct qwz_vif *arvif,
     uint8_t pdev_id, struct ieee80211_node *ni)
 {
 	struct peer_create_params peer_param;
-	struct ath12k_peer *peer;
 	int ret;
 #ifdef notyet
 	lockdep_assert_held(&ar->conf_mutex);
@@ -26718,59 +25859,84 @@ qwz_mac_station_add(struct qwz_softc *sc, struct qwz_vif *arvif,
 
 	ret = qwz_dp_peer_setup(sc, arvif->vdev_id, pdev_id, ni);
 	if (ret) {
+		struct qwz_node *nq = (struct qwz_node *)ni;
+		struct ath11k_peer *peer;
+
 		printf("%s: failed to setup dp for peer %s on vdev %d (%d)\n",
 		    sc->sc_dev.dv_xname, ether_sprintf(ni->ni_macaddr),
 		    arvif->vdev_id, ret);
-		goto free_peer;
+		peer = qwz_peer_find_by_id(sc, nq->peer_id);
+		if (peer)
+			qwz_peer_delete(sc, arvif->vdev_id, pdev_id, peer);
+		return ret;
 	}
 
 	return 0;
-
-free_peer:
-	peer = qwz_peer_find_by_addr(sc, ni->ni_macaddr);
-	if (peer != NULL)
-		qwz_peer_delete(sc, arvif->vdev_id, pdev_id, peer);
-	return ret;
 }
 
 int
 qwz_mac_mgmt_tx_wmi(struct qwz_softc *sc, struct qwz_vif *arvif,
     uint8_t pdev_id, struct ieee80211_node *ni, struct mbuf *m)
 {
+	struct ieee80211com *ic = &sc->sc_ic;
 	struct qwz_txmgmt_queue *txmgmt = &arvif->txmgmt;
 	struct qwz_tx_data *tx_data;
+	struct ieee80211_frame *wh;
 	int buf_id;
 	int ret;
+	uint8_t subtype;
 
-	if (txmgmt->queued >= nitems(txmgmt->data))
-		return ENOSPC;
-	if (txmgmt->queued >= qwz_txmgmt_nslots(sc, arvif))	/* the BSS ring is 8 slots (QWZ_BSS_TXMGMT_SLOTS), the capture vif's 64 */
-		return ENOSPC;
-	if (txmgmt->queued >= qwz_txmgmt_nslots(sc, arvif) - qwz_txmgmt_base(sc, arvif))	/* K5 (L1-C8): the coex cell's ring is ids 8 to 63 */
-		return ENOSPC;
-	buf_id = qwz_txmgmt_find_free(txmgmt, qwz_txmgmt_base(sc, arvif),
-	    qwz_txmgmt_nslots(sc, arvif));
-	if (buf_id < 0)
-		return ENOSPC;
-	txmgmt->cur = buf_id;
+	buf_id = txmgmt->cur;
+
 	DNPRINTF(QWZ_D_MAC, "%s: tx mgmt frame, buf id %d\n", __func__, buf_id);
 
+	if (txmgmt->queued >= nitems(txmgmt->data)) {
+		m_freem(m);
+		return ENOSPC;
+	}
+
 	tx_data = &txmgmt->data[buf_id];
-#if 0
-	if (!(info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP)) {
-		if ((ieee80211_is_action(hdr->frame_control) ||
-		     ieee80211_is_deauth(hdr->frame_control) ||
-		     ieee80211_is_disassoc(hdr->frame_control)) &&
-		     ieee80211_has_protected(hdr->frame_control)) {
-			skb_put(skb, IEEE80211_CCMP_MIC_LEN);
+
+	wh = mtod(m, struct ieee80211_frame *);
+	subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
+
+	if ((ni->ni_flags & IEEE80211_NODE_MFP) &&
+	    (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) &&
+	    (subtype == IEEE80211_FC0_SUBTYPE_DISASSOC ||
+	     subtype == IEEE80211_FC0_SUBTYPE_DEAUTH ||
+	     subtype == IEEE80211_FC0_SUBTYPE_ACTION)) {
+		if (IEEE80211_IS_MULTICAST(wh->i_addr1)) {
+			struct ieee80211_key *k;
+
+			/* BIP needs to be done in software crypto. */
+			k = ieee80211_get_txkey(ic, wh, ni);
+			if ((m = ieee80211_encrypt(ic, m, k)) == NULL)
+				return ENOBUFS;
+		} else {
+			int off;
+
+			/* Make space for CCMP header. */
+			if (m_makespace(m, ieee80211_get_hdrlen(wh),
+			    IEEE80211_CCMP_HDRLEN, &off) == NULL) {
+				m_freem(m);
+				return ENOMEM;
+			}
+
+			/* Add trailing space for CCMP MIC. */
+			if (m_makespace(m, M_PKTLEN(m),
+			    IEEE80211_CCMP_MICLEN, &off) == NULL) {
+				m_freem(m);
+				return ENOMEM;
+			}
 		}
 	}
-#endif
+
 	ret = bus_dmamap_load_mbuf(sc->sc_dmat, tx_data->map,
 	    m, BUS_DMA_WRITE | BUS_DMA_NOWAIT);
 	if (ret && ret != EFBIG) {
 		printf("%s: failed to map mgmt Tx buffer: %d\n",
 		    sc->sc_dev.dv_xname, ret);
+		m_freem(m);
 		return ret;
 	}
 	if (ret) {
@@ -26789,69 +25955,19 @@ qwz_mac_mgmt_tx_wmi(struct qwz_softc *sc, struct qwz_vif *arvif,
 		}
 	}
 
-#ifdef __APPLE__
-	/*
-	 * Trace the (re)association requests we send: when the AP answers
-	 * "invalid information element" (status 40) their bytes are the
-	 * only way to see which element it disliked.
-	 */
-	{
-		struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
-		uint8_t subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
-
-		if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) ==
-		    IEEE80211_FC0_TYPE_MGT &&
-		    (subtype == IEEE80211_FC0_SUBTYPE_ASSOC_REQ ||
-		    subtype == IEEE80211_FC0_SUBTYPE_REASSOC_REQ)) {
-			uint8_t buf[512];
-			char line[3 * 16 + 1];
-			int len = M_PKTLEN(m), off, i, n;
-
-			if (len > (int)sizeof(buf))
-				len = sizeof(buf);
-			m_copydata(m, 0, len, buf);
-			printf("%s: assoc req %d bytes (pkt %d)\n",
-			    sc->sc_dev.dv_xname, len, M_PKTLEN(m));
-			for (off = 0; off < len; off += 16) {
-				for (i = 0, n = 0; i < 16 && off + i < len; i++)
-					n += snprintf(line + n, sizeof(line) - n,
-					    "%02x ", buf[off + i]);
-				printf("%s: assoc req %03x: %s\n",
-				    sc->sc_dev.dv_xname, off, line);
-			}
-		}
-	}
-#endif
 	ret = qwz_wmi_mgmt_send(sc, arvif, pdev_id, buf_id, m, tx_data);
-	{
-		struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
-		uint8_t st = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
-
-		if (arvif == &sc->sc_vif && st != IEEE80211_FC0_SUBTYPE_PROBE_REQ &&
-		    st != IEEE80211_FC0_SUBTYPE_ACTION && QWZ_JOINLOG(4))
-			qwz_log("qwz: join: mgmt tx subtype 0x%02x to %s on vdev %u, slot %d -> %d\n",
-			    st, ether_sprintf(wh->i_addr1), arvif->vdev_id, buf_id, ret);
-	}
 	if (ret) {
 		printf("%s: failed to send mgmt frame: %d\n",
 		    sc->sc_dev.dv_xname, ret);
+		m_freem(m);
 		goto err_unmap_buf;
 	}
 	tx_data->ni = ni;
 
 	txmgmt->cur = (txmgmt->cur + 1) % nitems(txmgmt->data);
-	if (txmgmt->cur >= qwz_txmgmt_nslots(sc, arvif))	/* the BSS ring wraps at 8 (QWZ_BSS_TXMGMT_SLOTS) */
-		txmgmt->cur = 0;
-	if (txmgmt->cur < qwz_txmgmt_base(sc, arvif))	/* K5 (L1-C8): the coex cell's ring wraps to its first id (8), never into the station's */
-		txmgmt->cur = qwz_txmgmt_base(sc, arvif);
 	txmgmt->queued++;
 
-	if (arvif == &sc->sc_monvif && sc->mon_coex)	/* K5 (L1-C8): qfullmsk is softc-wide and only the station's completions clear it: a full cell ring must never stop the station's TX */
-		return 0;
-
 	if (txmgmt->queued >= nitems(txmgmt->data) - 1)
-		sc->qfullmsk |= (1U << QWZ_MGMT_QUEUE_ID);
-	if (txmgmt->queued >= qwz_txmgmt_nslots(sc, arvif) - 1)
 		sc->qfullmsk |= (1U << QWZ_MGMT_QUEUE_ID);
 
 	return 0;
@@ -26866,7 +25982,7 @@ qwz_wmi_start_scan_init(struct qwz_softc *sc, struct scan_req_params *arg)
 {
 	/* setup commonly used values */
 	arg->scan_req_id = 1;
-	if (sc->state_11d == ATH12K_11D_PREPARING)
+	if (sc->state_11d == ATH11K_11D_PREPARING)
 		arg->scan_priority = WMI_SCAN_PRIORITY_MEDIUM;
 	else
 		arg->scan_priority = WMI_SCAN_PRIORITY_LOW;
@@ -26886,6 +26002,11 @@ qwz_wmi_start_scan_init(struct qwz_softc *sc, struct scan_req_params *arg)
 	    WMI_SCAN_EVENT_COMPLETED | WMI_SCAN_EVENT_BSS_CHANNEL |
 	    WMI_SCAN_EVENT_FOREIGN_CHAN | WMI_SCAN_EVENT_DEQUEUED;
 	arg->scan_flags |= WMI_SCAN_CHAN_STAT_EVENT;
+
+	if (isset(sc->wmi.svc_map,
+	    WMI_TLV_SERVICE_PASSIVE_SCAN_START_TIME_ENHANCE))
+		arg->scan_ctrl_flags_ext |=
+		    WMI_SCAN_FLAG_EXT_PASSIVE_SCAN_START_TIME_ENHANCE;
 
 	arg->num_bssid = 1;
 
@@ -26909,7 +26030,7 @@ qwz_wmi_set_peer_param(struct qwz_softc *sc, uint8_t *peer_addr,
 		return ENOMEM;
 
 	cmd = (struct wmi_peer_set_param_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_PEER_SET_PARAM_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
 	IEEE80211_ADDR_COPY(cmd->peer_macaddr.addr, peer_addr);
@@ -26949,7 +26070,7 @@ qwz_wmi_peer_rx_reorder_queue_setup(struct qwz_softc *sc, int vdev_id,
 		return ENOMEM;
 
 	cmd = (struct wmi_peer_reorder_queue_setup_cmd *)(mtod(m, uint8_t *) +
-	    sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG,
 	    WMI_TAG_REORDER_QUEUE_SETUP_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
@@ -26979,7 +26100,7 @@ qwz_wmi_peer_rx_reorder_queue_setup(struct qwz_softc *sc, int vdev_id,
 	return ret;
 }
 
-enum ath12k_spectral_mode
+enum ath11k_spectral_mode
 qwz_spectral_get_mode(struct qwz_softc *sc)
 {
 #if 0
@@ -26987,7 +26108,7 @@ qwz_spectral_get_mode(struct qwz_softc *sc)
 		return ar->spectral.mode;
 	else
 #endif
-		return ATH12K_SPECTRAL_DISABLED;
+		return ATH11K_SPECTRAL_DISABLED;
 }
 
 void
@@ -27001,7 +26122,7 @@ qwz_scan_stop(struct qwz_softc *sc)
 {
 	struct scan_cancel_param arg = {
 		.req_type = WLAN_SCAN_CANCEL_SINGLE,
-		.scan_id = ATH12K_SCAN_ID,
+		.scan_id = ATH11K_SCAN_ID,
 	};
 	int ret;
 #ifdef notyet
@@ -27013,18 +26134,16 @@ qwz_scan_stop(struct qwz_softc *sc)
 
 	ret = qwz_wmi_send_scan_stop_cmd(sc, &arg);
 	if (ret) {
-		if (ret != ESHUTDOWN)	/* M0.1 (F3) */
-			printf("%s: failed to stop wmi scan: %d\n",
-			    sc->sc_dev.dv_xname, ret);
+		printf("%s: failed to stop wmi scan: %d\n",
+		    sc->sc_dev.dv_xname, ret);
 		goto out;
 	}
 
-	while (sc->scan.state != ATH12K_SCAN_IDLE) {
+	while (sc->scan.state != ATH11K_SCAN_IDLE) {
 		ret = tsleep_nsec(&sc->scan.state, 0, "qwzscstop",
 		    SEC_TO_NSEC(3));
 		if (ret) {
-			if (ret != ESHUTDOWN)	/* M0.1 (F3) */
-				printf("%s: scan stop timeout\n", sc->sc_dev.dv_xname);
+			printf("%s: scan stop timeout\n", sc->sc_dev.dv_xname);
 			break;
 		}
 	}
@@ -27039,7 +26158,7 @@ out:
 #ifdef notyet
 	spin_lock_bh(&ar->data_lock);
 #endif
-	if (sc->scan.state != ATH12K_SCAN_IDLE)
+	if (sc->scan.state != ATH11K_SCAN_IDLE)
 		qwz_mac_scan_finish(sc);
 #ifdef notyet
 	spin_unlock_bh(&ar->data_lock);
@@ -27072,7 +26191,7 @@ qwz_start_scan(struct qwz_softc *sc, struct scan_req_params *arg)
 #ifdef notyet
 	lockdep_assert_held(&ar->conf_mutex);
 #endif
-	if (qwz_spectral_get_mode(sc) == ATH12K_SPECTRAL_BACKGROUND)
+	if (qwz_spectral_get_mode(sc) == ATH11K_SPECTRAL_BACKGROUND)
 		qwz_spectral_reset_buffer(sc);
 
 	ret = qwz_wmi_send_scan_start_cmd(sc, arg);
@@ -27087,19 +26206,15 @@ qwz_start_scan(struct qwz_softc *sc, struct scan_req_params *arg)
 #endif
 	}
 
-	while (sc->scan.state == ATH12K_SCAN_STARTING) {
+	while (sc->scan.state == ATH11K_SCAN_STARTING) {
 		ret = tsleep_nsec(&sc->scan.state, 0, "qwzscan",
 		    SEC_TO_NSEC(timeout));
 		if (ret) {
-			if (ret != ESHUTDOWN)	/* M0.1 (F3): at a DEAD instant (ESHUTDOWN) this is not a timeout */
-				printf("%s: scan start timeout\n", sc->sc_dev.dv_xname);
+			printf("%s: scan start timeout\n", sc->sc_dev.dv_xname);
 			qwz_scan_stop(sc);
 			break;
 		}
 	}
-
-	if (ret == 0 && sc->scan.state == ATH12K_SCAN_IDLE)
-		ret = EIO;
 
 #ifdef notyet
 	spin_lock_bh(&ar->data_lock);
@@ -27108,93 +26223,18 @@ qwz_start_scan(struct qwz_softc *sc, struct scan_req_params *arg)
 	return ret;
 }
 
-/*
- * F2e: one visit to the coex cell's channel, the way Linux does remain-on-channel on this chip family: a passive scan of exactly one channel
- * on the station vdev. The firmware tells the AP the station sleeps, tunes to freq for dwell_ms, forwards what it hears through the WMI
- * management-RX event (the K5 claim test takes the AWDL frames by their frequency), and returns. Own scan id and request id: the events go
- * to qwz_mon_dwell_event and sc->scan.state is never touched. Refused while a real scan runs.
- */
-int
-qwz_mon_dwell_start(struct qwz_softc *sc, uint32_t freq, int dwell_ms)
-{
-	struct scan_req_params *arg;
-	int ret;
-
-	if (sc->scan.state != ATH12K_SCAN_IDLE || sc->sc_awdltest_active || !sc->sc_vif.is_started || QWZ_CRASHED(sc) || !sc->fw_initialized)
-		return EBUSY;
-	arg = malloc(sizeof(*arg), M_DEVBUF, M_ZERO | M_NOWAIT);
-	if (arg == NULL)
-		return ENOMEM;
-	qwz_wmi_start_scan_init(sc, arg);
-	arg->vdev_id = sc->sc_vif.vdev_id;
-	// A late completion from an earlier visit must not release a new one.
-	sc->mon_dwell_scan_id = 0xA000 | ((sc->mon_dwell_scan_id + 1) & 0x0fff);
-	if (sc->mon_dwell_scan_id == 0xA000)
-		sc->mon_dwell_scan_id++;
-	arg->scan_id = sc->mon_dwell_scan_id;
-	arg->scan_req_id = QWZ_MON_DWELL_REQ_ID;
-	arg->scan_priority = WMI_SCAN_PRIORITY_HIGH;
-	arg->scan_f_passive = 1;
-	if (qwz_moncoexdwellflags & 1)	/* F2f: without this the firmware forwards only beacons and probe responses during a scan */
-		arg->scan_f_promisc_mode = 1;
-	if (qwz_moncoexdwellflags & 2)
-		arg->scan_f_offchan_mgmt_tx = 1;
-	if (qwz_moncoexdwellflags & 4)
-		arg->scan_f_offchan_data_tx = 1;
-	arg->dwell_time_passive = dwell_ms;
-	arg->dwell_time_active = dwell_ms;
-	arg->burst_duration = dwell_ms;	/* ath12k remain-on-channel: reserve a contiguous visit */
-	arg->max_scan_time = dwell_ms + 1000;
-	arg->notify_scan_events = WMI_SCAN_EVENT_STARTED | WMI_SCAN_EVENT_COMPLETED | WMI_SCAN_EVENT_BSS_CHANNEL | WMI_SCAN_EVENT_FOREIGN_CHAN |
-	    WMI_SCAN_EVENT_DEQUEUED | WMI_SCAN_EVENT_START_FAILED | WMI_SCAN_EVENT_PREEMPTED | WMI_SCAN_EVENT_FOREIGN_CHAN_EXIT;
-	arg->num_chan = 1;
-	arg->chan_list = mallocarray(1, sizeof(*arg->chan_list), M_DEVBUF, M_NOWAIT | M_ZERO);
-	if (arg->chan_list == NULL) {
-		free(arg, M_DEVBUF, sizeof(*arg));
-		return ENOMEM;
-	}
-	arg->chan_list[0] = freq;
-	const uint32_t radio_epoch = sc->sc_fw_epoch;
-	ret = qwz_wmi_send_scan_start_cmd(sc, arg);
-	if (ret == 0 && radio_epoch == sc->sc_fw_epoch)
-		sc->mon_radio_roc_busy = 1;
-	free(arg->chan_list, M_DEVBUF, sizeof(*arg->chan_list));
-	free(arg, M_DEVBUF, sizeof(*arg));
-	return ret;
-}
+#define ATH11K_MAC_SCAN_CMD_EVT_OVERHEAD		200 /* in msecs */
 
 int
-qwz_mon_dwell_cancel(struct qwz_softc *sc)
-{
-	if (!sc->mon_dwell_inflight || !sc->mon_dwell_scan_id)
-		return 0;
-	struct scan_cancel_param arg = {};
-	arg.req_type = WLAN_SCAN_CANCEL_SINGLE;
-	arg.scan_id = sc->mon_dwell_scan_id;
-	arg.requester = QWZ_MON_DWELL_REQ_ID;
-	arg.vdev_id = sc->sc_vif.vdev_id;
-	arg.pdev_id = sc->pdevs[0].pdev_id;
-	return qwz_wmi_send_scan_stop_cmd(sc, &arg);
-}
-
-#define ATH12K_MAC_SCAN_CMD_EVT_OVERHEAD		200 /* in msecs */
-
-int
-qwz_scan(struct qwz_softc *sc)
+qwz_scan(struct qwz_softc *sc, int bgscan)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct qwz_vif *arvif = &sc->sc_vif;
 	struct scan_req_params *arg = NULL;
-	int join_hint = 0;	/* JL: the one channel this scan is limited to, 0 = no limit */
 	struct ieee80211_channel *chan, *lastc;
 	int ret = 0, num_channels, i;
 	uint32_t scan_timeout;
 	int scan_2ghz = 1, scan_5ghz = 1;
-	bool owns_scan = false;
-	const uint32_t scan_epoch = sc->sc_fw_epoch;
-
-	if (qwz_mon_scan_hold(ic))
-		return EBUSY;
 
 	/*
 	 * TODO Will we need separate scan iterations on devices with
@@ -27210,7 +26250,7 @@ qwz_scan(struct qwz_softc *sc)
 	 * regdomain can be determined with the scan results of the
 	 * regular scan.
 	 */
-	if (sc->state_11d == ATH12K_11D_PREPARING &&
+	if (sc->state_11d == ATH11K_11D_PREPARING &&
 	    isset(sc->wmi.svc_map, WMI_TLV_SERVICE_SUPPORT_11D_FOR_HOST_SCAN))
 		qwz_mac_11d_scan_start(sc, arvif);
 #ifdef notyet
@@ -27219,23 +26259,17 @@ qwz_scan(struct qwz_softc *sc)
 	spin_lock_bh(&ar->data_lock);
 #endif
 	switch (sc->scan.state) {
-	case ATH12K_SCAN_IDLE:
-		if (sc->sc_awdltest_active) {
-			/* debug.qwz.awdltest owns the scan engine for its listens. */
-			ret = EBUSY;
-			break;
-		}
+	case ATH11K_SCAN_IDLE:
 		sc->scan.started = 0;
 		sc->scan.completed = 0;
-		sc->scan.state = ATH12K_SCAN_STARTING;
+		sc->scan.state = ATH11K_SCAN_STARTING;
 		sc->scan.is_roc = 0;
 		sc->scan.vdev_id = arvif->vdev_id;
-		owns_scan = true;
 		ret = 0;
 		break;
-	case ATH12K_SCAN_STARTING:
-	case ATH12K_SCAN_RUNNING:
-	case ATH12K_SCAN_ABORTING:
+	case ATH11K_SCAN_STARTING:
+	case ATH11K_SCAN_RUNNING:
+	case ATH11K_SCAN_ABORTING:
 		ret = EBUSY;
 		break;
 	}
@@ -27245,76 +26279,16 @@ qwz_scan(struct qwz_softc *sc)
 	if (ret)
 		goto exit;
 
-	/* No new AWDL visit can begin once SCAN_STARTING is reserved. */
-	ret = qwz_mon_scan_drain(sc);
-	if (ret)
-		goto exit;
-
 	arg = malloc(sizeof(*arg), M_DEVBUF, M_ZERO | M_NOWAIT);
 	if (!arg) {
-		printf("%s: cannot allocate %zu bytes of scan parameters\n",
-		    __func__, sizeof(*arg));
 		ret = ENOMEM;
 		goto exit;
 	}
 
 	qwz_wmi_start_scan_init(sc, arg);
 	arg->vdev_id = arvif->vdev_id;
-	arg->scan_id = ATH12K_SCAN_ID;
+	arg->scan_id = ATH11K_SCAN_ID;
 
-#ifdef AIRPORT_WCL
-	/*
-	 * JL (join lifecycle), debug.qwz.joinhint (default 1): a join names its BSS's channel, and the first scan of that join
-	 * takes that channel alone, with a dwell long enough to hear a beacon where probe requests may not be sent. Every join
-	 * used to start with a sweep of all 41 channels (3.8 s) at 50 ms each, and a phone hotspot on channel 44 was not found
-	 * in six such sweeps while macOS already knew its channel. One attempt: the field is cleared here, so when the BSS is
-	 * not found the stack's next scan of the same join is the full sweep, exactly as before. Only for a join's own scan
-	 * (not a scan macOS asked for, not while associated).
-	 */
-	if (ic->ic_wcl_join_requested && !ic->ic_wcl_scan_requested && ic->ic_state != IEEE80211_S_RUN) {
-		const int named = ic->ic_wcl_join_chan;
-
-		ic->ic_wcl_join_chan = 0;
-		if (qwz_joinhint && named > 0 && named <= IEEE80211_CHAN_MAX && ic->ic_channels[named].ic_flags != 0) {
-			join_hint = named;	/* confirmed against the band filter just before the channel list is built */
-		}
-	}
-#endif
-
-#ifdef AIRPORT_WCL
-	/*
-	 * A scan macOS asked for (AirportWCN7850): active when it wants probes,
-	 * with its SSID (hidden networks), on its channels (below). Scans the
-	 * driver starts itself keep OpenBSD's behaviour.
-	 */
-	if (ic->ic_wcl_scan_requested &&
-	    AirportWCL::scanUsesProbes(true, ic->ic_wcl_scan_active)) {
-		if (ic->ic_wcl_scan_ssid_count > 0 &&
-		    ic->ic_wcl_scan_ssid_count <= nitems(ic->ic_wcl_scan_ssids) &&
-		    ic->ic_wcl_scan_ssid_count <= nitems(arg->ssid)) {
-			arg->num_ssids = ic->ic_wcl_scan_ssid_count;
-			for (unsigned i = 0; i < arg->num_ssids; ++i) {
-				arg->ssid[i].length = ic->ic_wcl_scan_ssid_lengths[i];
-				if (arg->ssid[i].length > sizeof(arg->ssid[i].ssid)) {
-					ret = EINVAL;
-					goto exit;
-				}
-				memcpy(arg->ssid[i].ssid, ic->ic_wcl_scan_ssids[i], arg->ssid[i].length);
-				if (arg->ssid[i].length == 0)
-					arg->scan_f_bcast_probe = 1;
-			}
-		} else if (ic->ic_wcl_scan_ssid_length > 0 &&
-		    ic->ic_wcl_scan_ssid_length <= IEEE80211_NWID_LEN) {
-			arg->num_ssids = 1;
-			arg->ssid[0].length = ic->ic_wcl_scan_ssid_length;
-			memcpy(&arg->ssid[0].ssid, ic->ic_wcl_scan_ssid,
-			    ic->ic_wcl_scan_ssid_length);
-		}
-		/* active, wildcard probe when no SSID */
-	} else if (ic->ic_wcl_scan_requested) {
-		arg->scan_flags |= WMI_SCAN_FLAG_PASSIVE;
-	} else
-#endif
 	if (ic->ic_des_esslen != 0) {
 		arg->num_ssids = 1;
 		arg->ssid[0].length  = ic->ic_des_esslen;
@@ -27323,55 +26297,19 @@ qwz_scan(struct qwz_softc *sc)
 	} else
 		arg->scan_flags |= WMI_SCAN_FLAG_PASSIVE;
 
-#ifdef AIRPORT_WCL
 	/*
-	 * K3 (S3, debug.qwz.scanprobe, default 0): a macOS active scan with no
-	 * SSID sends one zero-length SSID (a wildcard probe request); 2 also
-	 * asks for the broadcast probe flag.
+	 * Scan an appropriate subset of channels if we are running
+	 * in a fixed, user-specified phy mode.
 	 */
-	if (qwz_scanprobe && ic->ic_wcl_scan_requested && arg->num_ssids == 0 &&
-	    !(arg->scan_flags & WMI_SCAN_FLAG_PASSIVE) &&
-	    AirportWCL::scanUsesProbes(true, ic->ic_wcl_scan_active)) {
-		arg->num_ssids = 1;
-		arg->ssid[0].length = 0;
-		if (qwz_scanprobe == 2)
-			arg->scan_f_bcast_probe = 1;
-	}
-	/*
-	 * K3 (S5a, debug.qwz.scanrest, default 0): a shorter home-channel rest
-	 * for a macOS-requested scan while associated.
-	 */
-	if (qwz_scanrest > 0 && ic->ic_wcl_scan_requested &&
-	    ic->ic_state == IEEE80211_S_RUN) {
-		int rest_n = qwz_scanrest > 500 ? 500 : qwz_scanrest;	/* K2c (C7): values above 500 act as 500 */
-
-		arg->min_rest_time = rest_n;
-		arg->max_rest_time = rest_n < 50 ? 50 : rest_n;	/* min <= max always */
-	}
-#endif
-
 	if (IFM_MODE(ic->ic_media.ifm_cur->ifm_media) != IFM_AUTO) {
-		if (ic->ic_curmode == IEEE80211_MODE_11A)
+		if (ic->ic_curmode == IEEE80211_MODE_11A ||
+		    ic->ic_curmode == IEEE80211_MODE_11AC)
 			scan_2ghz = 0;
 		if (ic->ic_curmode == IEEE80211_MODE_11B ||
 		    ic->ic_curmode == IEEE80211_MODE_11G)
 			scan_5ghz = 0;
 	}
 
-	if (join_hint) {	/* JL: the named channel must survive the media band filter, or the list would be empty: then the sweep */
-		const struct ieee80211_channel *named = &ic->ic_channels[join_hint];
-
-		if ((!scan_2ghz && IEEE80211_IS_CHAN_2GHZ(named)) || (!scan_5ghz && IEEE80211_IS_CHAN_5GHZ(named)) ||
-		    ieee80211_mhz2ieee(named->ic_freq, 0) != join_hint) {
-			join_hint = 0;
-		} else {
-			arg->dwell_time_active = 120;
-			arg->dwell_time_passive = 160;
-			qwz_log("qwz: join: the channel the join names, %d, is scanned alone first (active %u ms, passive %u ms, channel %s for probes)\n",
-			    join_hint, arg->dwell_time_active, arg->dwell_time_passive,
-			    (named->ic_flags & IEEE80211_CHAN_PASSIVE) ? "closed" : "open");
-		}
-	}
 	lastc = &ic->ic_channels[IEEE80211_CHAN_MAX];
 	num_channels = 0;
 	for (chan = &ic->ic_channels[1]; chan <= lastc; chan++) {
@@ -27380,14 +26318,6 @@ qwz_scan(struct qwz_softc *sc)
 		if ((!scan_2ghz && IEEE80211_IS_CHAN_2GHZ(chan)) ||
 		    (!scan_5ghz && IEEE80211_IS_CHAN_5GHZ(chan)))
 			continue;
-		if (join_hint && ieee80211_mhz2ieee(chan->ic_freq, 0) != join_hint)	/* JL */
-			continue;
-#ifdef AIRPORT_WCL
-		if (!AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels,
-		    ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted,
-		    ieee80211_mhz2ieee(chan->ic_freq, 0)))
-			continue;
-#endif
 		num_channels++;
 	}
 	if (num_channels) {
@@ -27407,15 +26337,27 @@ qwz_scan(struct qwz_softc *sc)
 			if ((!scan_2ghz && IEEE80211_IS_CHAN_2GHZ(chan)) ||
 			    (!scan_5ghz && IEEE80211_IS_CHAN_5GHZ(chan)))
 				continue;
-			if (join_hint && ieee80211_mhz2ieee(chan->ic_freq, 0) != join_hint)	/* JL */
-				continue;
-#ifdef AIRPORT_WCL
-			if (!AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels,
-			    ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted,
-			    ieee80211_mhz2ieee(chan->ic_freq, 0)))
-				continue;
+			if (isset(sc->wmi.svc_map,
+			    WMI_TLV_SERVICE_SCAN_CONFIG_PER_CHANNEL)) {
+				arg->chan_list[i++] = chan->ic_freq &
+				    WMI_SCAN_CONFIG_PER_CHANNEL_MASK;
+#if 0
+				/* If NL80211_SCAN_FLAG_COLOCATED_6GHZ is set in scan
+				 * flags, then scan all PSC channels in 6 GHz band and
+				 * those non-PSC channels where RNR IE is found during
+				 * the legacy 2.4/5 GHz scan.
+				 * If NL80211_SCAN_FLAG_COLOCATED_6GHZ is not set,
+				 * then all channels in 6 GHz will be scanned.
+				 */
+				if (req->channels[i]->band == NL80211_BAND_6GHZ &&
+				    req->flags & NL80211_SCAN_FLAG_COLOCATED_6GHZ &&
+				    !cfg80211_channel_is_psc(req->channels[i]))
+					arg->chan_list[i] |=
+						WMI_SCAN_CH_FLAG_SCAN_ONLY_IF_RNR_FOUND;
 #endif
-			arg->chan_list[i++] = chan->ic_freq;
+			} else {
+				arg->chan_list[i++] = chan->ic_freq;
+			}
 		}
 	}
 #if 0
@@ -27428,29 +26370,22 @@ qwz_scan(struct qwz_softc *sc)
 	scan_timeout = 5000;
 
 	/* Add a margin to account for event/command processing */
-	scan_timeout += ATH12K_MAC_SCAN_CMD_EVT_OVERHEAD;
+	scan_timeout += ATH11K_MAC_SCAN_CMD_EVT_OVERHEAD;
 
-	/* W7: request action frames too, without suppressing or extending scans. */
-	if (qwz_mon_scan_promisc(sc)) {
-		arg->scan_f_promisc_mode = 1;
-		qwz_log("qwz: mon: native scan: retain action-frame receive on home channel %u MHz\n", sc->mon_freq);
-	}
 	ret = qwz_start_scan(sc, arg);
-	if (QWZ_JOINLOG(5))
-		qwz_log("qwz: join: hw scan start -> %d (%u channels, vdev %u, ic state %d)\n",
-		    ret, arg->num_chan, arg->vdev_id, ic->ic_state);
 	if (ret) {
 		if (ret != ESHUTDOWN) {
 			printf("%s: failed to start hw scan: %d\n",
 			    sc->sc_dev.dv_xname, ret);
-#ifdef __APPLE__
-			/* The retry comes straight back through init_task: pace it. */
-			tsleep_delay_nsec(&sc->scan.state, 0, "qwzscanbk", SEC_TO_NSEC(1));
-#endif
 		}
-		/* Reservation cleanup below checks the firmware epoch; a WMI
-		 * wait can have returned after a restart began a different scan. */
-	} else {
+#ifdef notyet
+		spin_lock_bh(&ar->data_lock);
+#endif
+		sc->scan.state = ATH11K_SCAN_IDLE;
+#ifdef notyet
+		spin_unlock_bh(&ar->data_lock);
+#endif
+	} else if (!bgscan) {
 		/*
 		 * The current mode might have been fixed during association.
 		 * Ensure all channels get scanned.
@@ -27462,11 +26397,6 @@ qwz_scan(struct qwz_softc *sc)
 	timeout_add_msec(&sc->scan.timeout, scan_timeout);
 #endif
 exit:
-	/* Admission/allocation failures must not strand SCAN_STARTING. Do not
-	 * clear a concurrent scan, or state belonging to a newer firmware epoch. */
-	if (ret && owns_scan && scan_epoch == sc->sc_fw_epoch &&
-	    sc->scan.state == ATH12K_SCAN_STARTING)
-		sc->scan.state = ATH12K_SCAN_IDLE;
 	if (arg) {
 		free(arg->chan_list, M_DEVBUF,
 		    arg->num_chan * sizeof(*arg->chan_list));
@@ -27478,7 +26408,7 @@ exit:
 #ifdef notyet
 	mutex_unlock(&ar->conf_mutex);
 #endif
-	if (sc->state_11d == ATH12K_11D_PREPARING)
+	if (sc->state_11d == ATH11K_11D_PREPARING)
 		qwz_mac_11d_scan_start(sc, arvif);
 
 	return ret;
@@ -27494,18 +26424,18 @@ qwz_scan_abort(struct qwz_softc *sc)
 	spin_lock_bh(&ar->data_lock);
 #endif
 	switch (sc->scan.state) {
-	case ATH12K_SCAN_IDLE:
+	case ATH11K_SCAN_IDLE:
 		/* This can happen if timeout worker kicked in and called
 		 * abortion while scan completion was being processed.
 		 */
 		break;
-	case ATH12K_SCAN_ABORTING:
+	case ATH11K_SCAN_STARTING:
+	case ATH11K_SCAN_ABORTING:
 		printf("%s: refusing scan abortion due to invalid "
 		    "scan state: %d\n", sc->sc_dev.dv_xname, sc->scan.state);
 		break;
-	case ATH12K_SCAN_STARTING:
-	case ATH12K_SCAN_RUNNING:
-		sc->scan.state = ATH12K_SCAN_ABORTING;
+	case ATH11K_SCAN_RUNNING:
+		sc->scan.state = ATH11K_SCAN_ABORTING;
 #ifdef notyet
 		spin_unlock_bh(&ar->data_lock);
 #endif
@@ -27521,6 +26451,195 @@ qwz_scan_abort(struct qwz_softc *sc)
 #ifdef notyet
 	spin_unlock_bh(&ar->data_lock);
 #endif
+}
+
+void
+qwz_bgscan_task(void *arg)
+{
+	struct qwz_softc *sc = (struct qwz_softc *)(arg);
+	struct ieee80211com *ic = &sc->sc_ic;
+
+	if (ic->ic_state == IEEE80211_S_RUN &&
+	    sc->scan.state == ATH11K_SCAN_IDLE &&
+	    !test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags))
+		qwz_scan(sc, 1);
+
+	refcnt_rele_wake(&sc->task_refs);
+}
+
+int
+qwz_bgscan(struct ieee80211com *ic)
+{
+	struct ifnet *ifp = &ic->ic_if;
+	struct qwz_softc *sc = (struct qwz_softc *)(ifp->if_softc);
+
+	qwz_add_task(sc, systq, &sc->bgscan_task);
+
+	return 0;
+}
+
+
+void
+qwz_bgscan_done_task(void *arg)
+{
+	struct qwz_softc *sc = (struct qwz_softc *)(arg);
+	struct qwz_dp *dp = &sc->dp;
+	struct qwz_vif *arvif = &sc->sc_vif;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &ic->ic_if;
+	struct ieee80211_node *ni = ic->ic_bss;
+	struct qwz_node *nq = (struct qwz_node *)ni;
+	int err = 0, s, i;
+
+	s = splnet();
+
+	/* Prevent races with ifconfig commands. */
+	if (rw_enter(&sc->ioctl_rwl, RW_WRITE | RW_NOSLEEP) != 0) {
+		refcnt_rele_wake(&sc->task_refs);
+		splx(s);
+		return;
+	}
+
+	/* Ensure that we start in expected state. */
+	if (test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags) ||
+	    (ifp->if_flags & IFF_RUNNING) == 0 ||
+	    (ic->ic_flags & IEEE80211_F_BGSCAN) == 0 ||
+	    (ic->ic_xflags & IEEE80211_F_TX_MGMT_ONLY) == 0 ||
+	    (sc->sc_flags & QWZ_FLAG_ROAMING) ||
+	    ic->ic_state != IEEE80211_S_RUN) {
+		/* Don't touch the device, just return. */
+		rw_exit(&sc->ioctl_rwl);
+		refcnt_rele_wake(&sc->task_refs);
+		splx(s);
+		return;
+	}
+
+	/* Send a DEAUTH frame to our old AP. */
+	err = IEEE80211_SEND_MGMT(ic, ni, IEEE80211_FC0_SUBTYPE_DEAUTH,
+	    IEEE80211_REASON_AUTH_LEAVE);
+	if (err)
+		goto done;
+
+	/* Prevent state changes due to received frames. */
+	ifp->if_flags &= ~IFF_RUNNING;
+
+	/* Disallow new tasks. */
+	set_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags);
+
+	qwz_del_task_all(sc);
+
+	/* Wait for Tx queues to drain. */
+	for (i = 0; i < sc->hw_params.max_tx_ring; i++) {
+		struct dp_tx_ring *tx_ring = &dp->tx_ring[i];
+
+		while (tx_ring->queued > 0) {
+			err = tsleep_nsec(&tx_ring->queued, 0, "qwztxdr",
+			    SEC_TO_NSEC(1));
+			if (err) {
+				if (tx_ring->queued == 0) {
+					err = 0;
+					break;
+				}
+				DPRINTF("%s: Tx ring %d has %d frames queued\n",
+				    __func__, i, tx_ring->queued);
+				goto done;
+			}
+		}
+	}
+	while (arvif->txmgmt.queued > 0) {
+		err = tsleep_nsec(&arvif->txmgmt.queued, 0, "qwztxdr",
+		    MSEC_TO_NSEC(500));
+		if (err) {
+			if (arvif->txmgmt.queued == 0) {
+				err = 0;
+				break;
+			}
+			DPRINTF("%s: %d management frames still queued\n",
+			    __func__, arvif->txmgmt.queued);
+			goto done;
+		}
+	}
+
+	/*
+	 * Remove installed crypto keys while we still have access to them.
+	 * Once qwz_newstate() is entered ic_bss will already contain
+	 * information about our next AP.
+	 */
+	if (ic->ic_flags & IEEE80211_F_RSNON) {
+		struct ieee80211_key *k;
+	
+		if (nq->flags & QWZ_NODE_FLAG_HAVE_PAIRWISE_KEY)
+			(*ic->ic_delete_key)(ic, ni, &ni->ni_pairwise_key);
+
+		if ((nq->flags & QWZ_NODE_FLAG_HAVE_GROUP_KEY) &&
+		    (ic->ic_def_txkey == 1 || ic->ic_def_txkey == 2)) {
+			k = &ic->ic_nw_keys[ic->ic_def_txkey];
+			if ((k->k_flags & IEEE80211_KEY_GROUP) &&
+			    k->k_cipher == IEEE80211_CIPHER_CCMP)
+				(*ic->ic_delete_key)(ic, ni, k);
+		}
+
+		if (ic->ic_igtk_kid == 4 || ic->ic_igtk_kid == 5) {
+			k = &ic->ic_nw_keys[ic->ic_igtk_kid];
+			if (k->k_flags & IEEE80211_KEY_IGTK)
+				(*ic->ic_delete_key)(ic, ni, k);
+		}
+
+		ni->ni_port_valid = 0;
+		ni->ni_flags &= ~IEEE80211_NODE_TXRXPROT;
+		ni->ni_flags &= ~IEEE80211_NODE_TXMGMTPROT;
+		ni->ni_flags &= ~IEEE80211_NODE_RXMGMTPROT;
+		ni->ni_rsn_supp_state = RSNA_SUPP_INITIALIZE;
+	}
+
+	/*
+	 * XXX: This needs to be unset for vdev shutdown to work.
+	 * Perhaps we need a separate flag?
+	 */
+	clear_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags);
+
+	/* Clear association to our old AP in firmware. */
+	err = qwz_run_stop(sc);
+	if (err)
+		goto done;
+
+	err = qwz_deauth(sc);
+	if (err)
+		goto done;
+
+	/* Allow roaming to proceed. */
+	sc->sc_flags |= QWZ_FLAG_ROAMING;
+	ifp->if_flags |= IFF_RUNNING;
+	ni->ni_unref_arg = sc->bgscan_unref_arg;
+	ni->ni_unref_arg_size = sc->bgscan_unref_arg_size;
+	sc->bgscan_unref_arg = NULL;
+	sc->bgscan_unref_arg_size = 0;
+	ieee80211_node_switch_bss(ic, ni);
+done:
+	if (err) {
+		free(sc->bgscan_unref_arg, M_DEVBUF, sc->bgscan_unref_arg_size);
+		sc->bgscan_unref_arg = NULL;
+		sc->bgscan_unref_arg_size = 0;
+
+		ifp->if_flags |= IFF_RUNNING;
+		task_add(systq, &sc->init_task);
+	}
+
+	rw_exit(&sc->ioctl_rwl);
+	refcnt_rele_wake(&sc->task_refs);
+	splx(s);
+}
+
+void
+qwz_bgscan_done(struct ieee80211com *ic,
+    struct ieee80211_node_switch_bss_arg *arg, size_t arg_size)
+{
+	struct qwz_softc *sc = (struct qwz_softc *)(ic->ic_softc);
+
+	free(sc->bgscan_unref_arg, M_DEVBUF, sc->bgscan_unref_arg_size);
+	sc->bgscan_unref_arg = arg;
+	sc->bgscan_unref_arg_size = arg_size;
+	qwz_add_task(sc, systq, &sc->bgscan_done_task);
 }
 
 /*
@@ -27598,11 +26717,9 @@ qwz_auth(struct qwz_softc *sc)
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ieee80211_node *ni = ic->ic_bss;
 	uint32_t param_id;
-	struct qwz_vif *arvif;
+	struct qwz_vif *arvif = &sc->sc_vif;
 	struct qwz_pdev *pdev;
 	int ret;
-
-	arvif = &sc->sc_vif;
 
 	pdev = qwz_get_pdev_for_chan(sc, ni->ni_chan);
 	if (pdev == NULL) {
@@ -27623,97 +26740,8 @@ qwz_auth(struct qwz_softc *sc)
 	qwz_recalculate_mgmt_rate(sc, ni, arvif->vdev_id, pdev->pdev_id);
 	ni->ni_txrate = 0;
 
-	/*
-	 * macOS: net80211 only negotiates HT/VHT from the association
-	 * response, but the vdev has to start on the final channel width
-	 * (mac80211 takes it from the beacon's HT/VHT operation elements).
-	 * Run the negotiation now from the elements saved at scan time; the
-	 * association response simply redoes it.  Restarting the vdev later
-	 * instead broke every join (2026-10-19).
-	 */
-	ieee80211_ht_negotiate(ic, ni);
-	ieee80211_vht_negotiate(ic, ni);
-	ieee80211_sta_set_rx_nss(ic, ni);
-	DNPRINTF(QWZ_D_MAC, "%s: pre-auth negotiation: flags 0x%x chw %d "
-	    "center %u rx_nss %d\n", __func__, ni->ni_flags, ni->ni_chw,
-	    ni->ni_chan->ic_center_freq1, ni->ni_rx_nss);
-
-	/*
-	 * HE: start the vdev in an HE phy mode when the BSS will be HE.  Not
-	 * ieee80211_he_negotiate() here (it needs NODE_QOS and ni_he_requested,
-	 * which only the association response provides): the scan-time HE
-	 * elements plus the same test the association request uses.  Always
-	 * false without itlwm_he=1 (HEON is never set) or with debug.qwz.he=0.
-	 */
-	arvif->he_bss = (ic->ic_flags & IEEE80211_F_HEON) &&
-	    (ni->ni_flags & IEEE80211_NODE_HT) &&
-	    ieee80211_he_supported(ic, ni);
-	/*
-	 * macOS (160 MHz): an HE join runs on the BSS's 160 MHz channel when both sides offer HE there
-	 * (debug.qwz.he160 for this station) and the AP announces one. The vdev then starts 160 MHz wide, and the
-	 * association request and ieee80211_he_negotiate follow ni_he160_cf.
-	 */
-	ni->ni_he160_cf = 0;
-	if (sc->he160_seen != qwz_he160) {
-		sc->he160_seen = qwz_he160;
-		sc->he160_strikes = 0;
-	}
-	if (arvif->he_bss) {
-		uint16_t cf160 = ieee80211_he_160_center(ic, ni);
-
-		if (cf160 != 0 && sc->he160_strikes >= 3)
-			qwz_log("%s: HE160: the last %u joins on a 160 MHz channel did not complete: this one stays at 80 MHz (write debug.qwz.he160 again to retry)\n",
-			    sc->sc_dev.dv_xname, sc->he160_strikes);
-		else if (cf160 != 0) {
-			ni->ni_he160_cf = cf160;
-			ni->ni_chw = IEEE80211_CHAN_WIDTH_160;
-			ni->ni_chan->ic_center_freq1 = cf160;
-			ni->ni_chan->ic_center_freq2 = 0;
-			sc->he160_strikes++;
-		}
-	}
-	if (ic->ic_flags & IEEE80211_F_HEON) {
-		qwz_log("%s: HE: bss %s chan %d flags 0x%x chw %d -> vdev %s\n",
-		    sc->sc_dev.dv_xname, ether_sprintf(ni->ni_bssid),
-		    ieee80211_chan2ieee(ic, ni->ni_chan), ni->ni_flags,
-		    ni->ni_chw, arvif->he_bss ? "HE" : "HT/VHT");
-		/* What the AP announces about its width, and what this station offers: the evidence for the line above. */
-		qwz_log("%s: HE160: AP VHT caps 0x%08x (width set %u, ext NSS BW %u), VHT op width %u ccfs0 %u ccfs1 %u, HT op ccfs2 %u, HE op 0x%08x (own VHT info %s: %u %u %u), HE phy cap0 0x%02x, 160 MHz maps rx 0x%04x tx 0x%04x | this station: debug.qwz.he160 %d, HE phy cap0 0x%02x, maps rx 0x%04x tx 0x%04x -> %s (centre %u MHz)\n",
-		    sc->sc_dev.dv_xname, ni->ni_vhtcaps_peer, (ni->ni_vhtcaps_peer >> 2) & 3, (ni->ni_vhtcaps_peer >> 30) & 3,
-		    ni->ni_vht_chanwidth, ni->ni_vht_chan1, ni->ni_vht_chan2,
-		    (le16toh(ni->ni_htop1) & IEEE80211_HT_OP_MODE_CCFS2_MASK) >> IEEE80211_HT_OP_MODE_CCFS2_SHIFT,
-		    ni->ni_he_oper_params, (ni->ni_he_oper_params & IEEE80211_HE_OPERATION_VHT_OPER_INFO) ? "yes" : "no",
-		    ni->ni_he_optional[0], ni->ni_he_optional[1], ni->ni_he_optional[2],
-		    ni->ni_he_cap_elem.phy_cap_info[0], le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_160),
-		    le16toh(ni->ni_he_mcs_nss_supp.tx_mcs_160), qwz_he160, ic->ic_he_cap_elem.phy_cap_info[0],
-		    le16toh(ic->ic_he_mcs_nss_supp.rx_mcs_160), le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_160),
-		    ni->ni_he160_cf != 0 ? "160 MHz" : "not 160 MHz", (unsigned)ni->ni_he160_cf);
-	}
-
-	/*
-	 * Start vdev BEFORE creating the peer.  Linux ath12k starts the
-	 * vdev at chanctx-assignment time, well before any PEER_CREATE.
-	 * If we instead PEER_CREATE first, the FW creates the peer entry
-	 * against an unstarted vdev: the entry is half-initialized (no
-	 * channel binding) and AUTHORIZE later dispatches through a stale
-	 * function pointer in dlpager and crashes.
-	 */
+	/* Start vdev. */
 	ret = qwz_mac_vdev_start(sc, arvif, pdev->pdev_id);
-	if (ret && ni->ni_he160_cf != 0) {
-		/*
-		 * macOS (160 MHz): the firmware did not start the vdev 160 MHz wide. This join goes on at 80 MHz,
-		 * on the half of the channel that holds the primary, as up to w2.
-		 */
-		const uint16_t cf160 = ni->ni_he160_cf;
-
-		qwz_log("%s: HE160: the vdev did not start on the 160 MHz channel (centre %u MHz, error %d): this join stays at 80 MHz\n",
-		    sc->sc_dev.dv_xname, (unsigned)cf160, ret);
-		ni->ni_he160_cf = 0;
-		ni->ni_chw = IEEE80211_CHAN_WIDTH_80;
-		ni->ni_chan->ic_center_freq1 = ni->ni_chan->ic_freq > cf160 ? cf160 + 40 : cf160 - 40;
-		ni->ni_chan->ic_center_freq2 = 0;
-		ret = qwz_mac_vdev_start(sc, arvif, pdev->pdev_id);
-	}
 	if (ret) {
 		printf("%s: failed to start MAC for VDEV: %d\n",
 		    sc->sc_dev.dv_xname, arvif->vdev_id);
@@ -27726,52 +26754,28 @@ qwz_auth(struct qwz_softc *sc)
 	 */
 	qwz_recalculate_mgmt_rate(sc, ni, arvif->vdev_id, pdev->pdev_id);
 
-	ret = qwz_mac_station_add(sc, arvif, pdev->pdev_id, ni);
-	if (ret)
-		return ret;
-
-	return ret;
+	return qwz_mac_station_add(sc, arvif, pdev->pdev_id, ni);
 }
 
 int
 qwz_deauth(struct qwz_softc *sc)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
-	struct qwz_node *nq = (struct qwz_node *)ic->ic_bss;
+	struct ieee80211_node *ni = ic->ic_bss;
+	struct qwz_node *nq = (struct qwz_node *)ni;
 	struct qwz_vif *arvif = &sc->sc_vif;
 	uint8_t pdev_id = 0; /* TODO: derive pdev ID somehow? */
-	/* M0 (C06): the peer on the infra vdev whose address is the BSS node's, not "the first listed peer" */
-	struct ath12k_peer *peer = qwz_peer_find_bss(sc, arvif, ic->ic_bss != NULL ? ic->ic_bss->ni_macaddr : NULL);
+	struct ath11k_peer *peer;
 	int ret;
-
-	if (peer != NULL) {
-		/*
-		 * M0 (C06): which peer is about to be deleted, and how many others
-		 * are listed (architecture-map question 3). Once per association:
-		 * qwz_peer_delete sets delete_pending at its first attempt and a
-		 * failed attempt leaves it set, so only the first call for a peer
-		 * sees it clear; retries of a stuck delete are rate limited.
-		 */
-		static unsigned int n_bsspeer_retry;
-
-		if (!peer->delete_pending || qwz_log_ratelimit(&n_bsspeer_retry, 8, 32)) {
-			struct ath12k_peer *p;
-			int others = 0;
-
-			TAILQ_FOREACH(p, &sc->peers, entry) {
-				if (p != peer)
-					others++;
-			}
-			qwz_log("qwz: bss peer " QWZ_MACFMT " id %d vdev %d mapped %d delete_pending %d (ic_bss " QWZ_MACFMT "); %d other peer(s) listed\n",
-			    QWZ_MACARG(peer->addr), peer->peer_id, peer->vdev_id, peer->is_mapped, peer->delete_pending,
-			    QWZ_MACARG(ic->ic_bss != NULL ? ic->ic_bss->ni_macaddr : (const uint8_t *)"\0\0\0\0\0\0"), others);
-		}
-	}
 
 	if (ic->ic_opmode == IEEE80211_M_STA) {
 		ic->ic_bss->ni_txrate = 0;
 		nq->flags = 0;
 	}
+
+	peer = qwz_peer_find_by_id(sc, sc->bss_peer_id);
+	if (peer == NULL)
+		return EINVAL;
 
 	ret = qwz_mac_vdev_stop(sc, arvif, pdev_id);
 	if (ret) {
@@ -27780,13 +26784,15 @@ qwz_deauth(struct qwz_softc *sc)
 		return ret;
 	}
 
-	if (peer == NULL)
-		return 0;
-
+	qwz_clear_pn_replay_config(sc, peer);
+	qwz_clear_hwkeys(sc, peer);
 
 	ret = qwz_mac_station_remove(sc, arvif, pdev_id, peer);
 	if (ret)
 		return ret;
+
+	qwz_free_peers(sc);
+	sc->bss_peer_id = HAL_INVALID_PEERID;
 
 	DNPRINTF(QWZ_D_MAC, "%s: disassociated from bssid %s aid %d\n",
 	    __func__, ether_sprintf(arvif->bssid), arvif->aid);
@@ -27804,63 +26810,11 @@ qwz_peer_assoc_h_basic(struct qwz_softc *sc, struct qwz_vif *arvif,
 
 	IEEE80211_ADDR_COPY(arg->peer_mac, ni->ni_macaddr);
 	arg->vdev_id = arvif->vdev_id;
-	arg->peer_associd = IEEE80211_AID(ni->ni_associd);
+	arg->peer_associd = ni->ni_associd;
 	arg->auth_flag = 1;
-	/*
-	 * peer_listen_intval is the STA wake interval in BEACONS, not in
-	 * TUs.  Linux ath12k passes hw->conf.listen_interval which is 1
-	 * (wake every beacon).  ni->ni_intval would be the beacon
-	 * interval in TUs (~100); using that here causes the FW to set
-	 * up power-save logic with an unrealistic interval, which is
-	 * then dispatched after AUTHORIZE and crashes dlpager.
-	 */
 	arg->peer_listen_intval = 1;
 	arg->peer_nss = 1;
 	arg->peer_caps = ni->ni_capinfo;
-
-	/*
-	 * Modern WCN7850 FW expects WMI_PEER_QOS for any STA peer.
-	 * Without it the FW peer state is internally inconsistent and
-	 * AUTHORIZE later dispatches into a stale function pointer,
-	 * crashing dlpager.  Linux ath12k sets these in
-	 * ath12k_peer_assoc_h_qos based on sta->wme; we don't have an
-	 * easy net80211 equivalent so set them unconditionally for STA.
-	 */
-	arg->is_wme_set = 1;
-	arg->qos_flag = 1;
-}
-
-/*
- * PM (f2v): 1 when this station's own RSN element, as it goes into the association request, offers management frame protection (MFPC). That element is
- * the one ieee80211_send_mgmt writes: a supplicant-supplied one (ic_rsn_ie_override, builds with USE_APPLE_SUPPLICANT only) when there is one, else the
- * stack's own, which offers protection only with IEEE80211_C_MFP in ic_caps. This driver does not set that, so today the answer is 0.
- */
-static int
-qwz_sta_offers_mfp(struct ieee80211com *ic)
-{
-#ifdef USE_APPLE_SUPPLICANT
-	const uint8_t *ie = ic->ic_rsn_ie_override;
-	const size_t len = ie[1];
-	size_t off, n;
-
-	if (len != 0) {
-		if (ie[0] != IEEE80211_ELEMID_RSN)
-			return 0;
-		off = 2 + 4;	/* version, group cipher suite */
-		if (len < off + 2)
-			return 0;
-		n = ie[2 + off] | (ie[2 + off + 1] << 8);
-		off += 2 + 4 * n;	/* pairwise cipher suites */
-		if (len < off + 2)
-			return 0;
-		n = ie[2 + off] | (ie[2 + off + 1] << 8);
-		off += 2 + 4 * n;	/* AKM suites */
-		if (len < off + 2)
-			return 0;	/* no RSN capabilities field: nothing offered */
-		return ((ie[2 + off] | (ie[2 + off + 1] << 8)) & IEEE80211_RSNCAP_MFPC) != 0;
-	}
-#endif
-	return (ic->ic_caps & IEEE80211_C_MFP) != 0;
 }
 
 void
@@ -27873,22 +26827,11 @@ qwz_peer_assoc_h_crypto(struct qwz_softc *sc, struct qwz_vif *arvif,
 		arg->need_ptk_4_way = 1;
 		if (ni->ni_rsnprotos == IEEE80211_PROTO_WPA)
 			arg->need_gtk_2_way = 1;
+	}
 
-		/*
-		 * PM (f2v), debug.qwz.pmfstrict. Management frame protection is in force only when the association agreed it: the AP offers it in its RSN
-		 * capabilities and this station offered it in the RSN element of its association request (Linux ath12k sets is_pmf_enabled from sta->mfp,
-		 * the negotiated state). The AP's offer alone used to switch it on in the firmware: an iPhone hotspot in WPA3 transition mode offers it,
-		 * macOS joined with WPA2 and no protection (f2u hardware, 2026-11-15 15:50), and the firmware was told to protect management frames
-		 * toward an AP that expected none from this station. SAE (WPA3) mandates PMF; that join carries the offer in its own RSN element.
-		 */
-		if (ni->ni_rsncaps & (IEEE80211_RSNCAP_MFPC | IEEE80211_RSNCAP_MFPR)) {
-			const int offered = qwz_sta_offers_mfp(ic);
-
-			if (qwz_pmfstrict == 0 || offered)
-				arg->is_pmf_enabled = 1;
-			qwz_log("qwz: join: pmf: the AP offers management frame protection (rsn caps 0x%04x), this station's RSN element %s it: firmware PMF %s (debug.qwz.pmfstrict %d)\n",
-			    (unsigned)ni->ni_rsncaps, offered ? "offers" : "does not offer", arg->is_pmf_enabled ? "on" : "off", qwz_pmfstrict);
-		}
+	if (ni->ni_flags & IEEE80211_NODE_MFP) {
+		/* TODO: Need to check if FW supports PMF? */
+		arg->is_pmf_enabled = true;
 	}
 }
 
@@ -27920,105 +26863,54 @@ qwz_peer_assoc_h_phymode(struct qwz_softc *sc, struct ieee80211_node *ni,
     struct peer_assoc_params *arg)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
-	enum wmi_phy_mode phymode = MODE_UNKNOWN;
-	int width = 20, vdev_width = qwz_vdev_width(&sc->sc_vif);
+	enum wmi_phy_mode phymode;
+	uint8_t sco;
 
-	/* The width net80211 negotiated, never wider than the running vdev. */
-	if (ni->ni_flags & (IEEE80211_NODE_HT | IEEE80211_NODE_VHT)) {
-		switch (ni->ni_chw) {
-		case IEEE80211_CHAN_WIDTH_160:
-			/* macOS (160 MHz): only an HE association on the BSS's 160 MHz channel (qwz_auth) is that wide */
-			width = ((ni->ni_flags & IEEE80211_NODE_HE) && ni->ni_he160_cf != 0) ? 160 : 80;
-			break;
-		case IEEE80211_CHAN_WIDTH_80:
-		case IEEE80211_CHAN_WIDTH_80P80:
-			width = 80;	/* VHT160/80+80 are not advertised */
-			break;
-		case IEEE80211_CHAN_WIDTH_40:
-			width = qwz_node_ht40(sc, ni) ? 40 : 20;
-			break;
-		default:
-			width = 20;
-			break;
-		}
-		if (vdev_width != 0 && width > vdev_width)
-			width = vdev_width;
+	switch (ic->ic_curmode) {
+	case IEEE80211_MODE_11A:
+		phymode = MODE_11A;
+		break;
+	case IEEE80211_MODE_11B:
+		phymode = MODE_11B;
+		break;
+	case IEEE80211_MODE_11G:
+		phymode = MODE_11G;
+		break;
+	case IEEE80211_MODE_11N:
+		sco = IEEE80211_HTOP0_SCO_SCN;
+		if (IEEE80211_CHAN_40MHZ_ALLOWED(ni->ni_chan) &&
+		    ieee80211_node_supports_ht_chan40(ni))
+			sco = ni->ni_htop0 & IEEE80211_HTOP0_SCO_MASK;
+		if (sco == IEEE80211_HTOP0_SCO_SCA ||
+		    sco == IEEE80211_HTOP0_SCO_SCB)
+			phymode = IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) ?
+			    MODE_11NA_HT40 : MODE_11NG_HT40;
+		else
+			phymode = IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) ?
+			    MODE_11NA_HT20 : MODE_11NG_HT20;
+		break;
+	default:
+		phymode = MODE_UNKNOWN;
+		break;
 	}
 
-	/* ath12k_peer_assoc_h_phymode(), from what net80211 negotiated. */
-	if (ni->ni_flags & IEEE80211_NODE_HE) {
-		/* Only with itlwm_he=1: NODE_HE comes from he_negotiate(). */
-		if (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan))
-			phymode = width >= 40 ? MODE_11AX_HE40_2G :
-			    MODE_11AX_HE20_2G;
-		else if (width >= 160)
-			phymode = MODE_11AX_HE160;
-		else if (width >= 80)
-			phymode = MODE_11AX_HE80;
-		else if (width >= 40)
-			phymode = MODE_11AX_HE40;
-		else
-			phymode = MODE_11AX_HE20;
-	} else if (ni->ni_flags & IEEE80211_NODE_VHT) {
-		if (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan))
-			phymode = width >= 40 ? MODE_11AC_VHT40 :
-			    MODE_11AC_VHT20;
-		else if (width >= 80)
-			phymode = MODE_11AC_VHT80;
-		else if (width >= 40)
-			phymode = MODE_11AC_VHT40;
-		else
-			phymode = MODE_11AC_VHT20;
-	} else if (ni->ni_flags & IEEE80211_NODE_HT) {
-		if (IEEE80211_IS_CHAN_5GHZ(ni->ni_chan))
-			phymode = width >= 40 ? MODE_11NA_HT40 : MODE_11NA_HT20;
-		else
-			phymode = width >= 40 ? MODE_11NG_HT40 : MODE_11NG_HT20;
-	} else {
-		/* Legacy peers: the original qwz mapping from ic_curmode. */
-		switch (ic->ic_curmode) {
-		case IEEE80211_MODE_11A:
-			phymode = MODE_11A;
-			break;
-		case IEEE80211_MODE_11B:
-			phymode = MODE_11B;
-			break;
-		case IEEE80211_MODE_11G:
-			phymode = MODE_11G;
-			break;
-		default:
-			/*
-			 * ath12k never sends MODE_UNKNOWN: a non-HT peer is
-			 * 11a on 5 GHz and 11g on 2.4 GHz (11b if it has no
-			 * OFDM rate).  The mode can still be AUTO/11n/11ac
-			 * here, before the association response set it.
-			 */
-			if (IEEE80211_IS_CHAN_5GHZ(ni->ni_chan))
-				phymode = MODE_11A;
-			else {
-				int i;
-
-				phymode = MODE_11B;
-				for (i = 0; i < ni->ni_rates.rs_nrates; i++) {
-					if (!qwz_mac_rate_is_cck(
-					    ni->ni_rates.rs_rates[i] &
-					    IEEE80211_RATE_VAL)) {
-						phymode = MODE_11G;
-						break;
-					}
-				}
-			}
-			break;
-		}
-	}
-
-	DNPRINTF(QWZ_D_MAC, "%s: peer %s phymode %s (chw %d, width %d, "
-	    "vdev %d)\n", __func__, ether_sprintf(ni->ni_macaddr),
-	    qwz_wmi_phymode_str(phymode), ni->ni_chw, width, vdev_width);
+	DNPRINTF(QWZ_D_MAC, "%s: peer %s phymode %s\n", __func__,
+	    ether_sprintf(ni->ni_macaddr), qwz_wmi_phymode_str(phymode));
 
 	arg->peer_phymode = phymode;
 }
 
+/*
+ * 802.11n D2.0 defined values for "Minimum MPDU Start Spacing":
+ *   0 for no restriction
+ *   1 for 1/4 us
+ *   2 for 1/2 us
+ *   3 for 1 us
+ *   4 for 2 us
+ *   5 for 4 us
+ *   6 for 8 us
+ *   7 for 16 us
+ */
 uint8_t
 qwz_parse_mpdudensity(uint8_t mpdudensity)
 {
@@ -28028,6 +26920,9 @@ qwz_parse_mpdudensity(uint8_t mpdudensity)
 	case 1:
 	case 2:
 	case 3:
+	/* Our lower layer calculations limit our precision to
+	 * 1 microsecond
+	 */
 		return 1;
 	case 4:
 		return 2;
@@ -28043,8 +26938,8 @@ qwz_parse_mpdudensity(uint8_t mpdudensity)
 }
 
 void
-qwz_peer_assoc_h_ht(struct qwz_softc *sc, struct ieee80211_node *ni,
-    struct peer_assoc_params *arg)
+qwz_peer_assoc_h_ht(struct qwz_softc *sc, struct qwz_vif *arvif,
+    struct ieee80211_node *ni, struct peer_assoc_params *arg)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	int i, n;
@@ -28074,13 +26969,13 @@ qwz_peer_assoc_h_ht(struct qwz_softc *sc, struct ieee80211_node *ni,
 
 	if (ni->ni_htcaps & IEEE80211_HTCAP_LDPC)
 		arg->ldpc_flag = true;
-	if ((sco == IEEE80211_HTOP0_SCO_SCA ||
-	    sco == IEEE80211_HTOP0_SCO_SCB) &&
-	    (qwz_vdev_width(&sc->sc_vif) == 0 ||
-	    qwz_vdev_width(&sc->sc_vif) >= 40)) {
+
+	if (sco == IEEE80211_HTOP0_SCO_SCA ||
+	    sco == IEEE80211_HTOP0_SCO_SCB) {
 		arg->bw_40 = true;
 		arg->peer_rate_caps |= WMI_HOST_RC_CW40_FLAG;
 	}
+
 	if (ieee80211_node_supports_ht_sgi20(ni) ||
 	    ieee80211_node_supports_ht_sgi40(ni))
 		arg->peer_rate_caps |= WMI_HOST_RC_SGI_FLAG;
@@ -28110,6 +27005,14 @@ qwz_peer_assoc_h_ht(struct qwz_softc *sc, struct ieee80211_node *ni,
 			arg->peer_ht_rates.rates[n++] = i;
 		}
 
+	/* This is a workaround for HT-enabled STAs which break the spec
+	 * and have no HT capabilities RX mask (no HT RX MCS map).
+	 *
+	 * As per spec, in section 20.3.5 Modulation and coding scheme (MCS),
+	 * MCS 0 through 7 are mandatory in 20MHz with 800 ns GI at all STAs.
+	 *
+	 * Firmware asserts if such situation occurs.
+	 */
 	if (n == 0) {
 		arg->peer_ht_rates.num_rates = 8;
 		for (i = 0; i < arg->peer_ht_rates.num_rates; i++)
@@ -28119,405 +27022,13 @@ qwz_peer_assoc_h_ht(struct qwz_softc *sc, struct ieee80211_node *ni,
 		arg->peer_nss = max_nss;
 	}
 
-	DNPRINTF(QWZ_D_MAC, "%s: ht peer %s mcs cnt %d nss %d\n", __func__,
-	    ether_sprintf(arg->peer_mac), arg->peer_ht_rates.num_rates,
-	    arg->peer_nss);
-}
-
-/* ath12k: VHT MCS 10/11 are a vendor extension, not 802.11ac; keep them off. */
-#define QWZ_VHT_MCS_SUPPORT_0_11_MASK		0x00ff0000
-#define QWZ_DISABLE_VHT_MCS_SUPPORT_0_11	0x01000000
-
-/* ath12k_peer_assoc_h_vht(), from net80211's negotiated VHT state. */
-void
-qwz_peer_assoc_h_vht(struct qwz_softc *sc, struct ieee80211_node *ni,
-    struct peer_assoc_params *arg)
-{
-	uint16_t rx_mcs_map, tx_mcs_map;
-	uint8_t ampdu_factor, max_nss, mcs;
-	int i;
-
-	if ((ni->ni_flags & IEEE80211_NODE_VHT) == 0)
-		return;
-
-	arg->vht_flag = true;
-	arg->vht_capable = true;
-	if (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan))
-		arg->vht_ng_flag = true;
-	arg->peer_vht_caps = ni->ni_vhtcaps;
-
-	/*
-	 * Some 11ac APs set the VHT A-MPDU length exponent to zero; keep
-	 * the HT value if that is larger.
-	 */
-	ampdu_factor = (ni->ni_vhtcaps &
-	    IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK) >>
-	    IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT;
-	arg->peer_max_mpdu = MAX(arg->peer_max_mpdu,
-	    (1U << (13 + ampdu_factor)) - 1);
-
-	switch (ni->ni_chw) {
-	case IEEE80211_CHAN_WIDTH_80:
-	case IEEE80211_CHAN_WIDTH_80P80:
-	case IEEE80211_CHAN_WIDTH_160:
-		/*
-		 * 80 MHz in all three cases, if the vdev runs that wide. macOS (160 MHz): an HE peer on a 160 MHz
-		 * vdev gets the 160 MHz flag instead (ath12k_peer_assoc_h_vht sets one of the two), and the
-		 * firmware is given the AP's own width bits, which the negotiated value never holds.
-		 */
-		if (arg->peer_phymode == MODE_11AX_HE160) {
-			arg->bw_160 = true;
-			arg->peer_vht_caps |= ni->ni_vhtcaps_peer & (IEEE80211_VHTCAP_SUPP_CHAN_WIDTH_MASK |
-			    IEEE80211_VHTCAP_SHORT_GI_160 | IEEE80211_VHTCAP_EXT_NSS_BW_MASK);
-		} else if (qwz_vdev_width(&sc->sc_vif) == 0 ||
-		    qwz_vdev_width(&sc->sc_vif) >= 80)
-			arg->bw_80 = true;
-		break;
-	default:
-		break;
-	}
-
-	/* ni_vht_mcsinfo is already the intersection with our own maps. */
-	rx_mcs_map = le16toh(ni->ni_vht_mcsinfo.rx_mcs_map);
-	tx_mcs_map = le16toh(ni->ni_vht_mcsinfo.tx_mcs_map);
-	for (i = 0, max_nss = 0; i < 8; i++) {
-		mcs = (rx_mcs_map >> (2 * i)) & 3;
-		if (mcs != IEEE80211_VHT_MCS_NOT_SUPPORTED)
-			max_nss = i + 1;
-	}
-	if (max_nss == 0)
-		max_nss = 1;
-	if (ni->ni_rx_nss != 0 && ni->ni_rx_nss < max_nss)
-		max_nss = ni->ni_rx_nss;
-	if (sc->num_rx_chains > 0 && max_nss > sc->num_rx_chains)
-		max_nss = sc->num_rx_chains;
-	arg->peer_nss = max_nss;
-
-	arg->rx_max_rate = le16toh(ni->ni_vht_mcsinfo.rx_highest);
-	arg->rx_mcs_set = rx_mcs_map;
-	arg->tx_max_rate = le16toh(ni->ni_vht_mcsinfo.tx_highest);
-	arg->tx_mcs_set = tx_mcs_map;
-	arg->tx_mcs_set &= ~QWZ_VHT_MCS_SUPPORT_0_11_MASK;
-	arg->tx_mcs_set |= QWZ_DISABLE_VHT_MCS_SUPPORT_0_11;
-
-	if ((arg->tx_mcs_set & IEEE80211_VHT_MCS_NOT_SUPPORTED) ==
-	    IEEE80211_VHT_MCS_NOT_SUPPORTED)
-		arg->peer_vht_caps &= ~IEEE80211_VHTCAP_MU_BEAMFORMEE_CAPABLE;
-
-	arg->tx_max_mcs_nss = 0xff;
-
-	DNPRINTF(QWZ_D_MAC, "%s: vht peer %s caps 0x%x max_mpdu %d nss %d "
-	    "rx mcs 0x%x tx mcs 0x%x bw80 %d\n", __func__,
-	    ether_sprintf(ni->ni_macaddr), arg->peer_vht_caps,
-	    arg->peer_max_mpdu, arg->peer_nss, arg->rx_mcs_set,
-	    arg->tx_mcs_set, arg->bw_80);
-}
-
-/* ath12k_mac_get_max_he_mcs_map() */
-uint16_t
-qwz_mac_get_max_he_mcs_map(uint16_t mcs_map, int nss)
-{
-	switch ((mcs_map >> (2 * nss)) & 0x3) {
-	case IEEE80211_HE_MCS_SUPPORT_0_7:
-		return BIT(8) - 1;
-	case IEEE80211_HE_MCS_SUPPORT_0_9:
-		return BIT(10) - 1;
-	case IEEE80211_HE_MCS_SUPPORT_0_11:
-		return BIT(12) - 1;
-	}
-	return 0;
-}
-
-/* ath12k_peer_assoc_h_he_limit() */
-uint16_t
-qwz_peer_assoc_h_he_limit(uint16_t tx_mcs_set, const uint16_t *he_mcs_limit)
-{
-	int idx_limit, nss;
-	uint16_t mcs_map, mcs;
-
-	for (nss = 0; nss < 8; nss++) {
-		mcs_map = qwz_mac_get_max_he_mcs_map(tx_mcs_set, nss) &
-		    he_mcs_limit[nss];
-
-		if (mcs_map)
-			idx_limit = fls(mcs_map) - 1;
-		else
-			idx_limit = -1;
-
-		switch (idx_limit) {
-		case 0 ... 7:
-			mcs = IEEE80211_HE_MCS_SUPPORT_0_7;
-			break;
-		case 8:
-		case 9:
-			mcs = IEEE80211_HE_MCS_SUPPORT_0_9;
-			break;
-		case 10:
-		case 11:
-			mcs = IEEE80211_HE_MCS_SUPPORT_0_11;
-			break;
-		default:
-			/* FALLTHROUGH */
-		case -1:
-			mcs = IEEE80211_HE_MCS_NOT_SUPPORTED;
-			break;
-		}
-
-		tx_mcs_set &= ~(0x3 << (nss * 2));
-		tx_mcs_set |= mcs << (nss * 2);
-	}
-
-	return tx_mcs_set;
-}
-
-/*
- * ath12k_peer_assoc_h_he(), from the AP's HE elements in the node (ni_he_*,
- * parsed from the association response) and the width/NSS net80211 settled
- * on.  Does nothing unless he_negotiate() set NODE_HE, so qwz_assoc()'s
- * pre-association peer assoc stays HT/VHT and qwz_run()'s carries HE.
- *
- * Fills peer_he_rx_mcs_set with the peer's RX map and peer_he_tx_mcs_set with
- * its TX map, as ath12k does (ni_he_mcs_nss_supp.rx_* is the AP's Rx map);
- * qwz_wmi_send_peer_assoc_cmd() then writes them in that order (rx ->
- * rx_mcs_set, tx -> tx_mcs_set), as current ath12k wmi.c does.  The fill
- * and the writer are one change: do not alter one without the other.
- *
- * Not ported: the user bitrate mask (qwz has none; ath12k's default he_mcs
- * mask is all ones, which makes ath12k_peer_assoc_h_he_limit() the identity
- * and ath12k_mac_max_he_nss() 8), the HE160 NSS override (qwz never starts
- * HE160), and ath12k_peer_assoc_h_he_6ghz()/smps (left off).
- */
-void
-qwz_peer_assoc_h_he(struct qwz_softc *sc, struct ieee80211_node *ni,
-    struct peer_assoc_params *arg)
-{
-	uint16_t he_mcs_mask[8];	/* NL80211_HE_NSS_MAX; ath12k default */
-	uint8_t ampdu_factor, max_nss;
-	uint8_t rx_mcs_80 = IEEE80211_HE_MCS_NOT_SUPPORTED;
-	uint8_t rx_mcs_160 = IEEE80211_HE_MCS_NOT_SUPPORTED;
-	uint16_t mcs_160_map, mcs_80_map;
-	bool support_160;
-	uint8_t he_mcs;
-	uint16_t he_tx_mcs = 0, v = 0;
-	int i, he_nss, nss_idx, rx_nss;
-	bool user_rate_valid = true;
-
-	if ((ni->ni_flags & IEEE80211_NODE_HE) == 0)
-		return;
-
-	for (i = 0; i < (int)nitems(he_mcs_mask); i++)
-		he_mcs_mask[i] = 0xffff;
-
-	arg->he_flag = true;
-
-	/* link_sta->rx_nss; ath12k's is never 0 */
-	rx_nss = ni->ni_rx_nss != 0 ? ni->ni_rx_nss : 1;
-
-	support_160 = !!(ni->ni_he_cap_elem.phy_cap_info[0] &
-	    IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G);
-
-	/* Supported HE-MCS and NSS Set of peer he_cap is intersection with self he_cp */
-	mcs_160_map = le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_160);
-	mcs_80_map = le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_80);
-
-	if (support_160) {
-		for (i = 7; i >= 0; i--) {
-			uint8_t mcs_160 = (mcs_160_map >> (2 * i)) & 3;
-
-			if (mcs_160 != IEEE80211_HE_MCS_NOT_SUPPORTED) {
-				rx_mcs_160 = (uint8_t)(i + 1);
-				break;
-			}
-		}
-	}
-
-	for (i = 7; i >= 0; i--) {
-		uint8_t mcs_80 = (mcs_80_map >> (2 * i)) & 3;
-
-		if (mcs_80 != IEEE80211_HE_MCS_NOT_SUPPORTED) {
-			rx_mcs_80 = (uint8_t)(i + 1);
-			break;
-		}
-	}
-
-	if (support_160)
-		max_nss = MIN(rx_mcs_80, rx_mcs_160);
-	else
-		max_nss = rx_mcs_80;
-
-	arg->peer_nss = (uint32_t)MIN(rx_nss, (int)max_nss);
-
-	memcpy(&arg->peer_he_cap_macinfo, ni->ni_he_cap_elem.mac_cap_info,
-	    sizeof(ni->ni_he_cap_elem.mac_cap_info));
-	memcpy(&arg->peer_he_cap_phyinfo, ni->ni_he_cap_elem.phy_cap_info,
-	    sizeof(ni->ni_he_cap_elem.phy_cap_info));
-	arg->peer_he_ops = ni->ni_he_oper_params;
-
-	/* the top most byte is used to indicate BSS color info */
-	arg->peer_he_ops &= 0xffffff;
-
-	/*
-	 * As per section 26.6.1 IEEE Std 802.11ax-2022, if the Max AMPDU
-	 * Exponent Extension in HE cap is zero, use the arg->peer_max_mpdu
-	 * as calculated while parsing VHT caps (if VHT caps is present)
-	 * or HT caps (if VHT caps is not present).
-	 *
-	 * For non-zero value of Max AMPDU Exponent Extension in HE MAC caps,
-	 * if a HE STA sends VHT cap and HE cap IE in assoc request then, use
-	 * MAX_AMPDU_LEN_FACTOR as 20 to calculate max_ampdu length.
-	 * If a HE STA that does not send VHT cap, but HE and HT cap in assoc
-	 * request, then use MAX_AMPDU_LEN_FACTOR as 16 to calculate max_ampdu
-	 * length.
-	 */
-	ampdu_factor = (ni->ni_he_cap_elem.mac_cap_info[3] &
-	    IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_MASK) >>
-	    IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_SHIFT;
-
-	if (ampdu_factor) {
-		if (ni->ni_flags & IEEE80211_NODE_VHT)
-			arg->peer_max_mpdu = (1U <<
-			    (IEEE80211_HE_VHT_MAX_AMPDU_FACTOR +
-			    ampdu_factor)) - 1;
-		else if (ni->ni_flags & IEEE80211_NODE_HT)
-			arg->peer_max_mpdu = (1U <<
-			    (IEEE80211_HE_HT_MAX_AMPDU_FACTOR +
-			    ampdu_factor)) - 1;
-	}
-
-	if (ni->ni_he_cap_elem.phy_cap_info[6] &
-	    IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT) {
-		int bit = 7;
-		uint32_t nss;
-		int ru;
-
-		arg->peer_ppet.numss_m1 = ni->ni_ppe_thres[0] &
-		    IEEE80211_PPE_THRES_NSS_MASK;
-		arg->peer_ppet.ru_bit_mask =
-		    (ni->ni_ppe_thres[0] &
-		    IEEE80211_PPE_THRES_RU_INDEX_BITMASK_MASK) >>
-		    IEEE80211_PPE_THRES_RU_INDEX_BITMASK_POS;
-
-		for (nss = 0; nss <= arg->peer_ppet.numss_m1; nss++) {
-			for (ru = 0; ru < 4; ru++) {
-				uint32_t val = 0;
-				int j;
-
-				if ((arg->peer_ppet.ru_bit_mask &
-				    BIT(ru)) == 0)
-					continue;
-				for (j = 0; j < 6; j++) {
-					val >>= 1;
-					val |= (uint32_t)((ni->ni_ppe_thres[bit / 8] >>
-					    (bit % 8)) & 0x1) << 5;
-					bit++;
-				}
-				arg->peer_ppet.ppet16_ppet8_ru3_ru0[nss] |=
-				    val << (ru * 6);
-			}
-		}
-	}
-
-	if (ni->ni_he_cap_elem.mac_cap_info[0] & IEEE80211_HE_MAC_CAP0_TWT_RES)
-		arg->twt_responder = true;
-	if (ni->ni_he_cap_elem.mac_cap_info[0] & IEEE80211_HE_MAC_CAP0_TWT_REQ)
-		arg->twt_requester = true;
-
-	/* ath12k_mac_max_he_nss(he_mcs_mask) */
-	he_nss = 1;
-	for (i = (int)nitems(he_mcs_mask) - 1; i >= 0; i--) {
-		if (he_mcs_mask[i]) {
-			he_nss = i + 1;
-			break;
-		}
-	}
-
-	if (he_nss > rx_nss) {
-		user_rate_valid = false;
-		for (nss_idx = rx_nss - 1; nss_idx >= 0; nss_idx--) {
-			if (he_mcs_mask[nss_idx]) {
-				user_rate_valid = true;
-				break;
-			}
-		}
-	}
-
-	if (!user_rate_valid)
-		he_mcs_mask[rx_nss - 1] = he_mcs_mask[he_nss - 1];
-
-	/* macOS (160 MHz): the 160 MHz sets go to the firmware only for a peer in the 160 MHz mode. */
-	switch (arg->peer_phymode == MODE_11AX_HE160 ? IEEE80211_CHAN_WIDTH_160 : IEEE80211_CHAN_WIDTH_80) {
-	case IEEE80211_CHAN_WIDTH_160:
-	case IEEE80211_CHAN_WIDTH_80P80:
-		/*
-		 * macOS (160 MHz): what both sides can do, as mac80211 hands it to ath12k (it intersects the peer's
-		 * maps with the local ones, ieee80211_he_cap_ie_to_sta_he_cap): the AP may run more streams at
-		 * 160 MHz than this station does.
-		 */
-		v = ieee80211_he_mcs_intersection(le16toh(sc->sc_ic.ic_he_mcs_nss_supp.tx_mcs_160),
-		    le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_160));
-		v = qwz_peer_assoc_h_he_limit(v, he_mcs_mask);
-		arg->peer_he_rx_mcs_set[WMI_HECAP_TXRX_MCS_NSS_IDX_160] = v;
-
-		v = ieee80211_he_mcs_intersection(le16toh(sc->sc_ic.ic_he_mcs_nss_supp.rx_mcs_160),
-		    le16toh(ni->ni_he_mcs_nss_supp.tx_mcs_160));
-		arg->peer_he_tx_mcs_set[WMI_HECAP_TXRX_MCS_NSS_IDX_160] = v;
-
-		arg->peer_he_mcs_count++;
-		if (!he_tx_mcs)
-			he_tx_mcs = v;
-		/* FALLTHROUGH */
-
-	default:
-		v = le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_80);
-		v = qwz_peer_assoc_h_he_limit(v, he_mcs_mask);
-		arg->peer_he_rx_mcs_set[WMI_HECAP_TXRX_MCS_NSS_IDX_80] = v;
-
-		v = le16toh(ni->ni_he_mcs_nss_supp.tx_mcs_80);
-		arg->peer_he_tx_mcs_set[WMI_HECAP_TXRX_MCS_NSS_IDX_80] = v;
-
-		arg->peer_he_mcs_count++;
-		if (!he_tx_mcs)
-			he_tx_mcs = v;
-		break;
-	}
-
-	/*
-	 * Calculate peer NSS capability from HE capabilities if STA
-	 * supports HE.
-	 */
-	for (i = 0, max_nss = 0, he_mcs = 0; i < (int)nitems(he_mcs_mask); i++) {
-		he_mcs = (he_tx_mcs >> (2 * i)) & 3;
-
-		/*
-		 * In case of fixed rates, MCS Range in he_tx_mcs might have
-		 * unsupported range, with he_mcs_mask set, so check either of
-		 * them to find nss.
-		 */
-		if (he_mcs != IEEE80211_HE_MCS_NOT_SUPPORTED ||
-		    he_mcs_mask[i])
-			max_nss = (uint8_t)(i + 1);
-	}
-
-	max_nss = (uint8_t)MIN((int)max_nss, (int)sc->num_tx_chains);
-	arg->peer_nss = (uint32_t)MIN(rx_nss, (int)max_nss);
-
-	/* macOS (160 MHz), ath12k_peer_assoc_h_he(): the streams at 160 MHz go in the bandwidth/NSS override. */
-	if (arg->peer_phymode == MODE_11AX_HE160) {
-		int tx_nss = sc->he160_txnss;
-		int nss_160 = MIN((int)arg->peer_nss, tx_nss);
-
-		arg->peer_nss = (uint32_t)MIN(rx_nss, (int)sc->num_rx_chains);
-		if (nss_160 > 0)
-			arg->peer_bw_rxnss_override = QWZ_BW_NSS_MAP_ENABLE | (uint32_t)(nss_160 - 1);
-	}
-
-	DNPRINTF(QWZ_D_MAC, "%s: he peer %s nss %d mcs cnt %d\n", __func__,
-	    ether_sprintf(arg->peer_mac), arg->peer_nss,
-	    arg->peer_he_mcs_count);
+	DNPRINTF(QWZ_D_MAC, "%s: ht peer %pM mcs cnt %d nss %d\n", __func__,
+	    arg->peer_mac, arg->peer_ht_rates.num_rates, arg->peer_nss);
 }
 
 void
-qwz_peer_assoc_h_qos(struct ieee80211_node *ni, struct peer_assoc_params *arg)
+qwz_peer_assoc_h_qos(struct qwz_softc *sc, struct qwz_vif *vif,
+    struct ieee80211_node *ni, struct peer_assoc_params *arg)
 {
 	if (ni->ni_flags & IEEE80211_NODE_QOS) {
 		arg->is_wme_set = 1;
@@ -28536,12 +27047,14 @@ qwz_peer_assoc_prepare(struct qwz_softc *sc, struct qwz_vif *arvif,
 	qwz_peer_assoc_h_crypto(sc, arvif, ni, arg);
 	qwz_peer_assoc_h_rates(ni, arg);
 	qwz_peer_assoc_h_phymode(sc, ni, arg);
-	qwz_peer_assoc_h_ht(sc, ni, arg);
-	qwz_peer_assoc_h_vht(sc, ni, arg);	/* macOS: 11ac */
-	qwz_peer_assoc_h_he(sc, ni, arg);	/* macOS: 11ax, only for NODE_HE */
-	qwz_peer_assoc_h_qos(ni, arg);
+	qwz_peer_assoc_h_ht(sc, arvif, ni, arg);
 #if 0
+	qwz_peer_assoc_h_vht(sc, arvif, ni, arg);
+	qwz_peer_assoc_h_he(sc, arvif, ni, arg);
 	qwz_peer_assoc_h_he_6ghz(sc, arvif, ni, arg);
+#endif
+	qwz_peer_assoc_h_qos(sc, arvif, ni, arg);
+#if 0
 	qwz_peer_assoc_h_smps(ni, arg);
 #endif
 #if 0
@@ -28551,15 +27064,103 @@ qwz_peer_assoc_prepare(struct qwz_softc *sc, struct qwz_vif *arvif,
 }
 
 void
+qwz_updatechan(struct ieee80211com *ic)
+{
+	struct ifnet *ifp = &ic->ic_if;
+	struct qwz_softc *sc = (struct qwz_softc *)(ifp->if_softc);
+	struct qwz_vif *arvif = &sc->sc_vif;
+	struct ieee80211_node *ni = ic->ic_bss;
+	struct qwz_node *nq = (struct qwz_node *)ic->ic_bss;
+	int pdev_id = 0; /* TODO: derive pdev ID somehow? */
+	struct peer_assoc_params peer_arg;
+	uint32_t old_phymode;
+	enum wmi_peer_chwidth chwidth;
+	int ret;
+
+	old_phymode = nq->phymode;
+
+	qwz_peer_assoc_h_phymode(sc, ni, &peer_arg);
+	qwz_peer_assoc_h_ht(sc, arvif, ni, &peer_arg);
+
+	if (peer_arg.bw_40)
+		chwidth = WMI_PEER_CHWIDTH_40MHZ;
+	else
+		chwidth = WMI_PEER_CHWIDTH_20MHZ;
+
+	if (nq->chwidth == chwidth)
+		return;
+
+	if (nq->chwidth < chwidth) {
+		/*
+		 * BW is upgraded. In this case we send WMI_PEER_PHYMODE
+		 * followed by WMI_PEER_CHWIDTH.
+		 */
+		ret = qwz_wmi_set_peer_param(sc, ni->ni_macaddr,
+		    arvif->vdev_id, pdev_id, WMI_PEER_PHYMODE,
+		    peer_arg.peer_phymode);
+		if (ret) {
+			printf("%s: failed to update phymode for peer %s "
+			    "vdev_id %d\n",
+			    sc->sc_dev.dv_xname,
+			    ether_sprintf(ni->ni_macaddr),
+			    arvif->vdev_id);
+			return;
+		}
+
+		ret = qwz_wmi_set_peer_param(sc, ni->ni_macaddr,
+		    arvif->vdev_id, pdev_id, WMI_PEER_CHWIDTH, chwidth);
+		if (ret) {
+			printf("%s: failed to update channel width for peer %s "
+			    "vdev_id %d\n",
+			    sc->sc_dev.dv_xname,
+			    ether_sprintf(ni->ni_macaddr),
+			    arvif->vdev_id);
+			return;
+		}
+	} else {
+		/*
+		 * BW is downgraded. In this case we send WMI_PEER_CHWIDTH
+		 * followed by WMI_PEER_PHYMODE.
+		 */
+		ret = qwz_wmi_set_peer_param(sc, ni->ni_macaddr,
+		    arvif->vdev_id, pdev_id, WMI_PEER_CHWIDTH, chwidth);
+		if (ret) {
+			printf("%s: failed to update channel width for peer %s "
+			    "vdev_id %d\n",
+			    sc->sc_dev.dv_xname,
+			    ether_sprintf(ni->ni_macaddr),
+			    arvif->vdev_id);
+			return;
+		}
+
+		ret = qwz_wmi_set_peer_param(sc, ni->ni_macaddr,
+		    arvif->vdev_id, pdev_id, WMI_PEER_PHYMODE,
+		    peer_arg.peer_phymode);
+		if (ret) {
+			printf("%s: failed to update phymode for peer %s "
+			    "vdev_id %d\n",
+			    sc->sc_dev.dv_xname,
+			    ether_sprintf(ni->ni_macaddr),
+			    arvif->vdev_id);
+			return;
+		}
+
+	}
+
+	nq->phymode = peer_arg.peer_phymode;
+	nq->chwidth = chwidth;
+}
+
+void
 qwz_rx_agg_start(struct qwz_softc *sc, struct ieee80211_node *ni, uint8_t tid,
     uint16_t ssn, uint16_t winsize)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct qwz_vif *arvif = &sc->sc_vif;
-	uint8_t pdev_id = 0; /* XXX derive pdev ID somehow */
+	uint8_t pdev_id = 0; /* TODO: derive pdev ID somehow? */
 	enum hal_pn_type pn_type;
 
-	if (!test_bit(ATH12K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags) &&
+	if (!test_bit(ATH11K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags) &&
 	    (ic->ic_flags & IEEE80211_F_RSNON))
 		pn_type = HAL_PN_TYPE_WPA;
 	else
@@ -28568,17 +27169,18 @@ qwz_rx_agg_start(struct qwz_softc *sc, struct ieee80211_node *ni, uint8_t tid,
 	if (qwz_peer_rx_tid_setup(sc, ni, arvif->vdev_id, pdev_id, tid,
 	    winsize, ssn, pn_type))
 		ieee80211_addba_req_refuse(ic, ni, tid);
-	else
+	else 
 		ieee80211_addba_req_accept(ic, ni, tid);
 }
 
 void
-qwz_rx_agg_stop(struct qwz_softc *sc, struct ieee80211_node *ni, uint8_t tid)
+qwz_rx_agg_stop(struct qwz_softc *sc, struct ieee80211_node *ni, uint8_t tid,
+    uint16_t ssn, uint16_t winsize, int timeout_val, int start)
 {
 	struct qwz_vif *arvif = &sc->sc_vif;
-	uint8_t pdev_id = 0; /* XXX derive pdev ID somehow */
+	uint8_t pdev_id = 0; /* TODO: derive pdev ID somehow? */
 	struct qwz_node *nq = (struct qwz_node *)ni;
-	struct ath12k_peer *peer;
+	struct ath11k_peer *peer;
 	uint64_t paddr;
 	int ret;
 
@@ -28586,14 +27188,11 @@ qwz_rx_agg_stop(struct qwz_softc *sc, struct ieee80211_node *ni, uint8_t tid)
 	if (peer == NULL)
 		return;
 
-	if (peer->peer_id == HAL_INVALID_PEERID)
-		return;
-
 	if (!peer->rx_tid[tid].active)
 		return;
 
-	ret = qwz_peer_rx_tid_reo_update(sc, peer, &peer->rx_tid[tid],
-	    1, 0, 0);
+	ret = qwz_peer_rx_tid_reo_update(sc, peer,
+	    peer->rx_tid, 1, 0, false);
 	if (ret) {
 		printf("%s: failed to update reo for rx tid %d: %d\n",
 		    sc->sc_dev.dv_xname, tid, ret);
@@ -28618,7 +27217,7 @@ qwz_ba_task(void *arg)
 	int tid;
 
 	for (tid = 0; tid < IEEE80211_NUM_TID; tid++) {
-		if (QWZ_CRASHED(sc))
+		if (test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags))
 			break;
 		if (sc->ba_rx.start_tidmask & (1 << tid)) {
 			struct ieee80211_rx_ba *ba = &ni->ni_rx_ba[tid];
@@ -28626,7 +27225,7 @@ qwz_ba_task(void *arg)
 			    ba->ba_winsize);
 			sc->ba_rx.start_tidmask &= ~(1 << tid);
 		} else if (sc->ba_rx.stop_tidmask & (1 << tid)) {
-			qwz_rx_agg_stop(sc, ni, tid);
+			qwz_rx_agg_stop(sc, ni, tid, 0, 0, 0, 0);
 			sc->ba_rx.stop_tidmask &= ~(1 << tid);
 		}
 	}
@@ -28708,40 +27307,7 @@ qwz_assoc(struct qwz_softc *sc)
 	DNPRINTF(QWZ_D_MAC, "%s: vdev %i assoc bssid %pM aid %d\n",
 	    __func__, arvif->vdev_id, arvif->bssid, arvif->aid);
 
-	/*
-	 * Clear stale per-node key-install flags before this association
-	 * attempt.  qwz_run_stop normally resets them on RUN -> lower
-	 * transitions, but a fatal_firmware_error mid-association doesn't
-	 * always tear down through RUN, so flags survive into the next
-	 * cycle.  When that happens, qwz_add_sta_key's "(flags &
-	 * want_keymask) == want_keymask" check passes after the very
-	 * first INSTALL_KEY (because the OTHER bit was carried over),
-	 * AUTHORIZE fires mid-key-install, and the FW ends up authorizing
-	 * an only-half-keyed peer.  The first protected data TX after
-	 * that crashes dlpager.
-	 */
-	nq->flags &= ~(QWZ_NODE_FLAG_HAVE_PAIRWISE_KEY |
-	    QWZ_NODE_FLAG_HAVE_GROUP_KEY);
-
 	qwz_peer_assoc_prepare(sc, arvif, ni, &peer_arg, 0);
-
-	/*
-	 * Tell the FW the per-vdev HE MU mode before peer_assoc.  Linux
-	 * ath12k_bss_assoc explicitly comments "keep this before
-	 * ath12k_wmi_send_peer_assoc_cmd()": the FW configures HE MU
-	 * structures from this value at peer_assoc time, and we don't
-	 * want a stale boot-default left over from earlier configuration.
-	 * For our non-HE peer the computed hemode is always 0 (Linux's
-	 * ath12k_mac_vif_recalc_sta_he_txbf early-returns when
-	 * !he_support, leaving the local "hemode = 0" intact).
-	 */
-	ret = qwz_wmi_vdev_set_param_cmd(sc, arvif->vdev_id, pdev_id,
-	    WMI_VDEV_PARAM_SET_HEMU_MODE, 0);
-	if (ret) {
-		printf("%s: failed to submit vdev param SET_HEMU_MODE 0: %d\n",
-		    sc->sc_dev.dv_xname, ret);
-		return ret;
-	}
 
 	peer_arg.is_assoc = 1;
 
@@ -28765,46 +27331,21 @@ qwz_assoc(struct qwz_softc *sc)
 		}
 	}
 
-	return 0;
-}
-
-/*
- * ath12k_mac_vif_recalc_sta_he_txbf(): the vdev's HE MU mode for a station
- * associating to an HE AP.  Beamformee and UL MU-MIMO only where both sides
- * support them; DL/UL OFDMA always.  ath12k's mesh-point exception is left
- * out (a station is never one).
- */
-uint32_t
-qwz_mac_recalc_sta_he_txbf(struct qwz_softc *sc, struct ieee80211_node *ni)
-{
-	const uint8_t *our = sc->sc_ic.ic_he_cap_elem.phy_cap_info;
-	const uint8_t *peer = ni->ni_he_cap_elem.phy_cap_info;
-	uint32_t hemode = 0;
-
-	if (HECAP_PHY_SUBFME_GET(our)) {
-		if (HECAP_PHY_SUBFMR_GET(peer))
-			hemode |= FIELD_PREP(HE_MODE_SU_TX_BFEE,
-			    HE_SU_BFEE_ENABLE);
-		if (HECAP_PHY_MUBFMR_GET(peer))
-			hemode |= FIELD_PREP(HE_MODE_MU_TX_BFEE,
-			    HE_MU_BFEE_ENABLE);
+#if 0
+	if (!ath11k_mac_vif_recalc_sta_he_txbf(ar, vif, &he_cap)) {
+		ath11k_warn(ar->ab, "failed to recalc he txbf for vdev %i on bss %pM\n",
+			    arvif->vdev_id, bss_conf->bssid);
+		return;
 	}
 
-	hemode |= FIELD_PREP(HE_MODE_DL_OFDMA, HE_DL_MUOFDMA_ENABLE) |
-	    FIELD_PREP(HE_MODE_UL_OFDMA, HE_UL_MUOFDMA_ENABLE);
+	WARN_ON(arvif->is_up);
+#endif
 
-	if (HECAP_PHY_ULMUMIMO_GET(our))
-		if (HECAP_PHY_ULMUMIMO_GET(peer))
-			hemode |= FIELD_PREP(HE_MODE_UL_MUMIMO,
-			    HE_UL_MUMIMO_ENABLE);
+	arvif->aid = ni->ni_associd;
+	IEEE80211_ADDR_COPY(arvif->bssid, ni->ni_bssid);
+	sc->bss_peer_id = nq->peer_id;
 
-	if (FIELD_GET(HE_MODE_MU_TX_BFEE, hemode))
-		hemode |= FIELD_PREP(HE_MODE_SU_TX_BFEE, HE_SU_BFEE_ENABLE);
-
-	if (FIELD_GET(HE_MODE_MU_TX_BFER, hemode))
-		hemode |= FIELD_PREP(HE_MODE_SU_TX_BFER, HE_SU_BFER_ENABLE);
-
-	return hemode;
+	return 0;
 }
 
 int
@@ -28812,71 +27353,14 @@ qwz_run(struct qwz_softc *sc)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ieee80211_node *ni = ic->ic_bss;
+	struct qwz_node *nq = (struct qwz_node *)ni;
 	struct qwz_vif *arvif = &sc->sc_vif;
 	uint8_t pdev_id = 0; /* TODO: derive pdev ID somehow? */
 	struct peer_assoc_params peer_arg;
 	int ret;
 
-	/*
-	 * macOS: the vdev was started in qwz_auth() on the width negotiated
-	 * from the beacon.  If the association response settled on another
-	 * width the peer is capped to the vdev's (qwz_vdev_width); the vdev
-	 * is not restarted.
-	 */
-	/* macOS (160 MHz): a network without keys has no handshake to wait for: reaching RUN completes the join. */
-	if ((ic->ic_flags & IEEE80211_F_RSNON) == 0)
-		sc->he160_strikes = 0;
-	if (arvif->is_started) {
-		struct wmi_vdev_start_req_arg chk = {};
-
-		qwz_mac_vdev_chan_args(sc, ni, &chk);
-		if (chk.channel.mode != arvif->chan_mode ||
-		    chk.channel.band_center_freq1 != arvif->chan_cfreq1)
-			printf("%s: vdev %d runs %s center %u, association "
-			    "settled on %s center %u; peer capped\n",
-			    sc->sc_dev.dv_xname, arvif->vdev_id,
-			    qwz_wmi_phymode_str(
-			    (enum wmi_phy_mode)arvif->chan_mode),
-			    arvif->chan_cfreq1,
-			    qwz_wmi_phymode_str(chk.channel.mode),
-			    chk.channel.band_center_freq1);
-	}
-
+	/* Update peer again to apply HT and VHT settings. */
 	qwz_peer_assoc_prepare(sc, arvif, ni, &peer_arg, 1);
-
-	/*
-	 * macOS: HE MU mode, before the peer assoc as ath12k_bss_assoc() does
-	 * ("keep this before ath12k_wmi_send_peer_assoc_cmd()").  Only for an
-	 * HE link (NODE_HE, set by the association response): qwz_assoc()'s
-	 * pre-association 0 stays as it is, and without itlwm_he=1 nothing
-	 * is sent here.
-	 */
-	if (ni->ni_flags & IEEE80211_NODE_HE) {
-		uint32_t hemode = qwz_mac_recalc_sta_he_txbf(sc, ni);
-
-		qwz_log("%s: HE assoc: peer %s phymode %s nss %u chw %d "
-		    "he mcs cnt %u rx 0x%04x/0x%04x tx 0x%04x/0x%04x "
-		    "hemode 0x%x max_mpdu %u ops 0x%x twt req %d resp %d; 160 MHz flag %d nss override 0x%x vht caps 0x%08x\n",
-		    sc->sc_dev.dv_xname, ether_sprintf(ni->ni_macaddr),
-		    qwz_wmi_phymode_str((enum wmi_phy_mode)peer_arg.peer_phymode),
-		    peer_arg.peer_nss, ni->ni_chw, peer_arg.peer_he_mcs_count,
-		    peer_arg.peer_he_rx_mcs_set[WMI_HECAP_TXRX_MCS_NSS_IDX_80],
-		    peer_arg.peer_he_rx_mcs_set[WMI_HECAP_TXRX_MCS_NSS_IDX_160],
-		    peer_arg.peer_he_tx_mcs_set[WMI_HECAP_TXRX_MCS_NSS_IDX_80],
-		    peer_arg.peer_he_tx_mcs_set[WMI_HECAP_TXRX_MCS_NSS_IDX_160],
-		    hemode, peer_arg.peer_max_mpdu, peer_arg.peer_he_ops,
-		    peer_arg.twt_requester, peer_arg.twt_responder,
-		    peer_arg.bw_160 ? 1 : 0, peer_arg.peer_bw_rxnss_override, peer_arg.peer_vht_caps);
-
-		ret = qwz_wmi_vdev_set_param_cmd(sc, arvif->vdev_id, pdev_id,
-		    WMI_VDEV_PARAM_SET_HEMU_MODE, hemode);
-		if (ret) {
-			printf("%s: failed to submit vdev param "
-			    "SET_HEMU_MODE 0x%x: %d\n", sc->sc_dev.dv_xname,
-			    hemode, ret);
-			return ret;
-		}
-	}
 
 	peer_arg.is_assoc = 1;
 
@@ -28899,6 +27383,7 @@ qwz_run(struct qwz_softc *sc)
 			return ret;
 		}
 	}
+
 	if (ni->ni_flags & IEEE80211_NODE_HT) {
 		ret = qwz_setup_peer_smps(sc, pdev_id, arvif, ni->ni_macaddr,
 		    ni->ni_htcaps);
@@ -28908,24 +27393,12 @@ qwz_run(struct qwz_softc *sc)
 			return ret;
 		}
 	}
-#if 0
 
-	if (!ath12k_mac_vif_recalc_sta_he_txbf(ar, vif, &he_cap)) {
-		ath12k_warn(ar->ab, "failed to recalc he txbf for vdev %i on bss %pM\n",
-			    arvif->vdev_id, bss_conf->bssid);
-		return;
-	}
-
-	WARN_ON(arvif->is_up);
-#endif
-
-	/*
-	 * ni->ni_associd carries the raw on-wire AID field including the
-	 * top two reserved bits (which are always 11 on the wire). The FW
-	 * wants the 14-bit AID value only.
-	 */
-	arvif->aid = IEEE80211_AID(ni->ni_associd);
-	IEEE80211_ADDR_COPY(arvif->bssid, ni->ni_bssid);
+	nq->phymode = peer_arg.peer_phymode;
+	if (peer_arg.bw_40)
+		nq->chwidth = WMI_PEER_CHWIDTH_40MHZ;
+	else
+		nq->chwidth = WMI_PEER_CHWIDTH_20MHZ;
 
 	ret = qwz_wmi_vdev_up(sc, arvif->vdev_id, pdev_id, arvif->aid,
 	    arvif->bssid, NULL, 0, 0);
@@ -28943,6 +27416,13 @@ qwz_run(struct qwz_softc *sc)
 	DNPRINTF(QWZ_D_MAC, "%s: vdev %d up (associated) bssid %s aid %d\n",
 	    __func__, arvif->vdev_id, ether_sprintf(ni->ni_bssid), arvif->aid);
 
+	ret = qwz_wmi_set_peer_param(sc, ni->ni_macaddr, arvif->vdev_id,
+	    pdev_id, WMI_PEER_AUTHORIZE, 1);
+	if (ret) {
+		printf("%s: unable to authorize BSS peer: %d\n",
+		   sc->sc_dev.dv_xname, ret);
+		return ret;
+	}
 
 	return 0;
 }
@@ -28953,20 +27433,16 @@ qwz_run_stop(struct qwz_softc *sc)
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct qwz_vif *arvif = &sc->sc_vif;
 	uint8_t pdev_id = 0; /* TODO: derive pdev ID somehow? */
-	struct qwz_node *nq = (struct qwz_node *)((void *)ic->ic_bss);
-	/* M0 (C06): the peer on the infra vdev whose address is the BSS node's, not "the first listed peer" */
-	struct ath12k_peer *peer = qwz_peer_find_bss(sc, arvif, ic->ic_bss != NULL ? ic->ic_bss->ni_macaddr : NULL);
+	struct ieee80211_node *ni = ic->ic_bss;
+	struct qwz_node *nq = (void *)ni;
 	int ret;
 
-	if (peer != NULL) {
-		ret = qwz_wmi_set_peer_param(sc, peer->addr, arvif->vdev_id,
-		    pdev_id, WMI_PEER_AUTHORIZE, 0);
-		if (ret) {
-			printf("%s: unable to deauthorize BSS peer: %d\n",
-			   sc->sc_dev.dv_xname, ret);
-			return ret;
-		}
-
+	ret = qwz_wmi_set_peer_param(sc, ni->ni_macaddr, arvif->vdev_id,
+	    pdev_id, WMI_PEER_AUTHORIZE, 0);
+	if (ret) {
+		printf("%s: unable to deauthorize BSS peer: %d\n",
+		   sc->sc_dev.dv_xname, ret);
+		return ret;
 	}
 
 	if (ic->ic_opmode == IEEE80211_M_STA) {
@@ -29013,6 +27489,9 @@ qwz_attach(struct qwz_softc *sc)
 	task_set(&sc->newstate_task, qwz_newstate_task, sc);
 	task_set(&sc->setkey_task, qwz_setkey_task, sc);
 	task_set(&sc->ba_task, qwz_ba_task, sc);
+	task_set(&sc->bgscan_task, qwz_bgscan_task, sc);
+	task_set(&sc->bgscan_done_task, qwz_bgscan_done_task, sc);
+	task_set(&sc->set_cc_task, qwz_set_cc_task, sc);
 	timeout_set_proc(&sc->scan.timeout, qwz_scan_timeout, sc);
 #if NBPFILTER > 0
 	qwz_radiotap_attach(sc);
@@ -29021,40 +27500,26 @@ qwz_attach(struct qwz_softc *sc)
 		sc->pdevs[i].sc = sc;
 
 	TAILQ_INIT(&sc->peers);
-	sc->bss_peer_id = HAL_INVALID_PEERID;
-	qwz_mon_attach(sc);
 
 	error = qwz_init(ifp);
 	if (error)
 		return;
 
-#ifdef __APPLE__
-	/*
-	 * Keep the firmware running, as Linux ath12k does after probe;
-	 * qwz_init() then only rescans when the interface comes up. Powering
-	 * the chip down here and leaving it idle froze the machine as soon as
-	 * the attach released the command gate.
-	 */
-	sc->ops.irq_disable(sc);
-#else
 	/* Turn device off until interface comes up. */
 	qwz_core_deinit(sc);
-#endif
 }
 
 void
 qwz_detach(struct qwz_softc *sc)
 {
+	qwz_free_peers(sc);
+
 	qwz_vif_purge(sc);
 
 	if (sc->fwmem) {
 		qwz_dmamem_free(sc->sc_dmat, sc->fwmem);
 		sc->fwmem = NULL;
 	}
-#ifdef __APPLE__
-	/* K5 (OBSD-5): per-segment firmware memory (no-op while empty) */
-	qwz_fwsegs_release(sc);
-#endif
 
 	if (sc->m3_mem) {
 		qwz_dmamem_free(sc->sc_dmat, sc->m3_mem);
@@ -29124,12 +27589,10 @@ qwz_activate(struct device *self, int act)
 
 	switch (act) {
 	case DVACT_QUIESCE:
-		if (rw_enter_write(&sc->ioctl_rwl) != 0)
-			break;		/* M0 (C02): the lock stayed busy: no stop without it */
-		if (ifp->if_flags & IFF_RUNNING)
+		rw_enter_write(&sc->ioctl_rwl);
+		if (ifp->if_flags & IFF_RUNNING) {
 			qwz_stop(ifp);
-		if (sc->fw_initialized)
-			qwz_core_deinit(sc);
+		}
 		rw_exit(&sc->ioctl_rwl);
 		break;
 	case DVACT_RESUME:
@@ -29139,8 +27602,7 @@ qwz_activate(struct device *self, int act)
 			    sc->sc_dev.dv_xname);
 		break;
 	case DVACT_WAKEUP:
-		if (rw_enter_write(&sc->ioctl_rwl) != 0)
-			break;		/* M0 (C02): the lock stayed busy: no init without it */
+		rw_enter_write(&sc->ioctl_rwl);
 		if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) == IFF_UP) {
 			err = qwz_init(ifp);
 			if (err)
@@ -29153,1794 +27615,3 @@ qwz_activate(struct device *self, int act)
 
 	return 0;
 }
-
-#ifdef __APPLE__
-/*
- * debug.qwz.awdltest=<n>: does the firmware hand the host AWDL frames in any
- * mode it offers? In station mode it passes none: the rx-probe counted zero
- * on channel 149, the access point's channel, with an iPhone's AirDrop sheet
- * open. Each test listens for a while and reports what the probe counted
- * meanwhile: AWDL action frames, frames with the AWDL BSSID, and management
- * frames from other BSSs (whether a promiscuous knob did anything at all,
- * AWDL or not). The association stays up. Nothing transmits except what a
- * vdev that joined a BSS sends by itself (tests 4 and 5) and test 5's frames.
- *
- *	1  passive listens on 149, 44 and 6 with the scan's promiscuous filter
- *	2  WMI_PDEV_PARAM_SET_PROMISC_MODE_CMDID on the home channel
- *	3  a P2P-device vdev listening on 149, plain, then promiscuous
- *	4  a P2P-client vdev "joined" to the AWDL BSSID on the home channel
- *	5  4's vdev transmits a copy of a peer's AWDL synchronization frame,
- *	   10 a second for 30 s, under its own address (a sniffer checks the air)
- *	9  a station-mode baseline, then 1 to 4 in that order
- *
- * Runs under the HAL gate from the sysctl caller's thread; every wait
- * releases the gate. Returns the number of AWDL frames seen.
- */
-struct qwz_awdltest_counts {
-	uint32_t mgmt, action, a3, data_a3, fbcn, fother;
-};
-
-static struct qwz_vif qwz_awdltest_vif;	/* the extra vdev of tests 3 and 4 */
-
-static void
-qwz_awdltest_snap(struct qwz_softc *sc, struct qwz_awdltest_counts *c)
-{
-	c->mgmt = sc->sc_probe_mgmt_seen;
-	c->action = sc->sc_awdl_mgmt_action;
-	c->a3 = sc->sc_awdl_mgmt_bssid;
-	c->data_a3 = sc->sc_awdl_data_bssid;
-	c->fbcn = sc->sc_probe_foreign_bcn;
-	c->fother = sc->sc_probe_foreign_other;
-}
-
-static uint32_t
-qwz_awdltest_report(struct qwz_softc *sc, const char *what,
-    const struct qwz_awdltest_counts *b, uint64_t t0)
-{
-	struct qwz_awdltest_counts a;
-	uint32_t awdl, action, a3;
-
-	qwz_awdltest_snap(sc, &a);
-	/* An AWDL action frame also carries the AWDL BSSID: count it once. */
-	action = a.action - b->action;
-	a3 = a.a3 - b->a3;
-	awdl = (action > a3 ? action : a3) + (a.data_a3 - b->data_a3);
-	qwz_log("qwz: awdltest: %s: %llu ms: AWDL action %u, AWDL-BSSID mgmt "
-	    "%u, AWDL-BSSID data %u | mgmt %u, other-BSS beacons %u, other-BSS "
-	    "other mgmt %u => %s\n", what,
-	    (getnsecuptime() - t0) / 1000000ULL, a.action - b->action,
-	    a.a3 - b->a3, a.data_a3 - b->data_a3, a.mgmt - b->mgmt,
-	    a.fbcn - b->fbcn, a.fother - b->fother,
-	    awdl ? "AWDL FRAMES RECEIVED" : "no AWDL frames");
-	qwz_log_publish();
-	return awdl;
-}
-
-static void
-qwz_awdltest_wait(struct qwz_softc *sc, uint32_t ms)
-{
-	uint64_t end = getnsecuptime() + (uint64_t)ms * 1000000ULL;
-
-	/* M0 (C01, C22): a delay, not a firmware wait (tsleep_delay_nsec), and it ends at once when the firmware is DEAD or crashed */
-	while (getnsecuptime() < end && sc->fw_initialized && !QWZ_CRASHED(sc))
-		tsleep_delay_nsec(&sc->sc_awdltest_active, 0, "qwzawdl",
-		    MSEC_TO_NSEC(200));
-}
-
-/* A remain-on-channel: a passive one-channel scan, as ath12k does it. */
-static int
-qwz_awdltest_listen(struct qwz_softc *sc, uint32_t vdev_id, uint32_t freq,
-    uint32_t ms, int promisc)
-{
-	struct scan_req_params *arg;
-	uint64_t end;
-	int ret, i;
-
-	for (i = 0; i < 50 && sc->scan.state != ATH12K_SCAN_IDLE; i++)
-		tsleep_delay_nsec(&sc->scan.state, 0, "qwzawsc", MSEC_TO_NSEC(100));	/* M0 (C01): a delay */
-	if (sc->scan.state != ATH12K_SCAN_IDLE) {
-		qwz_log("qwz: awdltest: a scan is still running (state %d): "
-		    "listen on %u MHz skipped\n", sc->scan.state, freq);
-		return EBUSY;
-	}
-	arg = (struct scan_req_params *)malloc(sizeof(*arg), M_DEVBUF,
-	    M_ZERO | M_NOWAIT);
-	if (arg == NULL)
-		return ENOMEM;
-	arg->chan_list = (uint32_t *)malloc(sizeof(uint32_t), M_DEVBUF,
-	    M_ZERO | M_NOWAIT);
-	if (arg->chan_list == NULL) {
-		free(arg, M_DEVBUF, sizeof(*arg));
-		return ENOMEM;
-	}
-	qwz_wmi_start_scan_init(sc, arg);
-	arg->vdev_id = vdev_id;
-	arg->scan_id = ATH12K_SCAN_ID;
-	arg->num_chan = 1;
-	arg->chan_list[0] = freq;
-	arg->dwell_time_active = ms;
-	arg->dwell_time_passive = ms;
-	arg->max_scan_time = ms + 500;
-	arg->burst_duration = ms;
-	/* The bitfields, not WMI flag values: scan_flags bit 8 is offchan_mgmt_tx. */
-	arg->scan_f_passive = 1;
-	arg->scan_f_promisc_mode = promisc ? 1 : 0;
-
-	sc->scan.started = 0;
-	sc->scan.completed = 0;
-	sc->scan.state = ATH12K_SCAN_STARTING;
-	sc->scan.is_roc = 1;	/* the finish must not call ieee80211_end_scan() */
-	sc->scan.roc_freq = freq;
-	sc->scan.vdev_id = vdev_id;
-	ret = qwz_start_scan(sc, arg);
-	if (ret) {
-		qwz_log("qwz: awdltest: listen on %u MHz (vdev %u%s) did not "
-		    "start: %d\n", freq, vdev_id, promisc ? ", promiscuous" : "",
-		    ret);
-		sc->scan.state = ATH12K_SCAN_IDLE;
-	} else {
-		end = getnsecuptime() + (uint64_t)(ms + 2000) * 1000000ULL;
-		/* M0 (C01, C22): a delay, and it ends at once when the firmware is DEAD or crashed (no fw_initialized term, as before) */
-		while (sc->scan.state != ATH12K_SCAN_IDLE &&
-		    getnsecuptime() < end && !QWZ_CRASHED(sc))
-			tsleep_delay_nsec(&sc->scan.state, 0, "qwzawroc",
-			    MSEC_TO_NSEC(250));
-		if (sc->scan.state != ATH12K_SCAN_IDLE) {
-			qwz_log("qwz: awdltest: listen on %u MHz did not end by "
-			    "itself: stopping it\n", freq);
-			qwz_scan_stop(sc);
-		}
-	}
-	sc->scan.is_roc = 0;
-	free(arg->chan_list, M_DEVBUF, sizeof(uint32_t));
-	free(arg, M_DEVBUF, sizeof(*arg));
-	return ret;
-}
-
-static int
-qwz_awdltest_vdev_create(struct qwz_softc *sc, uint32_t subtype)
-{
-	struct qwz_vif *tv = &qwz_awdltest_vif;
-	struct vdev_create_params p = { 0 };
-	uint8_t mac[IEEE80211_ADDR_LEN];
-	int ret, bit;
-
-	/* awdl-m0-m1: the capture cell parks the radio on its own vdev with the AWDL BSSID; the two designs exclude each other (qwz_mon_start refuses the other way round, through qwz_awdl_vdev_busy) */
-	if (sc->mon_active) {
-		qwz_log("qwz: awdltest: vdev refused: a capture cell holds the radio (debug.qwz.mon=0 first)\n");
-		return EBUSY;
-	}
-	if (sc->num_created_vdevs > TARGET_NUM_VDEVS - 2 ||
-	    sc->free_vdev_map == 0) {
-		qwz_log("qwz: awdltest: no free vdev (created %d, free map "
-		    "0x%x)\n", sc->num_created_vdevs, sc->free_vdev_map);
-		return EBUSY;
-	}
-	bit = ffs(sc->free_vdev_map) - 1;
-	memset(tv, 0, sizeof(*tv));
-	tv->bank_id = -1;
-	tv->vdev_id = bit;
-	tv->vdev_type = WMI_VDEV_TYPE_STA;
-	tv->vdev_subtype = (enum wmi_vdev_subtype)subtype;
-	ret = qwz_mac_setup_vdev_create_params(sc, tv, &sc->pdevs[0], &p);
-	if (ret)
-		return ret;
-	/* A locally administered address next to ours. */
-	IEEE80211_ADDR_COPY(mac, sc->sc_ic.ic_myaddr);
-	mac[0] |= 0x02;
-	mac[5] ^= 0x5a;
-	/*
-	 * M2a WP2 (debug.qwz.awdlpeers bit 4): the listen vdev answers to awdl0's address, which AirportItlwm::awdlCreate recorded (ItlQwz::setAwdlAddress)
-	 * when it made awdl0. The derivation above uses the CURRENT en1 address, which macOS changes with the private-address reconfigure at a join;
-	 * the engine's frames carry awdl0's address as the sender, peers address their data to it, and the radio acknowledges only a vdev's own address.
-	 * With the bit off this only logs a difference.
-	 */
-	if (subtype == (uint32_t)WMI_VDEV_SUBTYPE_P2P_CLIENT) {
-		static unsigned int noted;
-		int valid = __atomic_load_n(&sc->sc_awdl_addr_valid, __ATOMIC_ACQUIRE);
-		int same = valid && IEEE80211_ADDR_EQ(mac, sc->sc_awdl_addr);
-
-		if (valid && (qwz_awdlpeers & QWZ_AWDLP_MAC) != 0) {
-			if (qwz_log_ratelimit(&noted, 16, 16))
-				qwz_log("qwz: awdl: listen vdev address " QWZ_MACFMT " taken from awdl0 (en1-derived " QWZ_MACFMT "%s)\n",
-				    QWZ_MACARG(sc->sc_awdl_addr), QWZ_MACARG(mac),
-				    same ? ", the same" : ", DIFFERENT: the en1 address changed since awdl0 was made");
-			IEEE80211_ADDR_COPY(mac, sc->sc_awdl_addr);
-		} else if (valid && !same) {
-			if (qwz_log_ratelimit(&noted, 16, 16))
-				qwz_log("qwz: awdl: WARNING: the listen vdev takes " QWZ_MACFMT " but awdl0 is " QWZ_MACFMT " (debug.qwz.awdlpeers=4 uses awdl0's)\n",
-				    QWZ_MACARG(mac), QWZ_MACARG(sc->sc_awdl_addr));
-		} else if (!valid && (qwz_awdlpeers & QWZ_AWDLP_MAC) != 0) {
-			if (qwz_log_ratelimit(&noted, 16, 16))
-				qwz_log("qwz: awdl: no awdl0 address recorded (debug.qwz.awdl=1 first): the listen vdev takes the en1-derived " QWZ_MACFMT "\n",
-				    QWZ_MACARG(mac));
-		}
-	}
-	ret = qwz_wmi_vdev_create(sc, mac, &p);
-	if (ret) {
-		qwz_log("qwz: awdltest: vdev %d (subtype %u) create failed: "
-		    "%d\n", bit, subtype, ret);
-		return ret;
-	}
-	IEEE80211_ADDR_COPY(tv->vdev_addr, mac);
-	sc->num_created_vdevs++;
-	sc->allocated_vdev_map |= 1U << bit;
-	sc->free_vdev_map &= ~(1U << bit);
-	sc->sc_awdltest_vdev_id = bit;
-	sc->sc_awdltest_vdev_on = 1;
-	/* Its data TX path (qwz_dp_tx): the TCL metadata and bank, as qwz_mac_op_add_interface. */
-	tv->hal_addr_search_flags = HAL_TX_ADDRX_EN;
-	tv->search_type = HAL_TX_ADDR_SEARCH_DEFAULT;
-	qwz_dp_vdev_tx_attach(sc, &sc->pdevs[0], tv);
-	qwz_log("qwz: awdltest: vdev %d (subtype %u) created, address "
-	    QWZ_MACFMT "\n", bit, subtype, QWZ_MACARG(mac));
-	return 0;
-}
-
-static void
-qwz_awdltest_vdev_delete(struct qwz_softc *sc)
-{
-	int ret;
-
-	if (!sc->sc_awdltest_vdev_on)
-		return;
-	ret = qwz_mac_vdev_delete_wait(sc, &qwz_awdltest_vif);
-	qwz_log("qwz: awdltest: vdev %u delete: %d\n", sc->sc_awdltest_vdev_id,
-	    ret);
-	sc->sc_awdltest_vdev_on = 0;
-}
-
-/*
- * Tests 4 and 5: a P2P-client vdev "joined" to the AWDL BSSID on the AP's
- * channel. The firmware then passes AWDL action frames up as frames of its
- * BSS (test 4: 176 and 149 in 15 s on channel 149, none in any other mode).
- * Brought up as for an AP: vdev start, peer, vdev up (qwz_newstate_auth).
- * The peer is created by WMI alone, outside sc->peers: its map and delete
- * events find no peer there and are ignored, so the AP's peer is untouched.
- */
-static int qwz_awdltest_started, qwz_awdltest_peer, qwz_awdltest_up;
-
-/* qwz_core_deinit: the firmware's vdevs and peers are gone, so nothing is left to leave. */
-static void
-qwz_awdltest_forget(struct qwz_softc *sc)
-{
-	if (sc->sc_awdl_listening)
-		qwz_log("qwz: awdltest: firmware down: AWDL listen dropped (debug.qwz.awdltest=6 to rejoin)\n");
-	qwz_awdltest_started = qwz_awdltest_peer = qwz_awdltest_up = 0;
-	sc->sc_awdltest_vdev_on = 0;
-	sc->sc_awdl_listening = 0;
-	qwz_awdl_peers_clear(sc, 0);
-	/*
-	 * M0 (C21): qwz_core_deinit calls this LAST, after qwz_dp_free released
-	 * every TX slot's node reference (that order must not change), so no slot
-	 * can still hold a quarantined node: free them all.
-	 */
-	qwz_awdl_zombies_reap(sc, 1);
-}
-
-/*
- * awdl-m0-m1 (qwz_mon_start, qwz_mon.c): is any part of lane M0.1's listen vdev there (created by awdltest=3, started, with peers, or
- * listening)? The capture cell must not park the radio then. qwz_awdltest_started is static here, hence this accessor.
- */
-int
-qwz_awdl_vdev_busy(struct qwz_softc *sc)
-{
-	return sc->sc_awdl_listening || sc->sc_awdltest_vdev_on || sc->sc_awdl_npeers != 0 || qwz_awdltest_started != 0;
-}
-
-static void
-qwz_awdltest_leave(struct qwz_softc *sc)
-{
-	struct qwz_vif *tv = &qwz_awdltest_vif;
-	uint8_t pdev_id = sc->pdevs[0].pdev_id;
-
-	if (qwz_awdltest_up && sc->fw_initialized)
-		qwz_log("qwz: awdltest: vdev down: %d\n",
-		    qwz_wmi_vdev_down(sc, tv->vdev_id, pdev_id));
-	qwz_awdltest_up = 0;
-	if (qwz_awdltest_peer && sc->fw_initialized) {
-		qwz_awdltest_wait(sc, 200);
-		qwz_log("qwz: awdltest: peer delete: %d\n",
-		    qwz_wmi_send_peer_delete_cmd(sc, qwz_awdl_bssid, tv->vdev_id,
-		    pdev_id));
-		qwz_awdltest_wait(sc, 1000);
-	}
-	qwz_awdltest_peer = 0;
-	qwz_awdl_peers_clear(sc, 1);
-	if (qwz_awdltest_started && sc->fw_initialized)
-		qwz_log("qwz: awdltest: vdev stop: %d\n",
-		    qwz_mac_vdev_stop(sc, tv, pdev_id));
-	qwz_awdltest_started = 0;
-	if (sc->fw_initialized)
-		qwz_awdltest_vdev_delete(sc);
-}
-
-static int
-qwz_awdltest_join(struct qwz_softc *sc, int test)
-{
-	struct ieee80211com *ic = &sc->sc_ic;
-	struct qwz_vif *tv = &qwz_awdltest_vif;
-	struct peer_create_params pp;
-	uint8_t pdev_id = sc->pdevs[0].pdev_id;
-	int ret;
-
-	if (ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL) {
-		qwz_log("qwz: awdltest: %d needs an association (the vdev starts "
-		    "on the AP's channel): skipped\n", test);
-		return ENOTCONN;
-	}
-	ret = qwz_awdltest_vdev_create(sc, WMI_VDEV_SUBTYPE_P2P_CLIENT);
-	if (ret)
-		return ret;
-	ret = qwz_wmi_pdev_set_ps_mode(sc, tv->vdev_id, pdev_id,
-	    WMI_STA_PS_MODE_DISABLED);
-	if (ret == 0)
-		ret = qwz_mac_vdev_start(sc, tv, pdev_id);
-	qwz_log("qwz: awdltest: %d: vdev start on the AP's channel: %d\n", test,
-	    ret);
-	if (ret)
-		goto fail;
-	qwz_awdltest_started = 1;
-	memset(&pp, 0, sizeof(pp));
-	pp.peer_addr = (uint8_t *)qwz_awdl_bssid;
-	pp.peer_type = WMI_PEER_TYPE_DEFAULT;
-	pp.vdev_id = tv->vdev_id;
-	ret = qwz_wmi_send_peer_create_cmd(sc, pdev_id, &pp);
-	qwz_log("qwz: awdltest: %d: peer " QWZ_MACFMT " create: %d\n", test,
-	    QWZ_MACARG(qwz_awdl_bssid), ret);
-	if (ret)
-		goto fail;
-	qwz_awdltest_peer = 1;
-	qwz_awdltest_wait(sc, 500);
-	if (!sc->fw_initialized) {
-		ret = ENXIO;
-		goto fail;
-	}
-	ret = qwz_wmi_vdev_up(sc, tv->vdev_id, pdev_id, 1, qwz_awdl_bssid,
-	    NULL, 0, 0);
-	qwz_log("qwz: awdltest: %d: vdev up, BSSID AWDL: %d\n", test, ret);
-	if (ret)
-		goto fail;
-	qwz_awdltest_up = 1;
-	if (qwz_awdltx_eff >= 2) {		/* WP4 (M2a): the lane's parameters on the listen vdev, after VDEV_UP; a failure is only logged */
-		(void)qwz_awdl_vdev_params(sc, "join");
-		if (!sc->fw_initialized) {	/* a command waited for a credit with the gate released and a teardown ran meanwhile: the listen vdev went with the firmware */
-			ret = ENXIO;
-			goto fail;
-		}
-	}
-	/* Multicast goes out through this peer: authorized like any other. */
-	ret = qwz_wmi_set_peer_param(sc, (uint8_t *)qwz_awdl_bssid, tv->vdev_id,
-	    pdev_id, WMI_PEER_AUTHORIZE, 1);
-	qwz_log("qwz: awdltest: %d: BSSID peer authorize: %d\n", test, ret);
-	if (qwz_awdl_lane_pool())		/* WP4 (M2a): the pool's DMA maps now, in a context that may allocate */
-		(void)qwz_awdl_pool_ensure(sc);
-	return 0;
-fail:
-	qwz_awdltest_leave(sc);
-	return ret;
-}
-
-static int qwz_awdltest_tx(struct qwz_softc *, const uint8_t *, size_t);
-
-/*
- * awdl0 (AirportWCN7850): one AWDL action frame from the AWDL engine, from
- * the listen vdev (debug.qwz.awdltest=6), as test 5 sends. Under the HAL gate.
- */
-int
-qwz_awdl_tx(struct qwz_softc *sc, const uint8_t *frame, size_t len)
-{
-	/* M0 (C22): nothing goes out once a teardown has quiesced AWDL or the firmware is DEAD */
-	if (!sc->fw_initialized || !sc->sc_awdl_listening || sc->sc_awdl_quiesce || QWZ_CRASHED(sc))
-		return ENOTCONN;
-	if (len < 24 || len > MCLBYTES)
-		return EINVAL;
-	if (qwz_awdl_lane_pool())			/* WP4 (M2a): the own slot pool carries lane M */
-		return qwz_awdl_pool_tx(sc, frame, len, 0);
-	return qwz_awdltest_tx(sc, frame, len);
-}
-
-/*
- * awdl0's data path. Each peer the AWDL engine caches gets a firmware peer
- * on the listen vdev (so its data frames are acknowledged and delivered)
- * and a node of its own, outside net80211's table, for qwz_dp_tx: the TX
- * completion releases it, so it keeps one reference of ours for good.
- */
-static struct ieee80211_node *
-qwz_awdl_node(struct qwz_softc *sc, const uint8_t *addr)
-{
-	struct ieee80211com *ic = &sc->sc_ic;
-	struct ieee80211_node *ni = qwz_node_alloc(ic);
-
-	if (ni == NULL)
-		return NULL;
-	IEEE80211_ADDR_COPY(ni->ni_macaddr, addr);
-	ni->ni_refcnt = 1;
-	ni->ni_chan = ic->ic_bss != NULL ? ic->ic_bss->ni_chan : ic->ic_ibss_chan;
-	return ni;
-}
-
-/*
- * M0 (R1-04, C22): qwz_awdl_peer_add keeps `peer`, a pointer into sc->peers, across steps that
- * sleep with the gate released (the WMI credit wait, the 3 s peer-map wait, the REO and peer-param
- * commands), and nothing waits for this thread: a teardown can run in between. Call this after EVERY
- * such step and before the next read of `peer`. Returns 0 to go on, else the errno to return, with
- * `ni` (and `peer`, when it is still ours to free) already released: the caller returns at once.
- *
- * qwz_core_deinit frees every entry of sc->peers (qwz_free_peers) and clears fw_initialized in ONE
- * gate hold (qwz_dp_free and the qmi stub in between never sleep), and a restart bumps sc_fw_epoch
- * (qwz_clear_dead, start of every full init) before it sets fw_initialized again. So a thread that
- * holds the gate and sees fw_initialized == 0 or another epoch knows `peer` is FREED and must not
- * touch it or sc->peers (the pointer scan below, which never dereferences `peer`, is a second
- * guard for the day that ordering changes). Otherwise `peer` is still linked: when a teardown or
- * DEAD has begun but qwz_free_peers has not run (it may never: an interface-only stop, a given-up
- * engine), unlink and free it here as the timeout path does, so nothing is left in sc->peers.
- */
-static int
-qwz_awdl_peer_resume(struct qwz_softc *sc, uint32_t epoch, struct ath12k_peer *peer,
-    struct ieee80211_node *ni)
-{
-	struct ath12k_peer *p;
-	int gone = !sc->fw_initialized || sc->sc_fw_epoch != epoch;
-
-	if (!gone) {
-		gone = 1;
-		TAILQ_FOREACH(p, &sc->peers, entry) {
-			if (p == peer) {
-				gone = 0;
-				break;
-			}
-		}
-	}
-	if (!gone && sc->sc_awdl_listening && !sc->sc_awdl_quiesce && !QWZ_CRASHED(sc))
-		return 0;
-	if (!gone) {
-		TAILQ_REMOVE(&sc->peers, peer, entry);
-		sc->num_peers--;
-		free(peer, M_DEVBUF, sizeof(*peer));
-	}
-	free(ni, M_DEVBUF, sizeof(struct qwz_node));
-	return ENOTCONN;
-}
-
-int
-qwz_awdl_peer_add(struct qwz_softc *sc, const uint8_t *addr)
-{
-	struct qwz_vif *tv = &qwz_awdltest_vif;
-	struct peer_create_params pp;
-	struct ath12k_peer *peer;
-	struct ieee80211_node *ni;
-	uint8_t pdev_id = sc->pdevs[0].pdev_id;
-	uint32_t epoch = sc->sc_fw_epoch;
-	int i, ret, stop;
-
-	/* M0 (C22): as qwz_awdl_tx */
-	if (!sc->fw_initialized || !sc->sc_awdl_listening || sc->sc_awdl_quiesce || QWZ_CRASHED(sc))
-		return ENOTCONN;
-	for (i = 0; i < sc->sc_awdl_npeers; i++)
-		if (IEEE80211_ADDR_EQ(sc->sc_awdl_peers[i].addr, addr))
-			return 0;
-	if (sc->sc_awdl_npeers >= QWZ_AWDL_PEERS)
-		return ENOSPC;
-	if (qwz_peer_find_by_addr(sc, addr) != NULL)
-		return EEXIST;	/* the AP, or a peer the firmware still owns */
-	ni = qwz_awdl_node(sc, addr);
-	if (ni == NULL)
-		return ENOMEM;
-	peer = malloc(sizeof(*peer), M_DEVBUF, M_ZERO | M_NOWAIT);
-	if (peer == NULL) {
-		free(ni, M_DEVBUF, sizeof(struct qwz_node));
-		return ENOMEM;
-	}
-	peer->peer_id = HAL_INVALID_PEERID;
-	peer->sec_type = HAL_ENCRYPT_TYPE_OPEN;
-	peer->sec_type_grp = HAL_ENCRYPT_TYPE_OPEN;
-	peer->vdev_id = tv->vdev_id;
-	peer->pdev_id = pdev_id;
-	IEEE80211_ADDR_COPY(peer->addr, addr);
-	TAILQ_INSERT_TAIL(&sc->peers, peer, entry);
-	sc->num_peers++;
-	sc->peer_mapped = 0;
-	/*
-	 * A TDLS peer: a station vdev takes one default peer, its BSS (a second
-	 * one is never mapped), and direct peers as TDLS ones; the firmware is
-	 * configured for 8 of them (num_tdls_conn_table_entries).
-	 */
-	pp.peer_addr = (uint8_t *)addr;
-	pp.peer_type = WMI_PEER_TYPE_TDLS;
-	pp.vdev_id = tv->vdev_id;
-	ret = qwz_wmi_send_peer_create_cmd(sc, pdev_id, &pp);
-	if ((stop = qwz_awdl_peer_resume(sc, epoch, peer, ni)) != 0)
-		return stop;
-	while (ret == 0 && peer->peer_id == HAL_INVALID_PEERID) {
-		ret = tsleep_nsec(&sc->peer_mapped, 0, "qwzawdlp", SEC_TO_NSEC(3));
-		if ((stop = qwz_awdl_peer_resume(sc, epoch, peer, ni)) != 0)
-			return stop;
-	}
-	if (ret) {
-		TAILQ_REMOVE(&sc->peers, peer, entry);
-		sc->num_peers--;
-		free(peer, M_DEVBUF, sizeof(*peer));
-		free(ni, M_DEVBUF, sizeof(struct qwz_node));
-		qwz_log("qwz: awdl: peer " QWZ_MACFMT " create failed: %d\n",
-		    QWZ_MACARG(addr), ret);
-		return ret;
-	}
-	((struct qwz_node *)ni)->peer_id = peer->peer_id;
-	ret = qwz_dp_peer_setup(sc, tv->vdev_id, pdev_id, ni);
-	if ((stop = qwz_awdl_peer_resume(sc, epoch, peer, ni)) != 0)
-		return stop;
-	/* Open link, but the firmware still gates data on the authorization. */
-	i = qwz_wmi_set_peer_param(sc, (uint8_t *)addr, tv->vdev_id, pdev_id,
-	    WMI_PEER_AUTHORIZE, 1);
-	if ((stop = qwz_awdl_peer_resume(sc, epoch, peer, ni)) != 0)
-		return stop;
-	qwz_log("qwz: awdl: peer " QWZ_MACFMT " created on vdev %d, id %d, "
-	    "rx setup %d, authorize %d\n", QWZ_MACARG(addr), tv->vdev_id,
-	    ((struct qwz_node *)ni)->peer_id, ret, i);
-	IEEE80211_ADDR_COPY(sc->sc_awdl_peers[sc->sc_awdl_npeers].addr, addr);
-	sc->sc_awdl_peers[sc->sc_awdl_npeers].ni = ni;
-	sc->sc_awdl_npeers++;
-	return 0;
-}
-
-/*
- * M0 (C21): an AWDL node (or the multicast one) is freed only when no TX slot
- * holds a reference to it. qwz_awdl_node starts ni_refcnt at 1, our own base
- * reference, which is never released; every queued frame adds one
- * (ieee80211_ref_node in qwz_awdl_data_tx) that its TX completion drops. A
- * node above 1 is QUARANTINED in sc_awdl_zombie[] instead of freed: the late
- * completion then only decrements it to 1 and never reaches zero, so no
- * ni_unref_cb runs (that callback is a use-after-free: ieee80211_release_node
- * writes the node AFTER it, ieee80211_node.c:2136-2143). Zombies are freed when
- * their count is back to 1 (every qwz_awdl_peers_clear) and unconditionally in
- * qwz_awdltest_forget. A full quarantine leaks the node (logged) rather than
- * freeing it under a live reference.
- */
-static void
-qwz_awdl_node_retire(struct qwz_softc *sc, struct ieee80211_node *ni)
-{
-	int i;
-
-	if (ni == NULL)
-		return;
-	if (ni->ni_refcnt <= 1) {		/* only our own reference: no TX slot holds it */
-		free(ni, M_DEVBUF, sizeof(struct qwz_node));
-		return;
-	}
-	for (i = 0; i < (int)nitems(sc->sc_awdl_zombie); i++) {
-		if (sc->sc_awdl_zombie[i] == NULL) {
-			sc->sc_awdl_zombie[i] = ni;
-			sc->sc_awdl_nzombie++;
-			qwz_log("qwz: awdl: node " QWZ_MACFMT " still referenced by %u TX slot(s): quarantined (%d)\n",
-			    QWZ_MACARG(ni->ni_macaddr), ni->ni_refcnt - 1, sc->sc_awdl_nzombie);
-			return;
-		}
-	}
-	qwz_log("qwz: awdl: quarantine full: node leaked\n");
-}
-
-static void
-qwz_awdl_zombies_reap(struct qwz_softc *sc, int all)
-{
-	int i;
-
-	for (i = 0; i < (int)nitems(sc->sc_awdl_zombie); i++) {
-		struct ieee80211_node *ni = sc->sc_awdl_zombie[i];
-
-		if (ni != NULL && (all || ni->ni_refcnt <= 1)) {
-			free(ni, M_DEVBUF, sizeof(struct qwz_node));
-			sc->sc_awdl_zombie[i] = NULL;
-			sc->sc_awdl_nzombie--;
-		}
-	}
-}
-
-/* fw: the firmware is up, delete its peers too (the vdev is about to stop). */
-static void
-qwz_awdl_peers_clear(struct qwz_softc *sc, int fw)
-{
-	struct qwz_vif *tv = &qwz_awdltest_vif;
-	struct ath12k_peer *peer;
-	uint8_t pdev_id = sc->pdevs[0].pdev_id;
-	int i;
-
-	qwz_awdl_zombies_reap(sc, 0);		/* M0 (C21): earlier quarantined nodes whose slots have completed since */
-	for (i = 0; i < sc->sc_awdl_npeers; i++) {
-		if (fw && sc->fw_initialized)
-			qwz_wmi_send_peer_delete_cmd(sc, sc->sc_awdl_peers[i].addr,
-			    tv->vdev_id, pdev_id);
-		peer = qwz_peer_find_by_addr(sc, sc->sc_awdl_peers[i].addr);
-		if (peer != NULL) {
-			TAILQ_REMOVE(&sc->peers, peer, entry);
-			sc->num_peers--;
-			free(peer, M_DEVBUF, sizeof(*peer));
-		}
-		qwz_awdl_node_retire(sc, sc->sc_awdl_peers[i].ni);	/* M0 (C21): was free() */
-		sc->sc_awdl_peers[i].ni = NULL;
-	}
-	if (sc->sc_awdl_npeers && fw && sc->fw_initialized)
-		qwz_awdltest_wait(sc, 500);	/* the deletes */
-	sc->sc_awdl_npeers = 0;
-	if (sc->sc_awdl_mcast_ni != NULL) {
-		qwz_awdl_node_retire(sc, sc->sc_awdl_mcast_ni);		/* M0 (C21): was free() */
-		sc->sc_awdl_mcast_ni = NULL;
-	}
-}
-
-/* awdl0's own address: frames to it are awdl0's, never the station's. */
-static int
-qwz_awdl_is_our_addr(struct qwz_softc *sc, const uint8_t *addr)
-{
-	return sc->sc_awdl_listening &&
-	    IEEE80211_ADDR_EQ(addr, qwz_awdltest_vif.vdev_addr);
-}
-
-/* K5 (L1-C7): qwz_mon.c's claim test needs awdl0's address; qwz_awdl_is_our_addr is static here (C++ linkage, declared in qwz_mon.c) */
-int
-qwz_mon_awdl_addr_ours(struct qwz_softc *sc, const uint8_t *addr)
-{
-	return qwz_awdl_is_our_addr(sc, addr);
-}
-
-static int
-qwz_awdl_is_peer(struct qwz_softc *sc, const uint8_t *addr)
-{
-	int i;
-
-	for (i = 0; i < sc->sc_awdl_npeers; i++)
-		if (IEEE80211_ADDR_EQ(sc->sc_awdl_peers[i].addr, addr))
-			return 1;
-	return 0;
-}
-
-/* A dropped RX frame that looks like AWDL: the first few, with the error. */
-static void
-qwz_awdl_rx_err_note(struct qwz_softc *sc, struct qwz_rx_msdu *msdu)
-{
-	static unsigned noted;
-	struct rx_mpdu_start_qcn9274 *mpdu;
-
-	if (!sc->sc_awdl_listening || noted >= 8 || msdu->rx_desc == NULL ||
-	    !sc->hal_rx_ops->rx_desc_get_mpdu_fc_valid(msdu->rx_desc))
-		return;
-	mpdu = &msdu->rx_desc->u.wcn7850.mpdu_start;
-	if (!IEEE80211_ADDR_EQ(mpdu->addr3, qwz_awdl_bssid) &&
-	    !qwz_awdl_is_our_addr(sc, mpdu->addr1) &&
-	    !qwz_awdl_is_peer(sc, mpdu->addr2))
-		return;
-	noted++;
-	qwz_log("qwz: awdl: rx dropped #%u: src %u code %u peer %u a1 "
-	    QWZ_MACFMT " a2 " QWZ_MACFMT " a3 " QWZ_MACFMT "\n", noted,
-	    msdu->err_rel_src, msdu->err_code, msdu->peer_id,
-	    QWZ_MACARG(mpdu->addr1), QWZ_MACARG(mpdu->addr2),
-	    QWZ_MACARG(mpdu->addr3));
-}
-
-/* TX completions of awdl0's frames: whether the air took them. */
-static void
-qwz_awdl_tx_done_note(struct qwz_softc *sc, struct qwz_tx_data *tx_data,
-    struct hal_tx_status *ts)
-{
-	static unsigned done, acked;
-	int i, ours = tx_data->ni == sc->sc_awdl_mcast_ni;
-
-	for (i = 0; !ours && i < sc->sc_awdl_npeers; i++)
-		ours = tx_data->ni == sc->sc_awdl_peers[i].ni;
-	if (!ours)
-		return;
-	done++;
-	if (ts->status == HAL_WBM_TQM_REL_REASON_FRAME_ACKED)
-		acked++;
-	if (done <= 6 || (done & 31) == 0)
-		qwz_log("qwz: awdl: tx done #%u: status %u (acked %u of %u), "
-		    "ack rssi %d\n", done, ts->status, acked, done,
-		    (int8_t)ts->ack_rssi);
-}
-
-/* One AWDL data frame (whole 802.11 frame) from the listen vdev; multicast through the vdev's BSS peer. */
-int
-qwz_awdl_data_tx(struct qwz_softc *sc, const uint8_t *frame, size_t len)
-{
-	struct ieee80211com *ic = &sc->sc_ic;
-	struct ieee80211_node *ni = NULL;
-	struct mbuf *m;
-	int i, ret;
-
-	/* M0 (C22): as qwz_awdl_tx */
-	if (!sc->fw_initialized || !sc->sc_awdl_listening || sc->sc_awdl_quiesce || QWZ_CRASHED(sc))
-		return ENOTCONN;
-	if (len < 26 || len > MCLBYTES)
-		return EINVAL;
-	/*
-	 * M0 (C24): the probe ladder (debug.qwz.awdlprobe, read per frame; 1 to
-	 * 3 sit behind the recovery interlock of the sysctl handler).
-	 */
-	if (qwz_awdlprobe == 0) {			/* the control: awdl0's data frames are counted and dropped */
-		sc->sc_stat[QWZ_STAT_AWDL_DROP]++;
-		return ECANCELED;
-	}
-	if (qwz_awdlprobe == 1) {			/* the proven management path: a status-bearing completion, no TCL */
-		int slot, mret;
-
-		if (qwz_awdl_lane_pool())		/* WP4 (M2a): the own slot pool carries lane M */
-			return qwz_awdl_pool_tx(sc, frame, len, 0);
-		mret = qwz_awdltest_tx(sc, frame, len);
-
-		if (mret == 0) {
-			slot = (sc->sc_vif.txmgmt.cur + (int)nitems(sc->sc_vif.txmgmt.data) - 1) % (int)nitems(sc->sc_vif.txmgmt.data);
-			slot = (sc->sc_vif.txmgmt.cur + QWZ_BSS_TXMGMT_SLOTS - 1) % QWZ_BSS_TXMGMT_SLOTS;	/* awdl-m0-m1: the BSS ring is 8 slots whatever nitems() says: the slot qwz_awdltest_tx just used, and sc_awdl_pmask has 8 bits */
-			sc->sc_awdl_pmask |= 1U << slot;
-		}
-		return mret;
-	}
-	/* probes 2 and 3 fall through to the TCL path: the cap below applies */
-	if (IEEE80211_IS_MULTICAST(frame + 4)) {
-		if (sc->sc_awdl_mcast_ni == NULL)
-			sc->sc_awdl_mcast_ni = qwz_awdl_node(sc, qwz_awdl_bssid);
-		ni = sc->sc_awdl_mcast_ni;
-	} else {
-		for (i = 0; i < sc->sc_awdl_npeers; i++)
-			if (IEEE80211_ADDR_EQ(sc->sc_awdl_peers[i].addr, frame + 4))
-				ni = sc->sc_awdl_peers[i].ni;
-	}
-	if (ni == NULL)
-		return ENOENT;
-	/*
-	 * M0 (C20): at most QWZ_AWDL_INFLIGHT_MAX AWDL slots outstanding. The
-	 * test sits BEFORE the mbuf is allocated: the cap fires exactly when AWDL
-	 * TX is stuck, i.e. at frame rate, and nothing here would free the mbuf.
-	 */
-	if (sc->sc_awdl_inflight >= QWZ_AWDL_INFLIGHT_MAX) {
-		sc->sc_stat[QWZ_STAT_AWDL_CAP]++;
-		return ENOBUFS;
-	}
-	m = m_gethdr(M_DONTWAIT, MT_DATA);
-	if (m == NULL)
-		return ENOBUFS;
-	MCLGET(m, M_DONTWAIT);
-	if ((M_FLAGS(m) & M_EXT) == 0) {
-		m_freem(m);
-		return ENOBUFS;
-	}
-	memcpy(mtod(m, void *), frame, len);
-	M_SETLEN(m, len);
-	if (qwz_awdlprobe == 2) {			/* M0 (C24): plain Data over TCL: the 26-byte QoS header becomes 24 bytes */
-		uint8_t *p = mtod(m, uint8_t *);
-
-		p[0] = 0x08;				/* plain Data, subtype 0 */
-		memmove(p + 24, p + 26, len - 26);	/* drops the two QoS-control bytes (24 and 25) */
-		M_SETLEN(m, len - 2);
-	}
-	ieee80211_ref_node(ni);
-	ret = qwz_dp_tx(sc, &qwz_awdltest_vif, sc->pdevs[0].pdev_id, ni, m);
-	if (ret)
-		ieee80211_release_node(ic, ni);
-	return ret;
-}
-
-/*
- * Test 5: one management frame from the joined vdev, through the BSS vif's
- * txmgmt slots (the completion handler looks slots up there; the WMI
- * command only takes the vdev id from the vif it is given). Two slots stay
- * free for the association's own frames. The slot holds a BSS node
- * reference, as every management frame does: the completion releases it.
- */
-static int
-qwz_awdltest_tx(struct qwz_softc *sc, const uint8_t *frame, size_t len)
-{
-	struct ieee80211com *ic = &sc->sc_ic;
-	struct qwz_txmgmt_queue *txmgmt = &sc->sc_vif.txmgmt;
-	struct qwz_pdev_wmi *wmi = &sc->wmi.wmi[sc->pdevs[0].pdev_id];
-	struct qwz_tx_data *tx_data;
-	struct mbuf *m;
-	int buf_id, ret;
-
-	if (txmgmt->queued >= (int)nitems(txmgmt->data) - 2 || ic->ic_bss == NULL)
-		return ENOSPC;
-	if (txmgmt->queued >= QWZ_BSS_TXMGMT_SLOTS - 2)	/* awdl-m0-m1: the BSS ring is 8 slots (QWZ_BSS_TXMGMT_SLOTS), two of them stay free for the association's own frames */
-		return ENOSPC;
-	buf_id = txmgmt->cur;
-	tx_data = &txmgmt->data[buf_id];
-	if (tx_data->m != NULL)
-		return ENOSPC;
-	/*
-	 * fix2 (review round 2: memory-R2-1, dead-R2-3): this lane never sleeps, as the pool does (qwz_awdl_pool_tx). tx_data->m is set only
-	 * after a successful send, so while qwz_wmi_cmd_send waits for a WMI credit (3 s, on any thread but the workloop's; the wait releases
-	 * the gate) the slot holds this call's node reference but looks free: a teardown (qwz_vif_purge) or the workloop's PSF/MIF frame takes
-	 * it and NULLs tx_data->ni, and the unwind or the completion then releases a NULL node (kernel panic). So with no credit, or with
-	 * debug.qwz.inject 2 or 7 armed (they zero the credits inside qwz_wmi_cmd_send), refuse before anything is taken. Credits come back
-	 * only through the interrupt action and the flag is set only under the gate this thread holds, so nothing changes between this
-	 * test and the send. With credits the frames are M0.1's; with none, the output thread and awdltest=5 get EAGAIN at once instead of
-	 * after up to 3 s (the workloop's callers always did: the sleep is refused there).
-	 */
-	if ((unsigned int)wmi->eid >= (unsigned int)ATH12K_HTC_EP_COUNT || sc->htc.endpoint[wmi->eid].tx_credits == 0 ||
-	    (__atomic_load_n(&sc->sc_inject, __ATOMIC_ACQUIRE) & QWZ_INJ_WMI_STARVE) != 0)
-		return EAGAIN;
-	m = m_gethdr(M_DONTWAIT, MT_DATA);
-	if (m == NULL)
-		return ENOBUFS;
-	MCLGET(m, M_DONTWAIT);
-	if ((M_FLAGS(m) & M_EXT) == 0) {
-		m_freem(m);
-		return ENOBUFS;
-	}
-	memcpy(mtod(m, void *), frame, len);
-	M_SETLEN(m, len);
-	ret = bus_dmamap_load_mbuf(sc->sc_dmat, tx_data->map, m,
-	    BUS_DMA_WRITE | BUS_DMA_NOWAIT);
-	if (ret) {
-		m_freem(m);
-		return ret;
-	}
-	tx_data->ni = ieee80211_ref_node(ic->ic_bss);
-	sc->sc_awdltest_txns[buf_id] = getnsecuptime();
-	sc->sc_awdltest_txmask |= 1U << buf_id;
-	qwz_awdlx_sub(buf_id, frame, len);	/* M2a (WP3, I1, I2): class, length, phase, slot and age of this submit */
-	ret = qwz_wmi_mgmt_send(sc, &qwz_awdltest_vif, sc->pdevs[0].pdev_id,
-	    buf_id, m, tx_data);
-	if (ret) {
-		sc->sc_awdltest_txmask &= ~(1U << buf_id);
-		qwz_awdlx_unsub(buf_id);
-		bus_dmamap_unload(sc->sc_dmat, tx_data->map);
-		m_freem(m);
-		ieee80211_release_node(ic, tx_data->ni);
-		tx_data->ni = NULL;
-		return ret;
-	}
-	txmgmt->cur = (txmgmt->cur + 1) % nitems(txmgmt->data);
-	if (txmgmt->cur >= QWZ_BSS_TXMGMT_SLOTS)	/* awdl-m0-m1: the BSS ring wraps at 8 */
-		txmgmt->cur = 0;
-	txmgmt->queued++;
-	return 0;
-}
-
-static void
-qwz_awdltest_hexdump(const char *what, const uint8_t *p, size_t len)
-{
-	char line[3 * 16 + 1];
-	size_t off, i;
-	int n;
-
-	for (off = 0; off < len; off += 16) {
-		for (i = 0, n = 0; i < 16 && off + i < len; i++)
-			n += snprintf(line + n, sizeof(line) - n, "%02x ",
-			    p[off + i]);
-		qwz_log("qwz: awdltest: %s %03zx: %s\n", what, off, line);
-	}
-}
-
-int
-qwz_awdl_listen_test(struct qwz_softc *sc, int test)
-{
-	static const struct {
-		uint32_t freq, ms;
-	} listens[] = {
-		{ 5745, 5000 }, { 5745, 5000 },	/* 149: AWDL's 5 GHz social channel */
-		{ 5220, 3000 },			/* 44 */
-		{ 2437, 3000 },			/* 6 */
-	};
-	struct ieee80211com *ic = &sc->sc_ic;
-	struct qwz_vif *tv = &qwz_awdltest_vif;
-	struct qwz_awdltest_counts c;
-	uint8_t pdev_id = sc->pdevs[0].pdev_id;
-	char what[96];
-	uint32_t found = 0;
-	uint64_t t0;
-	int ret, i;
-
-	if (test != 1 && test != 2 && test != 3 && test != 4 && test != 5 &&
-	    test != 6 && test != 7 && test != 8 && test != 9 && test != 10)
-		return -EINVAL;
-	if (!sc->fw_initialized) {
-		qwz_log("qwz: awdltest %d: the firmware is not running\n", test);
-		return -ENXIO;
-	}
-	if (sc->sc_awdltest_active)
-		return -EBUSY;
-	if (sc->mon_active && test >= 3 && test <= 6) {	/* awdl-m0-m1: see qwz_awdltest_vdev_create */
-		qwz_log("qwz: awdltest %d refused: a capture cell holds the radio (debug.qwz.mon=0 first)\n", test);
-		return -EBUSY;
-	}
-	/*
-	 * 6: join as test 4 and stay (awdl0's AWDL engine gets the frames the
-	 * firmware passes); 7: leave. Scans stay allowed meanwhile
-	 * (sc_awdltest_active is not set): the infra interface keeps working.
-	 */
-	if (test == 6) {
-		if (sc->sc_awdl_listening) {
-			/*
-			 * M0 (C22): the listen vdev survives an interface-only disable (ItlQwz::disableGated latches the
-			 * flag, qwz_stop does not call qwz_core_deinit, so qwz_awdltest_forget never runs): an explicit 6
-			 * lifts the latch. Never under a stop, init or power-down (they hold the ioctl lock) and never on a
-			 * DEAD firmware: the caller is told, not given a silent success.
-			 */
-			if (sc->sc_awdl_quiesce) {
-				if (sc->ioctl_rwl.rwl_owner != NULL || QWZ_CRASHED(sc)) {
-					qwz_log("qwz: awdltest 6: AWDL listen is on but quiesced, and a stop, init or power-down is running or the firmware is DEAD: quiesce left set, try again\n");
-					qwz_log_publish();
-					return -EBUSY;
-				}
-				__atomic_store_n(&sc->sc_awdl_quiesce, 0u, __ATOMIC_RELEASE);
-				qwz_log("qwz: awdltest 6: AWDL listen was already on: quiesce lifted\n");
-				__atomic_fetch_add(&sc->sc_awdl_peer_gen, 1u, __ATOMIC_RELAXED);	/* M2a WP2: senders heard while AWDL was quiesced got no firmware peer */
-				qwz_log_publish();
-			}
-			return 0;
-		}
-		/* M0 (C22): a teardown quiesced AWDL; joining again (an association and a running firmware are needed anyway) lifts it */
-		__atomic_store_n(&sc->sc_awdl_quiesce, 0u, __ATOMIC_RELEASE);
-		ret = qwz_awdltest_join(sc, 4);
-		sc->sc_awdl_listening = ret == 0;
-		if (ret == 0)
-			__atomic_fetch_add(&sc->sc_awdl_peer_gen, 1u, __ATOMIC_RELAXED);	/* M2a WP2: a new listen: AirportItlwm's list of heard senders starts again */
-		qwz_log("qwz: awdltest 6: AWDL listen %s (%d), awdlprobe %d\n",
-		    ret == 0 ? "on, until debug.qwz.awdltest=7" : "failed", ret, qwz_awdlprobe);
-		qwz_log_publish();
-		return ret == 0 ? 0 : -ret;
-	}
-	if (test == 8) {			/* WP4 (M2a): the lane's vdev parameters again (awdltx >= 2), without a re-join */
-		static unsigned int logged8;
-		ret = sc->sc_awdl_listening && !sc->sc_awdl_quiesce && qwz_awdltx_eff >= 2 ? qwz_awdl_vdev_params(sc, "awdltest=8") : ENOTCONN;
-		if (qwz_log_ratelimit(&logged8, 64, 16)) {
-			qwz_log("qwz: awdltest 8: lane parameters on the listen vdev: %s (%d)\n",
-			    ret == 0 ? "set" : "not set (needs awdltest=6 and awdltx >= 2)", ret);
-			qwz_log_publish();
-		}
-		return ret == 0 ? 0 : -ret;
-	}
-	if (test == 10) {			/* WP4 (M2a): the requeue test: the next 8 unicast completions of the pool are reported as NO_ACK (host side only; the frames go out as usual) */
-		static unsigned int logged10;
-
-		sc->sc_awdl_pool.force_noack = 8;
-		if (qwz_log_ratelimit(&logged10, 64, 16)) {
-			qwz_log("qwz: awdltest 10: the next 8 unicast completions of the lane are reported as NO_ACK\n");
-			qwz_log_publish();
-		}
-		return 0;
-	}
-	if (test == 7) {
-		if (sc->sc_awdl_listening)
-			qwz_awdltest_leave(sc);
-		sc->sc_awdl_listening = 0;
-		qwz_log("qwz: awdltest 7: AWDL listen off\n");
-		qwz_log_publish();
-		return 0;
-	}
-	if (sc->sc_awdl_listening)
-		return -EBUSY;	/* test 4's vdev is in use */
-	sc->sc_awdltest_active = 1;
-	qwz_log("qwz: awdltest %d: start, state %s, home channel %u, services: "
-	    "RX promisc %d, NAN %d, P2P listen offload %d. Keep an iPhone with "
-	    "the AirDrop share sheet open next to the PC.\n", test,
-	    ieee80211_state_name[ic->ic_state],
-	    ic->ic_bss ? ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan) : 0,
-	    isset(sc->wmi.svc_map, WMI_TLV_SERVICE_RX_PROMISC_ENABLE_SUPPORT) ? 1 : 0,
-	    isset(sc->wmi.svc_map, WMI_TLV_SERVICE_NAN) ? 1 : 0,
-	    isset(sc->wmi.svc_map, WMI_TLV_SERVICE_P2P_LISTEN_OFFLOAD_SUPPORT) ? 1 : 0);
-	qwz_log_publish();
-
-	if (test == 9) {
-		qwz_awdltest_snap(sc, &c);
-		t0 = getnsecuptime();
-		qwz_awdltest_wait(sc, 10000);
-		found += qwz_awdltest_report(sc, "baseline, station mode", &c, t0);
-	}
-
-	if ((test == 1 || test == 9) && sc->fw_initialized) {
-		for (i = 0; i < (int)nitems(listens) && sc->fw_initialized; i++) {
-			qwz_awdltest_snap(sc, &c);
-			t0 = getnsecuptime();
-			ret = qwz_awdltest_listen(sc, sc->sc_vif.vdev_id,
-			    listens[i].freq, listens[i].ms, 1);
-			snprintf(what, sizeof(what), "1: promiscuous listen, BSS "
-			    "vdev, %u MHz (start %d)", listens[i].freq, ret);
-			found += qwz_awdltest_report(sc, what, &c, t0);
-		}
-	}
-
-	if ((test == 2 || test == 9) && sc->fw_initialized) {
-		qwz_awdltest_snap(sc, &c);
-		t0 = getnsecuptime();
-		ret = qwz_wmi_pdev_set_param(sc,
-		    WMI_PDEV_PARAM_SET_PROMISC_MODE_CMDID, 1, pdev_id);
-		qwz_log("qwz: awdltest: pdev promiscuous mode on (param 0x%x): "
-		    "%d\n", (unsigned)WMI_PDEV_PARAM_SET_PROMISC_MODE_CMDID, ret);
-		if (ret == 0) {
-			qwz_awdltest_wait(sc, 15000);
-			snprintf(what, sizeof(what), "2: pdev promiscuous mode, "
-			    "home channel");
-			found += qwz_awdltest_report(sc, what, &c, t0);
-			if (sc->fw_initialized) {
-				ret = qwz_wmi_pdev_set_param(sc,
-				    WMI_PDEV_PARAM_SET_PROMISC_MODE_CMDID, 0,
-				    pdev_id);
-				qwz_log("qwz: awdltest: pdev promiscuous mode "
-				    "off: %d\n", ret);
-			}
-		}
-	}
-
-	if ((test == 3 || test == 9) && sc->fw_initialized &&
-	    qwz_awdltest_vdev_create(sc, WMI_VDEV_SUBTYPE_P2P_DEVICE) == 0) {
-		for (i = 0; i < 2 && sc->fw_initialized; i++) {
-			qwz_awdltest_snap(sc, &c);
-			t0 = getnsecuptime();
-			ret = qwz_awdltest_listen(sc, tv->vdev_id, 5745, 5000, i);
-			snprintf(what, sizeof(what), "3: P2P-device listen, "
-			    "5745 MHz%s (start %d)", i ? ", promiscuous" : "", ret);
-			found += qwz_awdltest_report(sc, what, &c, t0);
-		}
-		if (sc->fw_initialized)
-			qwz_awdltest_vdev_delete(sc);
-	}
-
-	if ((test == 4 || test == 9) && sc->fw_initialized &&
-	    qwz_awdltest_join(sc, 4) == 0) {
-		qwz_awdltest_snap(sc, &c);
-		t0 = getnsecuptime();
-		qwz_awdltest_wait(sc, 15000);
-		found += qwz_awdltest_report(sc, "4: vdev joined to the AWDL BSSID",
-		    &c, t0);
-		qwz_awdltest_leave(sc);
-	}
-
-	if (test == 5 && sc->fw_initialized && qwz_awdltest_join(sc, 5) == 0) {
-		uint8_t frame[sizeof(sc->sc_awdltest_tmpl)];
-		uint32_t sent = 0, skipped = 0, failed = 0, done, us;
-		size_t len;
-		int last_err = 0, pending;
-
-		/* The template: the next synchronization frame (PSF) a peer sends. */
-		sc->sc_awdltest_tmpl_len = 0;
-		sc->sc_awdltest_capture = 1;
-		for (i = 0; i < 30 && sc->sc_awdltest_capture && sc->fw_initialized;
-		    i++)
-			qwz_awdltest_wait(sc, 100);
-		sc->sc_awdltest_capture = 0;
-		len = sc->sc_awdltest_tmpl_len;
-		if (len == 0) {
-			qwz_log("qwz: awdltest: 5: no AWDL synchronization frame "
-			    "in 3 s, nothing to transmit (is the iPhone's share "
-			    "sheet open?)\n");
-		} else {
-			qwz_log("qwz: awdltest: 5: template: PSF from " QWZ_MACFMT
-			    ", %zu bytes\n", QWZ_MACARG(sc->sc_awdltest_tmpl + 10),
-			    len);
-			qwz_awdltest_hexdump("5: template", sc->sc_awdltest_tmpl,
-			    len < 64 ? len : 64);
-			sc->sc_awdltest_txmask = 0;
-			sc->sc_awdltest_txok = sc->sc_awdltest_txfail = 0;
-			sc->sc_awdltest_txlast = 0;
-			sc->sc_awdltest_txlat_sum = sc->sc_awdltest_txlat_max = 0;
-			sc->sc_awdltest_txlat_min = UINT64_MAX;
-			qwz_log("qwz: awdltest: 5: transmitting it as " QWZ_MACFMT
-			    " on %u MHz, 10 per second for 30 s: the sniffer should "
-			    "see frames from this address\n",
-			    QWZ_MACARG(tv->vdev_addr), ic->ic_bss->ni_chan->ic_freq);
-			qwz_log_publish();
-			qwz_awdltest_snap(sc, &c);
-			t0 = getnsecuptime();
-			for (i = 0; i < 300 && sc->fw_initialized; i++) {
-				memcpy(frame, sc->sc_awdltest_tmpl, len);
-				IEEE80211_ADDR_COPY(frame + 10, tv->vdev_addr);
-				frame[22] = frame[23] = 0;	/* sequence: the firmware's */
-				/* phy_tx_time and target_tx_time, microseconds */
-				us = (uint32_t)(getnsecuptime() / 1000ULL);
-				frame[32] = frame[36] = us & 0xff;
-				frame[33] = frame[37] = (us >> 8) & 0xff;
-				frame[34] = frame[38] = (us >> 16) & 0xff;
-				frame[35] = frame[39] = (us >> 24) & 0xff;
-				ret = qwz_awdltest_tx(sc, frame, len);
-				if (ret == ENOSPC)
-					skipped++;
-				else if (ret) {
-					failed++;
-					last_err = ret;
-				} else
-					sent++;
-				qwz_awdltest_wait(sc, 100);
-			}
-			qwz_awdltest_wait(sc, 500);	/* the last completions */
-			done = sc->sc_awdltest_txok + sc->sc_awdltest_txfail;
-			pending = __builtin_popcount(sc->sc_awdltest_txmask);
-			qwz_log("qwz: awdltest: 5: sent %u, skipped %u (slots busy), "
-			    "submit errors %u (last %d) | completed ok %u, failed %u "
-			    "(last status %u), pending %d | submit-to-completion "
-			    "min %llu avg %llu max %llu us\n", sent, skipped, failed,
-			    last_err, sc->sc_awdltest_txok, sc->sc_awdltest_txfail,
-			    sc->sc_awdltest_txlast, pending,
-			    done ? sc->sc_awdltest_txlat_min / 1000ULL : 0,
-			    done ? sc->sc_awdltest_txlat_sum / done / 1000ULL : 0,
-			    sc->sc_awdltest_txlat_max / 1000ULL);
-			found += qwz_awdltest_report(sc, "5: received while "
-			    "transmitting", &c, t0);
-			sc->sc_awdltest_txmask = 0;
-		}
-		qwz_awdltest_leave(sc);
-	}
-
-	if (!sc->fw_initialized) {
-		/* The firmware went down meanwhile: its vdevs went with it. */
-		sc->sc_awdltest_vdev_on = 0;
-		qwz_log("qwz: awdltest %d: the firmware stopped during the test\n",
-		    test);
-	}
-	qwz_log("qwz: awdltest %d: done: %u AWDL frame(s) in all%s\n", test,
-	    found, found ? "" : "; the firmware passed none in any mode tried");
-	sc->sc_awdltest_active = 0;
-	qwz_log_publish();
-	return (int)found;
-}
-
-/*
- * WP4 (M2a): lane M, the own slot pool (docs/research-airdrop-2026-11-06.md appendix A.1 and A.2; spec-WP4.md).
- *
- * When debug.qwz.awdlhyg, awdlgate or the rung in force (qwz_awdltx_eff) is non-zero, the AWDL lane's frames no longer
- * borrow the BSS vif's 8-slot management ring and its ic_bss node reference: they use QWZ_AWDL_POOL slots of their
- * own, WMI desc_id QWZ_AWDL_DESC_BASE + slot; QWZ_AWDL_POOL_SYNC of them are kept for PSF and MIF (Data frames take at most
- * the others: a count, not particular slots).
- * A slot is freed by its completion or by the teardown (qwz_awdl_pool_reap, after qwz_power_down has reset the chip
- * or cleared its bus mastering), never by a timeout: the firmware reads the frame from the slot's DMA bounce buffer
- * after the command, and reusing the buffer early would put another frame on the air under the old completion. The
- * bounce buffer belongs to the slot's map and stays allocated for the life of the softc.
- *
- * Everything here runs under the main gate and never sleeps: a submit that would wait for a WMI credit returns EAGAIN, and so does one
- * that finds debug.qwz.inject 2 or 7 armed (QWZ_INJ_WMI_STARVE: the injection zeroes the credits inside the sender, and the wait that
- * follows would release the gate with the frame already in its slot; fix1, review round 1: memory MEM-1 and wmi-1). That is also why a
- * completion, the reaper and the submit cannot interleave inside one slot's lifetime; the check after the send (qwz_awdl_pool_tx) is the
- * ownership guard should that ever stop holding.
- */
-#define QWZ_AWDL_TXP_MC0	0x10104028u	/* Data, group-addressed: 20 dBm, OFDM 12M only, 1 stream, 1 attempt */
-#define QWZ_AWDL_TXP_UC0	0x4011c028u	/* Data, unicast: 20 dBm, OFDM 12, 18, 24M, 1 stream, at most 4 attempts */
-#define QWZ_AWDL_TXP_DATA1	0x00108400u	/* 20 MHz, OFDM preamble, frame_type Data */
-
-struct qwz_wmi_tx_send_params {		/* wmi_tx_send_params: tag WMI_TAG_TX_SEND_PARAMS, 8 bytes of payload */
-	uint32_t tlv_header;
-	uint32_t dword0;
-	uint32_t dword1;
-};
-
-/*
- * awdl0's Data frame with AirportItlwm's handle for it (ItlQwz::awdlDataTxEx). A frame without a handle is
- * qwz_awdl_data_tx: the probe ladder and the M0 paths, unchanged. A frame WITH a handle (the gate's) is carried by the pool
- * (awdlprobe=1 and a pool switch on) or refused with ECANCELED: handing it to the M0 ring or to the TCL path would leave the
- * gate's entry in flight for good, because the completions of those never reach the gate.
- */
-int
-qwz_awdl_data_tx_ex(struct qwz_softc *sc, const uint8_t *frame, size_t len, uint32_t cookie)
-{
-	if (cookie == 0)
-		return qwz_awdl_data_tx(sc, frame, len);
-	if (qwz_awdlprobe != 1 || !qwz_awdl_lane_pool())		/* switches were turned off or the probe moved while the gate held frames: refused, the gate drops them and counts them */
-		return ECANCELED;
-	if (!sc->fw_initialized || !sc->sc_awdl_listening || sc->sc_awdl_quiesce || QWZ_CRASHED(sc))
-		return ENOTCONN;
-	if (len < 26 || len > MCLBYTES)
-		return EINVAL;
-	return qwz_awdl_pool_tx(sc, frame, len, cookie);
-}
-
-static const char *const qwz_awdl_cls_name[QWZ_AWDL_CLS_MAX] = { "psf", "mif", "uc", "mc" };
-
-/*
- * WP3 hooks (qwz_awdlx.h, the evidence layer): every pool submit, completion and flush is recorded under slot
- * 16 + i. Without WP3 they expand to nothing; with it, only these three bodies change if WP3's names differ.
- */
-#ifdef QWZ_AWDLX_H
-#define QWZ_AWDL_EV_SUB(i, f, l)	qwz_awdlx_sub(16 + (i), (f), (l))
-#define QWZ_AWDL_EV_UNSUB(i)		qwz_awdlx_unsub(16 + (i))
-#define QWZ_AWDL_EV_CMPL(i, st, ack)	qwz_awdlx_cmpl(16 + (i), (st), (ack))
-#else
-#define QWZ_AWDL_EV_SUB(i, f, l)	((void)0)
-#define QWZ_AWDL_EV_UNSUB(i)		((void)0)
-#define QWZ_AWDL_EV_CMPL(i, st, ack)	((void)0)
-#endif
-
-/* The class of a frame about to be sent: Data (unicast or group-addressed) or the AWDL action frame's subtype. */
-static int
-qwz_awdl_classify(const uint8_t *f, size_t len)
-{
-	if ((f[0] & 0x0c) == 0x08)
-		return IEEE80211_IS_MULTICAST(f + 4) ? QWZ_AWDL_CLS_MC : QWZ_AWDL_CLS_UC;
-	if (len >= 31 && f[24] == 0x7f && f[28] == 0x08 && f[30] == 3)
-		return QWZ_AWDL_CLS_MIF;
-	return QWZ_AWDL_CLS_PSF;		/* PSF (subtype 0) and any other AWDL action frame */
-}
-
-/* A refused submit: counted by class and reason (0 no room, 1 no WMI credit, 2 lane closed for tx_params, 3 other), logged at a limited rate. WP3: feed I10 here. */
-static int
-qwz_awdl_refuse(struct qwz_softc *sc, int cls, int why, int err)
-{
-	struct qwz_awdl_pool *pool = &sc->sc_awdl_pool;
-
-	pool->ref[cls][why]++;
-	if (qwz_log_ratelimit(&pool->log_ref, 8, 128))
-		qwz_log("qwz: awdlp: submit refused: %s frame, %s, errno %d (inflight %d/%d, data %d)\n", qwz_awdl_cls_name[cls],
-		    why == 0 ? "no room" : why == 1 ? "no WMI credit" : why == 2 ? "lane closed for tx_params" : "other",
-		    err, pool->inflight, QWZ_AWDL_POOL, pool->inflight_data);
-	return err;
-}
-
-/* The 12-bit sequence counter of a transmitter address: the next number. The first number is taken from the clock. */
-static uint16_t
-qwz_awdl_seq_next(struct qwz_awdl_pool *pool, const uint8_t *ta)
-{
-	int i, victim = 1;
-	uint16_t n;
-
-	for (i = 0; i < (int)nitems(pool->seq); i++) {
-		if (pool->seq[i].used && IEEE80211_ADDR_EQ(pool->seq[i].ta, ta)) {
-			n = pool->seq[i].next;
-			pool->seq[i].next = (n + 1) & 0xfff;
-			return n;
-		}
-		if (!pool->seq[i].used && victim == 1)
-			victim = i;
-	}
-	pool->seq[victim].used = 1;
-	IEEE80211_ADDR_COPY(pool->seq[victim].ta, ta);
-	n = (uint16_t)((getnsecuptime() >> 10) & 0xfff);
-	pool->seq[victim].next = (n + 1) & 0xfff;
-	return n;
-}
-
-/* The wire format of a frame: 0 the plain management command (as M0.1), 1 with the tx_params TLV, 2 as OFFCHAN_DATA_TX; the tx_params dwords. */
-static int
-qwz_awdl_fmt(struct qwz_softc *sc, int cls, uint32_t *d0, uint32_t *d1)
-{
-	if (qwz_awdltx_eff < 2 || (cls != QWZ_AWDL_CLS_UC && cls != QWZ_AWDL_CLS_MC))
-		return 0;
-	*d0 = cls == QWZ_AWDL_CLS_MC ? QWZ_AWDL_TXP_MC0 : QWZ_AWDL_TXP_UC0;
-	*d1 = QWZ_AWDL_TXP_DATA1;
-	if (*d0 == 0 || *d1 == 0)		/* never zero dwords with the flag set: power 0 might mean 0 dBm */
-		return 0;
-	if (qwz_awdltx_eff >= 3) {
-		if (isset(sc->wmi.svc_map, WMI_TLV_SERVICE_OFFCHAN_TX_WMI) &&
-		    isset(sc->wmi.svc_map, WMI_TLV_SERVICE_OFFCHAN_DATA_TID_SUPPORT))
-			return 2;
-		if (qwz_log_ratelimit(&sc->sc_awdl_pool.log_svc, 1, 1000000))
-			qwz_log("qwz: awdlp: awdltx 3: the firmware does not advertise both OFFCHAN_TX_WMI and OFFCHAN_DATA_TID_SUPPORT: Data goes as format 1\n");
-	}
-	return 1;
-}
-
-/*
- * The management command of a pool frame, as qwz_wmi_mgmt_send builds it (32-byte fixed part, chanfreq 0, the first
- * 64 bytes inline, the whole frame by reference) plus, for fmt 1 and 2, the tx_params TLV after the byte array, and
- * for fmt 2 the OFFCHAN_DATA_TX_SEND command and tag. The frame mbuf stays the caller's on every error.
- */
-static int
-qwz_wmi_awdl_send(struct qwz_softc *sc, uint32_t vdev_id, uint8_t pdev_id, uint32_t desc_id, uint64_t paddr,
-    struct mbuf *frame, int fmt, uint32_t d0, uint32_t d1)
-{
-	struct qwz_pdev_wmi *wmi = &sc->wmi.wmi[pdev_id];
-	struct wmi_mgmt_send_cmd *cmd;
-	struct wmi_tlv *frame_tlv;
-	struct qwz_wmi_tx_send_params *tp;
-	struct mbuf *m;
-	uint32_t buf_len, buf_len_aligned;
-	int ret, len;
-
-	buf_len = M_PKTLEN(frame) < WMI_MGMT_SEND_DOWNLD_LEN ? M_PKTLEN(frame) : WMI_MGMT_SEND_DOWNLD_LEN;
-	buf_len_aligned = roundup(buf_len, sizeof(uint32_t));
-	len = sizeof(*cmd) + sizeof(*frame_tlv) + buf_len_aligned + (fmt ? sizeof(*tp) : 0);
-	m = qwz_wmi_alloc_mbuf(len);
-	if (m == NULL)
-		return ENOMEM;
-	cmd = (struct wmi_mgmt_send_cmd *)(mtod(m, uint8_t *) + sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
-	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, fmt == 2 ? WMI_TAG_OFFCHAN_DATA_TX_SEND_CMD : WMI_TAG_MGMT_TX_SEND_CMD) |
-	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
-	cmd->vdev_id = vdev_id;
-	cmd->desc_id = desc_id;
-	cmd->chanfreq = 0;
-	cmd->paddr_lo = paddr & 0xffffffff;
-	cmd->paddr_hi = paddr >> 32;
-	cmd->frame_len = M_PKTLEN(frame);
-	cmd->buf_len = buf_len;
-	cmd->tx_params_valid = fmt != 0;
-	frame_tlv = (struct wmi_tlv *)(mtod(m, uint8_t *) + sizeof(struct ath12k_htc_hdr) + sizeof(struct wmi_cmd_hdr) +
-	    sizeof(*cmd));
-	frame_tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_BYTE) | FIELD_PREP(WMI_TLV_LEN, buf_len_aligned);
-	memcpy(frame_tlv->value, mtod(frame, void *), buf_len);
-	if (fmt) {
-		tp = (struct qwz_wmi_tx_send_params *)(frame_tlv->value + buf_len_aligned);
-		tp->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_TX_SEND_PARAMS) | FIELD_PREP(WMI_TLV_LEN, sizeof(*tp) - TLV_HDR_SIZE);
-		tp->dword0 = d0;
-		tp->dword1 = d1;
-	}
-	ret = qwz_wmi_cmd_send(wmi, m, fmt == 2 ? WMI_OFFCHAN_DATA_TX_SEND_CMDID : WMI_MGMT_TX_SEND_CMDID);
-	if (ret) {
-		m_freem(m);
-		return ret;
-	}
-	return 0;
-}
-
-/* The 16 DMA maps, once; the bounce buffer of each is attached now (a load of an empty mbuf) so the hot path allocates nothing. */
-int
-qwz_awdl_pool_ensure(struct qwz_softc *sc)
-{
-	struct qwz_awdl_pool *pool = &sc->sc_awdl_pool;
-	struct mbuf *m;
-	int i, ret;
-
-	if (pool->ready)
-		return 0;
-	for (i = 0; i < QWZ_AWDL_POOL; i++) {
-		ret = bus_dmamap_create(sc->sc_dmat, MCLBYTES, 1, MCLBYTES, 0, BUS_DMA_NOWAIT | BUS_DMA_ALLOCNOW,
-		    &pool->slot[i].map);
-		if (ret == 0) {
-			m = m_gethdr(M_DONTWAIT, MT_DATA);
-			if (m != NULL) {
-				if (bus_dmamap_load_mbuf(sc->sc_dmat, pool->slot[i].map, m, BUS_DMA_WRITE | BUS_DMA_NOWAIT) == 0)
-					bus_dmamap_unload(sc->sc_dmat, pool->slot[i].map);
-				m_freem(m);
-			}
-			continue;
-		}
-		if (qwz_log_ratelimit(&pool->log_ens, 4, 64))		/* retried by every submit while it fails */
-			qwz_log("qwz: awdlp: pool: DMA map %d: error %d: no pool\n", i, ret);
-		qwz_awdl_pool_destroy(sc);
-		return ret;
-	}
-	pool->ready = 1;
-	qwz_log("qwz: awdlp: pool ready: %d slots, WMI desc 0x%x to 0x%x, %d kept for PSF and MIF (Data takes at most %d), hyg %d tx %d gate %d\n",
-	    QWZ_AWDL_POOL, QWZ_AWDL_DESC_BASE, QWZ_AWDL_DESC_BASE + QWZ_AWDL_POOL - 1, QWZ_AWDL_POOL_SYNC,
-	    QWZ_AWDL_POOL - QWZ_AWDL_POOL_SYNC, qwz_awdlhyg, qwz_awdltx_eff, qwz_awdlgate);
-	return 0;
-}
-
-/* qwz_pci_detach, before qwz_detach: the maps go with the softc (they live from the first use to here, across teardowns). Frames still held (none can be, after the teardown) are freed first. */
-void
-qwz_awdl_pool_destroy(struct qwz_softc *sc)
-{
-	struct qwz_awdl_pool *pool = &sc->sc_awdl_pool;
-	int i;
-
-	for (i = 0; i < QWZ_AWDL_POOL; i++) {
-		struct qwz_awdl_slot *s = &pool->slot[i];
-
-		if (s->m != NULL) {
-			bus_dmamap_unload(sc->sc_dmat, s->map);
-			m_freem(s->m);
-			s->m = NULL;
-		}
-		if (s->map != NULL) {
-			bus_dmamap_destroy(sc->sc_dmat, s->map);
-			s->map = NULL;
-		}
-	}
-	pool->inflight = pool->inflight_data = 0;
-	pool->ready = 0;
-}
-
-/*
- * One frame for the listen vdev through the pool. Under the main gate; never sleeps: it refuses with EAGAIN, before a slot is taken, when no
- * WMI credit is available or debug.qwz.inject 2 or 7 has armed the starvation (the sender would wait for a credit with the gate released).
- * `cookie` is AirportItlwm's handle for the frame (its gate entry), 0 for the rest. Returns 0 or an errno: ENOSPC no room for this
- * class, EAGAIN no WMI credit or the lane is closed for tx_params, ENOTCONN no association, the listen vdev is down (a leave is running) or
- * a teardown reaped the frame during the send (nothing is touched then: the reaper owns the mbuf), ENOBUFS memory or DMA.
- */
-int
-qwz_awdl_pool_tx(struct qwz_softc *sc, const uint8_t *frame, size_t len, uint32_t cookie)
-{
-	struct qwz_awdl_pool *pool = &sc->sc_awdl_pool;
-	struct qwz_awdl_slot *s;
-	struct qwz_vif *tv = &qwz_awdltest_vif;
-	struct ieee80211com *ic = &sc->sc_ic;
-	uint8_t pdev_id = sc->pdevs[0].pdev_id;
-	struct qwz_pdev_wmi *wmi = &sc->wmi.wmi[pdev_id];
-	struct mbuf *m;
-	uint8_t *p;
-	uint32_t d0 = 0, d1 = 0;
-	uint64_t now = getnsecuptime();
-	uint16_t seq = 0, dur, sctl;
-	uint8_t b1, b24, b25, b28, b30;
-	uint32_t epoch0;
-	int i, cls, fmt, ret;
-
-	if (len < 24 || len > MCLBYTES)
-		return EINVAL;
-	cls = qwz_awdl_classify(frame, len);
-	if (QWZ_CRASHED(sc) || ic->ic_bss == NULL || !qwz_awdltest_up)	/* fix2 (wmi-R2-1): awdltest=7 clears the "up" flag right after VDEV_DOWN but sc_awdl_listening only when the leave returns, about 1.7 s later, with the peer, vdev stop and vdev delete in between; the callers test the listen flag, which a join sets only after VDEV_UP, so no legitimate frame sees 0 here. awdlGateRelease flushes the held frames on this ENOTCONN */
-		return qwz_awdl_refuse(sc, cls, 3, ENOTCONN);
-	if (!pool->ready && qwz_awdl_pool_ensure(sc) != 0)
-		return qwz_awdl_refuse(sc, cls, 3, ENOBUFS);
-	if (cls >= QWZ_AWDL_CLS_UC && pool->inflight_data >= QWZ_AWDL_POOL - QWZ_AWDL_POOL_SYNC)
-		return qwz_awdl_refuse(sc, cls, 0, ENOSPC);
-	for (i = 0; i < QWZ_AWDL_POOL; i++)
-		if (pool->slot[i].m == NULL)
-			break;
-	if (i == QWZ_AWDL_POOL)
-		return qwz_awdl_refuse(sc, cls, 0, ENOSPC);
-	if ((unsigned int)wmi->eid >= (unsigned int)ATH12K_HTC_EP_COUNT || sc->htc.endpoint[wmi->eid].tx_credits == 0 ||
-	    (__atomic_load_n(&sc->sc_inject, __ATOMIC_ACQUIRE) & QWZ_INJ_WMI_STARVE) != 0)	/* fix1 (MEM-1, wmi-1): debug.qwz.inject 2 and 7 zero the credits INSIDE qwz_wmi_cmd_send, and the 3 s wait that follows releases the gate with this frame already in its slot (a teardown could reap it meanwhile); the flag is set only under the gate, so nothing changes between this test and the send */
-		return qwz_awdl_refuse(sc, cls, 1, EAGAIN);
-	fmt = qwz_awdl_fmt(sc, cls, &d0, &d1);
-	if (fmt && (ic->ic_state != IEEE80211_S_RUN || sc->scan.state != ATH12K_SCAN_IDLE ||
-	    now - pool->scan_end_ns < 30000000ULL))		/* a frame with tx_params is RAW on a non-pausable TID: not while the infra vdev scans, nor 30 ms after */
-		return qwz_awdl_refuse(sc, cls, 2, EAGAIN);
-	m = m_gethdr(M_DONTWAIT, MT_DATA);
-	if (m == NULL)
-		return qwz_awdl_refuse(sc, cls, 3, ENOBUFS);
-	MCLGET(m, M_DONTWAIT);
-	if ((M_FLAGS(m) & M_EXT) == 0) {
-		m_freem(m);
-		return qwz_awdl_refuse(sc, cls, 3, ENOBUFS);
-	}
-	memcpy(mtod(m, void *), frame, len);
-	M_SETLEN(m, len);
-	p = mtod(m, uint8_t *);
-	if (qwz_awdlhyg) {
-		p[2] = p[3] = 0;				/* duration 0 */
-		if (cls >= QWZ_AWDL_CLS_UC && len >= 26 && (p[0] & 0x8c) == 0x88)
-			p[24] = p[25] = 0;			/* QoS control of a QoS Data frame (type data, subtype bit 3): TID 0, normal ack policy, no A-MSDU. Never an action frame (0xd0): its bytes 24 and 25 are the category 0x7f and the first OUI byte */
-		if (!(p[1] & 0x08)) {				/* a new frame: the next number of its transmitter address, fragment 0 */
-			seq = qwz_awdl_seq_next(pool, p + 10);
-			p[22] = (uint8_t)((seq & 0xf) << 4);
-			p[23] = (uint8_t)(seq >> 4);
-		} else						/* a retransmission keeps the number it had */
-			seq = (uint16_t)((p[22] >> 4) | (p[23] << 4));
-	}
-	s = &pool->slot[i];
-	ret = bus_dmamap_load_mbuf(sc->sc_dmat, s->map, m, BUS_DMA_WRITE | BUS_DMA_NOWAIT);
-	if (ret) {
-		m_freem(m);
-		return qwz_awdl_refuse(sc, cls, 3, ret);
-	}
-	s->m = m;
-	s->t_ns = now;
-	s->cookie = cookie;
-	s->epoch = epoch0 = sc->sc_fw_epoch;
-	s->len = (uint16_t)len;
-	s->seq = seq;
-	s->cls = (uint8_t)cls;
-	s->fmt = (uint8_t)fmt;
-	s->stuck = 0;
-	pool->inflight++;
-	if (cls >= QWZ_AWDL_CLS_UC)
-		pool->inflight_data++;
-	QWZ_AWDL_EV_SUB(i, p, len);
-	/* what the 'tx' line prints, read now: after the send the mbuf belongs to the slot and its completion frees it */
-	b1 = p[1];
-	dur = (uint16_t)(p[2] | (p[3] << 8));
-	sctl = (uint16_t)(p[22] | (p[23] << 8));
-	b24 = len > 24 ? p[24] : 0;
-	b25 = len > 25 ? p[25] : 0;
-	b28 = len > 28 ? p[28] : 0;
-	b30 = len > 30 ? p[30] : 0;
-	ret = qwz_wmi_awdl_send(sc, tv->vdev_id, pdev_id, QWZ_AWDL_DESC_BASE + i, s->map->dm_segs[0].ds_addr, m, fmt, d0, d1);
-	if (!pool->ready || s->m != m || sc->sc_fw_epoch != epoch0) {	/* fix1 (MEM-1, wmi-1): the gate was released inside the send (a credit wait) and a teardown ran: qwz_awdl_pool_reap has freed this mbuf, unloaded the map and zeroed the counters, and the evidence layer has flushed the slot; the unwind below would free it a second time. Unreachable while the starvation test above holds; kept as the ownership check. The local epoch, not s->epoch: a later frame in the same slot would carry the new one */
-		return qwz_awdl_refuse(sc, cls, 3, ENOTCONN);
-	}
-	if (ret) {
-		QWZ_AWDL_EV_UNSUB(i);
-		s->m = NULL;
-		pool->inflight--;
-		if (cls >= QWZ_AWDL_CLS_UC)
-			pool->inflight_data--;
-		bus_dmamap_unload(sc->sc_dmat, s->map);
-		m_freem(m);
-		return qwz_awdl_refuse(sc, cls, 3, ret == ESHUTDOWN ? ENOTCONN : ret);
-	}
-	pool->sub[cls]++;
-	pool->fmtn[fmt]++;
-	if (qwz_log_ratelimit(&pool->log_tx[cls], 8, 256)) {	/* per class, so that PSF and MIF are shown whatever the data rate is */
-		if (cls <= QWZ_AWDL_CLS_MIF)	/* a sync frame: hygiene must leave the category (7f), the OUI type (08) and the subtype alone, and dur is 0 and sc is seq << 4 with it on */
-			qwz_log("qwz: awdlp: tx %s slot %d desc 0x%x seq %u fmt %d len %zu cookie 0x%x%s | dur %04x sc %04x cat %02x type %02x sub %02x\n",
-			    qwz_awdl_cls_name[cls], i, QWZ_AWDL_DESC_BASE + i, seq, fmt, len, cookie, (b1 & 0x08) ? " (retry)" : "",
-			    dur, sctl, b24, b28, b30);
-		else
-			qwz_log("qwz: awdlp: tx %s slot %d desc 0x%x seq %u fmt %d len %zu cookie 0x%x%s | dur %04x sc %04x qos %02x%02x\n",
-			    qwz_awdl_cls_name[cls], i, QWZ_AWDL_DESC_BASE + i, seq, fmt, len, cookie, (b1 & 0x08) ? " (retry)" : "",
-			    dur, sctl, b24, b25);
-	}
-	if (fmt && pool->fmtn[fmt] <= 4)
-		qwz_log("qwz: awdlp: tx_params %s: dword0 0x%08x dword1 0x%08x, %s\n", qwz_awdl_cls_name[cls], d0, d1,
-		    fmt == 2 ? "as OFFCHAN_DATA_TX_SEND" : "in MGMT_TX_SEND");
-	return 0;
-}
-
-/*
- * The completion of a pool slot (qwz_wmi_process_mgmt_tx_comp calls this for desc_id 0x40 + slot, before its own
- * bound check): the slot is freed here and nowhere else, then AirportItlwm is told (a Data frame, or any frame with a
- * cookie) so that it can requeue and re-signal outputStart. Three DISCARD or INSPECT completions in a row within 1 s
- * lower the rung to F0.
- */
-void
-qwz_awdl_slot_complete(struct qwz_softc *sc, const struct wmi_mgmt_tx_compl_event *c)
-{
-	struct qwz_awdl_pool *pool = &sc->sc_awdl_pool;
-	struct qwz_awdl_slot *s;
-	struct qwz_awdl_txdone d;
-	qwz_awdl_txdone_fn fn;
-	uint64_t now = getnsecuptime();
-	uint32_t status = c->status;
-	int i = (int)(c->desc_id - QWZ_AWDL_DESC_BASE), cls;
-
-	s = &pool->slot[i];
-	if (s->m == NULL) {
-		pool->stray++;
-		QWZ_AWDL_EV_CMPL(i, status, (int32_t)c->ack_rssi);	/* WP3 counts it as an orphan */
-		if (qwz_log_ratelimit(&pool->log_stray, 4, 64))
-			qwz_log("qwz: awdlp: completion for desc 0x%x with no frame in flight (status %u)\n", c->desc_id, status);
-		return;
-	}
-	cls = s->cls;
-	if (status == QWZ_AWDL_ST_OK && cls == QWZ_AWDL_CLS_UC && pool->force_noack > 0) {	/* debug.qwz.awdltest=10: the requeue test */
-		pool->force_noack--;
-		pool->injected++;
-		status = QWZ_AWDL_ST_NOACK;
-	}
-	d.cookie = s->cookie;
-	d.epoch = s->epoch;
-	d.status = status;
-	d.seq = s->seq;
-	d.lat_us = (uint32_t)((now - s->t_ns) / 1000);
-	d.ack_rssi = (int32_t)c->ack_rssi;
-	d.cls = (uint32_t)cls;
-	if (status == QWZ_AWDL_ST_OK && (cls == QWZ_AWDL_CLS_PSF || cls == QWZ_AWDL_CLS_MIF))
-		qwz_awdl_lat_note(now - s->t_ns);	/* M2a WP5 (awdlclk 8): the pool carries the engine's frames whenever awdlhyg, awdlgate or awdltx is on; the same mean as the M0 lane's, which qwz_wmi_process_mgmt_tx_comp feeds */
-	QWZ_AWDL_EV_CMPL(i, status, d.ack_rssi);
-	bus_dmamap_unload(sc->sc_dmat, s->map);
-	m_freem(s->m);
-	s->m = NULL;
-	pool->inflight--;
-	if (cls >= QWZ_AWDL_CLS_UC) {
-		pool->inflight_data--;
-		sc->sc_stat[status == 0 ? QWZ_STAT_PM_OK : QWZ_STAT_PM_FAIL]++;	/* the 21 percent of the M0 record keeps its meaning */
-	}
-	pool->cmp[cls][status < 4 ? status : 4]++;
-	if (qwz_log_ratelimit(&pool->log_cmp, 16, 256) || (status != 0 && qwz_log_ratelimit(&pool->log_cmp_bad, 16, 32)))
-		qwz_log("qwz: awdlp: done %s slot %d status %u ack_rssi %d lat %u us seq %u cookie 0x%x\n", qwz_awdl_cls_name[cls], i,
-		    status, d.ack_rssi, d.lat_us, d.seq, d.cookie);
-	if (status == QWZ_AWDL_ST_DISCARD || status == QWZ_AWDL_ST_INSPECT) {
-		if (pool->disc_run == 0 || now - pool->disc_first_ns > 1000000000ULL) {
-			pool->disc_run = 1;
-			pool->disc_first_ns = now;
-		} else if (++pool->disc_run >= 3 && qwz_awdltx_eff > 0) {
-			qwz_log("qwz: awdlp: preset F%d -> F0: %u completions in a row with status DISCARD or INSPECT within 1 s\n", qwz_awdltx_eff,
-			    pool->disc_run);
-			qwz_awdltx_eff = 0;
-			pool->disc_run = 0;
-			pool->degraded++;
-		}
-	} else
-		pool->disc_run = 0;
-	fn = __atomic_load_n(&pool->done_fn, __ATOMIC_ACQUIRE);
-	if (fn != NULL && (d.cookie != 0 || cls >= QWZ_AWDL_CLS_UC))
-		fn(pool->done_arg, &d);
-}
-
-/*
- * qwz_core_deinit, right after qwz_vif_purge (so after qwz_core_stop and qwz_power_down: the chip is reset, or in the
- * dead and no-link cases its bus mastering is cleared and the DMA hold keeps every freed DMA block allocated): the
- * frames still in flight will never complete. Their mbufs are freed and the slots become free; the maps keep their
- * bounce buffers (the firmware, if one survived, can only read old bytes). No frame can enter a slot again before a
- * full init and an awdltest=6, which come after the late reset has verified the chip (if_qwz_pci.c, qwz_pci_power_up).
- * A DEAD with frames in flight that used a tx_params or OFFCHAN format lowers the rung by one for the rest of the boot.
- */
-void
-qwz_awdl_pool_reap(struct qwz_softc *sc)
-{
-	struct qwz_awdl_pool *pool = &sc->sc_awdl_pool;
-	int i, n = 0, nd = 0, nf = 0, dead;
-
-	if (!pool->ready)
-		return;
-	dead = qwz_is_dead(sc) || QWZ_CRASHED(sc);
-	for (i = 0; i < QWZ_AWDL_POOL; i++) {
-		struct qwz_awdl_slot *s = &pool->slot[i];
-
-		if (s->m == NULL)
-			continue;
-		bus_dmamap_unload(sc->sc_dmat, s->map);
-		m_freem(s->m);
-		s->m = NULL;
-		n++;
-		if (s->cls >= QWZ_AWDL_CLS_UC)
-			nd++;
-		if (s->fmt)
-			nf++;
-	}
-	pool->inflight = pool->inflight_data = 0;
-	pool->disc_run = 0;
-	if (n == 0)
-		return;
-	pool->reaped += n;
-	qwz_log("qwz: awdlp: teardown with %d frame(s) in flight (%d Data, %d with a preset): freed, no completion will come (firmware dead %d)\n",
-	    n, nd, nf, dead);
-	if (dead && nf > 0 && qwz_awdltx_eff >= 2) {
-		qwz_log("qwz: awdlp: preset F%d -> F%d for the rest of this boot: the firmware died with preset frames in flight\n",
-		    qwz_awdltx_eff, qwz_awdltx_eff - 1);
-		qwz_awdltx_eff--;
-		pool->degraded++;
-	}
-}
-
-/* A gate-free snapshot for AirportItlwm's pacing (plain loads). */
-void
-qwz_awdl_lane_info(struct qwz_softc *sc, struct qwz_awdl_lane *li)
-{
-	struct qwz_awdl_pool *pool = &sc->sc_awdl_pool;
-	int freeslots = QWZ_AWDL_POOL - pool->inflight;
-	int room = QWZ_AWDL_POOL - QWZ_AWDL_POOL_SYNC - pool->inflight_data;
-
-	li->state = (!sc->fw_initialized || !sc->sc_awdl_listening || sc->sc_awdl_quiesce || QWZ_CRASHED(sc)) ?
-	    QWZ_AWDL_LANE_DOWN : QWZ_AWDL_LANE_OPEN;
-	li->epoch = sc->sc_fw_epoch;
-	if (freeslots < 0)
-		freeslots = 0;
-	if (room > freeslots)
-		room = freeslots;
-	li->free_slots = (uint32_t)freeslots;
-	li->data_room = room > 0 ? (uint32_t)room : 0;
-	li->eff_tx = (uint32_t)qwz_awdltx_eff;
-}
-
-/*
- * The health sampler (under the gate): the pool's state, the completion tables, and the leak watchdog (a slot is reported, never freed).
- * fix1 (logging L3): printed when a counter, the pool's occupancy or a switch moved since the last print, and at least once a minute (the
- * ages are not part of the signature), as awdlGateLog does; the prefix is 'qwz: awdlp: health', so that the guide's 'qwz: health: awdl'
- * filters keep selecting the awdl[...] line of M0.1 alone.
- */
-void
-qwz_awdl_pool_log(struct qwz_softc *sc)
-{
-	struct qwz_awdl_pool *pool = &sc->sc_awdl_pool;
-	uint64_t now = getnsecuptime();
-	uint32_t old = 0, stuck = 0, sig;
-	int i, c, k, any = 0;
-
-	if (!pool->ready)
-		return;
-	for (i = 0; i < QWZ_AWDL_POOL; i++) {
-		struct qwz_awdl_slot *s = &pool->slot[i];
-		uint32_t age;
-
-		if (s->m == NULL)
-			continue;
-		age = (uint32_t)((now - s->t_ns) / 1000000ULL);
-		if (age > old)
-			old = age;
-		if (age >= QWZ_AWDL_STUCK_MS) {
-			stuck++;
-			if (!s->stuck) {
-				s->stuck = 1;
-				qwz_log("qwz: awdlp: slot %d (%s, desc 0x%x, seq %u) has been in flight for %u ms with no completion: held until the teardown\n",
-				    i, qwz_awdl_cls_name[s->cls], QWZ_AWDL_DESC_BASE + i, s->seq, age);
-			}
-		}
-	}
-	for (c = 0; c < QWZ_AWDL_CLS_MAX; c++)
-		any |= pool->sub[c] != 0;
-	sig = ((uint32_t)pool->inflight * 31 + (uint32_t)pool->inflight_data) * 31 + stuck;
-	sig = ((sig * 31 + pool->reaped) * 31 + pool->stray) * 31 + pool->degraded;
-	sig = sig * 31 + pool->injected;
-	for (c = 0; c < QWZ_AWDL_CLS_MAX; c++) {
-		sig = sig * 31 + pool->sub[c];
-		for (k = 0; k < 5; k++)
-			sig = sig * 31 + pool->cmp[c][k];
-		for (k = 0; k < 4; k++)
-			sig = sig * 31 + pool->ref[c][k];
-	}
-	for (k = 0; k < 3; k++)
-		sig = sig * 31 + pool->fmtn[k];
-	sig = sig * 31 + (uint32_t)(qwz_awdlhyg + 4 * qwz_awdltx + 16 * qwz_awdltx_eff + 64 * qwz_awdlgate + 256 * qwz_awdltxopt +
-	    1024 * (sc->scan.state != ATH12K_SCAN_IDLE));
-	if (pool->log_ns != 0 && sig == pool->log_sig && now - pool->log_ns < 60000000000ULL)
-		return;
-	pool->log_sig = sig;
-	pool->log_ns = now;
-	qwz_log("qwz: awdlp: health[pool=%d/%d data=%d old=%ums stuck=%u reap=%u stray=%u seq=%03x] cfg[hyg=%d tx=%d/%d gate=%d opt=%d scan=%d]\n",
-	    pool->inflight, QWZ_AWDL_POOL, pool->inflight_data, old, stuck, pool->reaped, pool->stray,
-	    pool->seq[0].used ? pool->seq[0].next : 0, qwz_awdlhyg, qwz_awdltx, qwz_awdltx_eff, qwz_awdlgate, qwz_awdltxopt,
-	    sc->scan.state != ATH12K_SCAN_IDLE);
-	if (!any)
-		return;
-	qwz_log("qwz: awdlp: health st[psf=%u/%u/%u/%u/%u mif=%u/%u/%u/%u/%u uc=%u/%u/%u/%u/%u mc=%u/%u/%u/%u/%u]\n",
-	    pool->cmp[0][0], pool->cmp[0][1], pool->cmp[0][2], pool->cmp[0][3], pool->cmp[0][4],
-	    pool->cmp[1][0], pool->cmp[1][1], pool->cmp[1][2], pool->cmp[1][3], pool->cmp[1][4],
-	    pool->cmp[2][0], pool->cmp[2][1], pool->cmp[2][2], pool->cmp[2][3], pool->cmp[2][4],
-	    pool->cmp[3][0], pool->cmp[3][1], pool->cmp[3][2], pool->cmp[3][3], pool->cmp[3][4]);
-	qwz_log("qwz: awdlp: health sub[psf=%u mif=%u uc=%u mc=%u] ref[uc=%u/%u/%u/%u mc=%u/%u/%u/%u sync=%u] fmt[%u/%u/%u] inj=%u deg=%u\n",
-	    pool->sub[0], pool->sub[1], pool->sub[2], pool->sub[3],
-	    pool->ref[2][0], pool->ref[2][1], pool->ref[2][2], pool->ref[2][3],
-	    pool->ref[3][0], pool->ref[3][1], pool->ref[3][2], pool->ref[3][3],
-	    pool->ref[0][0] + pool->ref[0][1] + pool->ref[0][2] + pool->ref[0][3] +
-	    pool->ref[1][0] + pool->ref[1][1] + pool->ref[1][2] + pool->ref[1][3],
-	    pool->fmtn[0], pool->fmtn[1], pool->fmtn[2], pool->injected, pool->degraded);
-}
-
-/*
- * The listen vdev's parameters may have gone while a command waited for a WMI credit with the gate released (a teardown, a
- * DEAD, a quiesce, another firmware epoch, awdltest=7): M0's rule (C17, C22, qwz_awdl_peer_resume), look again before every command.
- */
-static int
-qwz_awdl_vp_gone(struct qwz_softc *sc, uint32_t epoch)
-{
-	return !sc->fw_initialized || QWZ_CRASHED(sc) || sc->sc_awdl_quiesce || sc->sc_fw_epoch != epoch || !qwz_awdltest_up;
-}
-
-/*
- * awdltx >= 2: the listen vdev's parameters, after VDEV_UP (qwz_awdltest_join) or on demand (debug.qwz.awdltest=8).
- * MGMT_RATE is OFDM 12 Mbit/s (the engine's minimum rate; OWL sends at 12); the infra vdev gets 6 Mbit/s. The optional
- * ones come from debug.qwz.awdltxopt: NON_AGG_SW_RETRY_TH 4, and the beacon-miss counts raised so that the
- * BSSID that never beacons stops producing a BEACON_MISS roam event every 6.1 s. A parameter stays set until the
- * vdev is deleted (awdltest=7). ENOTCONN when the vdev is not up or went away meanwhile (see qwz_awdl_vp_gone).
- */
-int
-qwz_awdl_vdev_params(struct qwz_softc *sc, const char *why)
-{
-	static unsigned int vp_calls;	/* fix2 (wmi-R2-2): the lines below (up to three per call) are limited per call: the first 32 calls, then every 16th */
-	struct qwz_vif *tv = &qwz_awdltest_vif;
-	uint8_t pdev_id = sc->pdevs[0].pdev_id;
-	uint32_t epoch = sc->sc_fw_epoch;
-	int ret, first = 0;
-	int logit = qwz_log_ratelimit(&vp_calls, 32, 16);
-
-	if (qwz_awdl_vp_gone(sc, epoch))
-		return ENOTCONN;
-	ret = qwz_wmi_vdev_set_param_cmd(sc, tv->vdev_id, pdev_id, WMI_VDEV_PARAM_MGMT_RATE,
-	    ATH12K_HW_RATE_CODE(ATH12K_HW_RATE_OFDM_12M, 0, WMI_RATE_PREAMBLE_OFDM));
-	if (logit)
-		qwz_log("qwz: awdlp: %s: vdev %u MGMT_RATE 0x%08x (OFDM 12 Mbit/s): %d\n", why, tv->vdev_id,
-		    (unsigned)ATH12K_HW_RATE_CODE(ATH12K_HW_RATE_OFDM_12M, 0, WMI_RATE_PREAMBLE_OFDM), ret);
-	first = ret;
-	if (qwz_awdltxopt & 1) {
-		if (qwz_awdl_vp_gone(sc, epoch))
-			return ENOTCONN;
-		ret = qwz_wmi_vdev_set_param_cmd(sc, tv->vdev_id, pdev_id, WMI_VDEV_PARAM_NON_AGG_SW_RETRY_TH, 4);
-		if (logit)
-			qwz_log("qwz: awdlp: %s: vdev %u NON_AGG_SW_RETRY_TH 4: %d\n", why, tv->vdev_id, ret);
-		if (first == 0)
-			first = ret;
-	}
-	if (qwz_awdltxopt & 2) {
-		static const uint32_t bm[3] = { WMI_VDEV_PARAM_BMISS_COUNT_MAX, WMI_VDEV_PARAM_BMISS_FIRST_BCNT, WMI_VDEV_PARAM_BMISS_FINAL_BCNT };
-		int rb[3] = { 0, 0, 0 }, k;
-
-		for (k = 0; k < 3; k++) {
-			if (qwz_awdl_vp_gone(sc, epoch))
-				return ENOTCONN;
-			rb[k] = qwz_wmi_vdev_set_param_cmd(sc, tv->vdev_id, pdev_id, bm[k], 255);
-		}
-		if (logit)
-			qwz_log("qwz: awdlp: %s: vdev %u BMISS_COUNT_MAX/FIRST_BCNT/FINAL_BCNT 255: %d/%d/%d\n", why, tv->vdev_id, rb[0], rb[1], rb[2]);
-		if (first == 0)
-			first = rb[0] ? rb[0] : rb[1] ? rb[1] : rb[2];
-	}
-	return first;
-}
-
-/*
- * WP4 (M2a), F3: the completion of a Data frame sent as WMI_OFFCHAN_DATA_TX_SEND. It carries no ack_rssi, so the
- * gate's A.2 (c) never opens on it; the pool slot is freed exactly as for a 0x7006 completion.
- */
-void
-qwz_offchan_data_tx_compl_event(struct qwz_softc *sc, struct mbuf *m)
-{
-	const void **tb;
-	const struct qwz_offchan_data_tx_compl_event *ev;
-	struct wmi_mgmt_tx_compl_event c = { 0 };
-
-	tb = qwz_wmi_tlv_parse_alloc(sc, mtod(m, void *), M_PKTLEN(m));
-	if (tb == NULL)
-		return;
-	ev = (const struct qwz_offchan_data_tx_compl_event *)(tb[WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT]);
-	if (ev == NULL) {
-		free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
-		return;
-	}
-	c.desc_id = ev->desc_id;
-	c.status = ev->status;
-	c.pdev_id = ev->pdev_id;
-	/* fix2 (memory-R2-3): the TLV's own length is in the header word before its value, as qwz_pull_mgmt_tx_compl_param_tlv reads it; the policy guarantees 12 bytes */
-	if (FIELD_GET(WMI_TLV_LEN, ((const struct wmi_tlv *)((const uint8_t *)ev - sizeof(struct wmi_tlv)))->header) >= sizeof(*ev))
-		c.ppdu_id = ev->ppdu_id;
-	free(tb, M_DEVBUF, WMI_TAG_MAX * sizeof(*tb));
-	if (c.desc_id >= QWZ_AWDL_DESC_BASE && c.desc_id < QWZ_AWDL_DESC_BASE + QWZ_AWDL_POOL)
-		qwz_awdl_slot_complete(sc, &c);
-}
-#endif /* __APPLE__ */
