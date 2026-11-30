@@ -7,23 +7,6 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-bluetooth:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Fetch Bluetooth firmware (WCN6855 + WCN785x)
-        run: ./bluetooth/scripts/fetch-firmware.sh
-
-      - name: Build BluetoothWCN7850.kext
-        run: ./bluetooth/build.sh
-
-      - name: Upload BluetoothWCN7850.kext
-        uses: actions/upload-artifact@v4
-        with:
-          name: BluetoothWCN7850-wcn6855
-          path: bluetooth/build/BluetoothWCN7850.kext
-
   build-wifi:
     runs-on: macos-latest
     steps:
@@ -32,25 +15,65 @@ jobs:
       - name: Fetch Wi-Fi firmware (WCN6855)
         run: ./wifi/scripts/fetch-firmware.sh
 
-      - name: Build QwzMac.kext
-        id: build_wifi
+      - name: Build QwzMac.kext (initial pass)
+        id: build_pass1
         continue-on-error: true
         run: PRODUCT=QwzMac ./wifi/build.sh
 
+      - name: Auto-apply cxx_casts.py and rebuild if needed
+        id: build_pass2
+        if: steps.build_pass1.outcome == 'failure'
+        continue-on-error: true
+        run: |
+          cd wifi
+          VERSION=$(cat VERSION)
+          MKSDK=$PWD/deps/MacKernelSDK
+          FLAGS=(-arch x86_64 -mmacosx-version-min=13.0 -fapple-kext -mkernel -nostdinc
+            -isystem "$MKSDK/Headers" -isystem itl80211/openbsd -isystem itl80211 -isystem include -iquote itl80211/linux -I qwz -I controller -I firmware -I sae
+            -include controller/PrivateSPI.pch
+            -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -D__PRIVATE_SPI__ -DIEEE80211_STA_ONLY
+            -DITLWM_VERSION="\"$VERSION\"" -DGIT_COMMIT="\"$(git rev-parse --short HEAD 2>/dev/null || echo none)\""
+            -DQWZMAC_VERSION="\"$VERSION\""
+            -x c++ -std=gnu++14 -fno-rtti -fno-exceptions -fno-builtin -fno-common -fno-cxx-exceptions
+            -O2 -g -Wno-deprecated-register -Wno-everything)
+          for pass in 1 2; do
+            echo "=== cxx_casts pass $pass ==="
+            for f in qwz/qwz.c qwz/if_qwz_pci.c; do
+              xcrun clang++ "${FLAGS[@]}" -fdiagnostics-print-source-range-info -ferror-limit=0 -c "$f" -o /dev/null 2> /tmp/diag.txt || true
+              python3 scripts/port/cxx_casts.py /tmp/diag.txt "$f"
+            done
+          done
+          cd ..
+          git diff wifi/qwz/ > qwz-cxx.patch || true
+          PRODUCT=QwzMac ./wifi/build.sh
+
       - name: Dump compiler diagnostics on failure
-        if: steps.build_wifi.outcome == 'failure'
+        if: steps.build_pass1.outcome == 'failure' && steps.build_pass2.outcome == 'failure'
         run: |
           for l in wifi/build/obj-qwzmac/*.log; do
-            if [ -s "$l" ]; then
+            if [ -s "$l" ] && grep -q 'error:' "$l"; then
               echo "=== $l ==="
               cat "$l"
             fi
           done
-          exit 1
+
+      - name: Upload QwzMac diagnostics and patch
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: QwzMac-diagnostics
+          if-no-files-found: ignore
+          path: |
+            qwz-cxx.patch
+            wifi/build/obj-qwzmac/*.log
 
       - name: Upload QwzMac.kext
-        if: steps.build_wifi.outcome == 'success'
+        if: steps.build_pass1.outcome == 'success' || steps.build_pass2.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: QwzMac-wcn6855
           path: wifi/build/QwzMac.kext
+
+      - name: Fail job if QwzMac.kext build failed
+        if: steps.build_pass1.outcome == 'failure' && steps.build_pass2.outcome == 'failure'
+        run: exit 1
