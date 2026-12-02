@@ -1,4 +1,4 @@
-// BluetoothWCN7850 (project QcaBluetooth): loads the RAM patch and NVM into a Qualcomm WCN785x/WCN6855 Bluetooth USB controller
+// BluetoothWCN6855 (project QcaBluetooth): loads the RAM patch and NVM into a Qualcomm WCN785x/WCN6855 Bluetooth USB controller
 // at device match time, so that bluetoothd (with BlueToolFixup) finds a working HCI controller.
 #ifndef BLUETOOTHWCN7850_HPP
 #define BLUETOOTHWCN7850_HPP
@@ -32,8 +32,8 @@ struct qca_device_info {
 // 1 open + version read, 2 set configuration + bulk pipe, 3 rampatch download, 4 NVM download.
 enum { kStageOpen = 1, kStageConfigure = 2, kStageRampatch = 3, kStageNvm = 4 };
 
-class BluetoothWCN7850 : public IOService {
-    OSDeclareDefaultStructors(BluetoothWCN7850)
+class BluetoothWCN6855 : public IOService {
+    OSDeclareDefaultStructors(BluetoothWCN6855)
 
 public:
     IOService *probe(IOService *provider, SInt32 *score) override;

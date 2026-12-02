@@ -1113,12 +1113,12 @@ UInt32 AirportItlwm::outputPacket(mbuf_t m, void *param)
 
 const OSString * AirportItlwm::newVendorString() const
 {
-    return OSString::withCString("Apple");
+    return OSString::withCString("Qualcomm");
 }
 
 const OSString * AirportItlwm::newModelString() const
 {
-    return OSString::withCString(fHalService->getDriverInfo()->getFirmwareName());
+    return OSString::withCString("Qualcomm FastConnect 6900 (WCN6855)");
 }
 
 IOReturn AirportItlwm::getHardwareAddress(IOEthernetAddress *addrP)

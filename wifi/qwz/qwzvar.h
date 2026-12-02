@@ -1775,6 +1775,8 @@ struct qwz_vif {
 
 	bool is_started;
 	bool is_up;
+	uint32_t chan_mode;
+	uint32_t chan_cfreq1;
 	bool ftm_responder;
 	bool spectral_enabled;
 	bool ps;

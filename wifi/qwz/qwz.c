@@ -58,6 +58,9 @@
 #include "qwz_mon.h"
 #include "qwz_signal.h"
 #include "qwz_awdlx.h"
+#ifdef AIRPORT_WCL
+#include "WCL/WCL.hpp"
+#endif
 
 /* XXX linux porting goo */
 #ifdef __LP64__
@@ -154,6 +157,7 @@ int qwz_deauth(struct qwz_softc *);
 int qwz_assoc(struct qwz_softc *);
 int qwz_run(struct qwz_softc *);
 int qwz_run_stop(struct qwz_softc *);
+void qwz_mac_setup_he_cap(struct qwz_softc *, struct qwz_pdev *);
 
 struct ieee80211_node *
 qwz_node_alloc(struct ieee80211com *ic)
@@ -287,6 +291,10 @@ qwz_init(struct ifnet *ifp)
 		    ((struct arpcom *)ifp)->ac_enaddr);
 	} else {
 		sc->attached = 1;
+
+		/* With itlwm_he=1, populate HE caps before channel_init so MODE_11AX / C_HE are enabled. */
+		if (sc->num_radios > 0)
+			qwz_mac_setup_he_cap(sc, &sc->pdevs[0]);
 
 		/* Configure channel information obtained from firmware. */
 		ieee80211_channel_init(ifp);
@@ -1156,6 +1164,14 @@ qwz_newstate_task(void *arg)
 				splx(s);
 				return;
 			}
+#ifdef AIRPORT_WCL
+			if (ic->ic_wcl_scan_idle && !ic->ic_wcl_scan_requested &&
+			    !ic->ic_wcl_join_requested) {
+				refcnt_rele_wake(&sc->task_refs);
+				splx(s);
+				return;
+			}
+#endif
 			/* Firmware is no longer scanning. Do another scan. */
 			goto next_scan;
 		}
@@ -1216,10 +1232,21 @@ qwz_newstate_task(void *arg)
 		break;
 
 	case IEEE80211_S_SCAN:
+#ifdef AIRPORT_WCL
+		if (ostate > IEEE80211_S_SCAN && !ic->ic_wcl_scan_requested &&
+		    !ic->ic_wcl_join_requested) {
+			ieee80211_reset_scan(ifp);
+			ic->ic_wcl_scan_idle = true;
+			goto scan_entered;
+		}
+#endif
 next_scan:
 		err = qwz_scan(sc, 0);
 		if (err)
 			break;
+#ifdef AIRPORT_WCL
+scan_entered:
+#endif
 		if (ifp->if_flags & IFF_DEBUG)
 			printf("%s: %s -> %s\n", ifp->if_xname,
 			    ieee80211_state_name[ic->ic_state],
@@ -13080,7 +13107,9 @@ qwz_init_channels(struct qwz_softc *sc, struct cur_regulatory_info *reg_info)
 			} else {
 				chan->ic_freq = freq;
 				chan->ic_flags = IEEE80211_CHAN_A |
-				    IEEE80211_CHAN_HT;
+				    IEEE80211_CHAN_HT |
+				    IEEE80211_CHAN_VHT |
+				    IEEE80211_CHAN_VHT80;
 				if (!(rule->flags & REGULATORY_CHAN_NO_HT40))
 					chan->ic_flags |= IEEE80211_CHAN_40MHZ;
 				if (rule->flags & (REGULATORY_CHAN_RADAR |
@@ -13149,6 +13178,8 @@ qwz_init_channels_world(struct qwz_softc *sc)
 			    IEEE80211_CHAN_5GHZ);
 			chan->ic_flags = IEEE80211_CHAN_A |
 			    IEEE80211_CHAN_HT |
+			    IEEE80211_CHAN_VHT |
+			    IEEE80211_CHAN_VHT80 |
 			    IEEE80211_CHAN_PASSIVE;
 		}
 	}
@@ -16391,7 +16422,9 @@ qwz_dp_tx_complete_msdu(struct qwz_softc *sc, struct dp_tx_ring *tx_ring,
 		if (qwz_mac_hw_ratecode_to_legacy_rate(tx_data->ni, mcs, pkt_type,
 		    &rateidx, &rate) == 0)
 			tx_data->ni->ni_txrate = rateidx;
-	} else if (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11N)
+	} else if (pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11N ||
+	    pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11AC ||
+	    pkt_type == HAL_TX_RATE_STATS_PKT_TYPE_11AX)
 		tx_data->ni->ni_txmcs = mcs;
 
 	/*
@@ -17220,7 +17253,58 @@ void
 qwz_dp_rx_h_rate(struct qwz_softc *sc, struct hal_rx_desc *rx_desc,
     struct ieee80211_rxinfo *rxi)
 {
-	/* TODO */
+	/* MCS 0-9 at 20 MHz, one stream, long GI, in kbit/s. */
+	static const uint32_t mcs_kbps[] = { 6500, 13000, 19500, 26000,
+	    39000, 52000, 58500, 65000, 78000, 86700 };
+	static const uint16_t bw_nsd[] = { 52, 108, 234, 468 };
+	static const uint32_t he_mcs_kbps[] = { 8600, 17200, 25800,
+	    34400, 51600, 68800, 77400, 86000, 103200, 114700,
+	    129000, 143400 };
+	static const uint16_t he_bw_nsd[] = { 234, 468, 980, 1960 };
+	uint8_t pkt_type, mcs, nss, bw, sgi;
+	uint32_t kbps;
+
+	pkt_type = qwz_dp_rx_h_msdu_start_pkt_type(sc, rx_desc);
+	mcs = qwz_dp_rx_h_msdu_start_rate_mcs(sc, rx_desc);
+	nss = qwz_dp_rx_h_msdu_start_nss(sc, rx_desc);
+	bw = qwz_dp_rx_h_msdu_start_rx_bw(sc, rx_desc);
+	sgi = qwz_dp_rx_h_msdu_start_sgi(sc, rx_desc);
+
+	switch (pkt_type) {
+	case HAL_TX_RATE_STATS_PKT_TYPE_11N:
+		if (mcs > 7 || nss == 0 || bw > RX_MSDU_START_RECV_BW_40MHZ)
+			return;
+		sc->sc_rx_rate_mcs = mcs + 8 * (nss - 1);
+		break;
+	case HAL_TX_RATE_STATS_PKT_TYPE_11AC:
+		if (mcs > 9 || nss == 0 || bw > RX_MSDU_START_RECV_BW_160MHZ)
+			return;
+		sc->sc_rx_rate_mcs = mcs;
+		break;
+	case HAL_TX_RATE_STATS_PKT_TYPE_11AX:
+		if (mcs > 11 || nss == 0 || bw > RX_MSDU_START_RECV_BW_160MHZ)
+			return;
+		sc->sc_rx_rate_mcs = mcs;
+		kbps = he_mcs_kbps[mcs] * nss * he_bw_nsd[bw] / 234;
+		if (sgi == RX_MSDU_START_SGI_1_6_US)
+			kbps = kbps * 17 / 18;
+		else if (sgi == RX_MSDU_START_SGI_3_2_US)
+			kbps = kbps * 17 / 20;
+		sc->sc_rx_rate_kbps = kbps;
+		sc->sc_rx_rate_nss = nss;
+		sc->sc_rx_rate_sgi = (sgi == RX_MSDU_START_SGI_0_8_US);
+		return;
+	default:
+		/* Ignore legacy multicast/beacon frames so they don't clobber link rate. */
+		return;
+	}
+
+	kbps = mcs_kbps[mcs] * nss * bw_nsd[bw] / 52;
+	if (sgi == RX_MSDU_START_SGI_0_4_US)
+		kbps = kbps * 10 / 9;
+	sc->sc_rx_rate_kbps = kbps;
+	sc->sc_rx_rate_nss = nss;
+	sc->sc_rx_rate_sgi = (sgi == RX_MSDU_START_SGI_0_4_US);
 }
 
 void
@@ -20047,8 +20131,8 @@ qwz_wmi_send_peer_assoc_cmd(struct qwz_softc *sc, uint8_t pdev_id,
 		    WMI_TAG_HE_RATE_SET) |
 		    FIELD_PREP(WMI_TLV_LEN, sizeof(*he_mcs) - TLV_HDR_SIZE);
 
-		he_mcs->rx_mcs_set = param->peer_he_tx_mcs_set[i];
-		he_mcs->tx_mcs_set = param->peer_he_rx_mcs_set[i];
+		he_mcs->rx_mcs_set = param->peer_he_rx_mcs_set[i];
+		he_mcs->tx_mcs_set = param->peer_he_tx_mcs_set[i];
 		ptr = (uint8_t *)ptr + (sizeof(*he_mcs));
 	}
 
@@ -23514,12 +23598,207 @@ qwz_set_antenna(struct qwz_pdev *pdev, uint32_t tx_ant, uint32_t rx_ant)
 	}
 
 	sc->num_rx_chains = qwz_get_num_chains(rx_ant);
-#if 0
-	/* Reload HT/VHT/HE capability */
-	ath11k_mac_setup_ht_vht_cap(ar, &ar->pdev->cap, NULL);
-	ath11k_mac_setup_he_cap(ar, &ar->pdev->cap);
-#endif
+
+	/* Reload HT/VHT capability (2x2 MIMO + 802.11ac VHT80). */
+	{
+		struct ieee80211com *ic = &sc->sc_ic;
+		struct ath11k_pdev_cap *cap = &pdev->cap;
+		uint32_t ht_cap = 0, vht_cap = cap->vht_cap, stbc;
+		uint16_t rxmcs_map = 0, txmcs_map = 0;
+		int i, subfer, subfee, sound_dim;
+
+		for (i = 0; i < sc->num_rx_chains && i < (int)nitems(ic->ic_sup_mcs); i++)
+			ic->ic_sup_mcs[i] = 0xff;
+
+		if (cap->supported_bands & WMI_HOST_WLAN_5G_CAP)
+			ht_cap = cap->band[1].ht_cap_info;
+		else if (cap->supported_bands & WMI_HOST_WLAN_2G_CAP)
+			ht_cap = cap->band[0].ht_cap_info;
+
+		ic->ic_htcaps &= ~(IEEE80211_HTCAP_LDPC | IEEE80211_HTCAP_TXSTBC |
+		    IEEE80211_HTCAP_RXSTBC_MASK);
+		if (ht_cap & WMI_HT_CAP_RX_LDPC)
+			ic->ic_htcaps |= IEEE80211_HTCAP_LDPC;
+		if ((ht_cap & WMI_HT_CAP_TX_STBC) && sc->num_tx_chains > 1)
+			ic->ic_htcaps |= IEEE80211_HTCAP_TXSTBC;
+		if (ht_cap & WMI_HT_CAP_RX_STBC) {
+			stbc = (ht_cap & WMI_HT_CAP_RX_STBC) >>
+			    WMI_HT_CAP_RX_STBC_MASK_SHIFT;
+			ic->ic_htcaps |= (stbc << IEEE80211_HTCAP_RXSTBC_SHIFT) &
+			    IEEE80211_HTCAP_RXSTBC_MASK;
+		}
+
+		ic->ic_vhtcaps = 0;
+		ic->ic_flags &= ~IEEE80211_F_VHTON;
+		if ((cap->supported_bands & WMI_HOST_WLAN_5G_CAP) && vht_cap != 0) {
+			subfer = !!(vht_cap & IEEE80211_VHTCAP_SU_BEAMFORMER_CAPABLE);
+			subfee = !!(vht_cap & IEEE80211_VHTCAP_SU_BEAMFORMEE_CAPABLE);
+			if (sc->num_tx_chains < 2) {
+				vht_cap &= ~IEEE80211_VHTCAP_SU_BEAMFORMER_CAPABLE;
+				subfer = 0;
+			}
+			if (!subfer)
+				vht_cap &= ~IEEE80211_VHTCAP_MU_BEAMFORMER_CAPABLE;
+			if (!subfee)
+				vht_cap &= ~IEEE80211_VHTCAP_MU_BEAMFORMEE_CAPABLE;
+			sound_dim = (vht_cap & IEEE80211_VHTCAP_SOUNDING_DIMENSIONS_MASK) >>
+			    IEEE80211_VHTCAP_SOUNDING_DIMENSIONS_SHIFT;
+			vht_cap &= ~IEEE80211_VHTCAP_SOUNDING_DIMENSIONS_MASK;
+			if (subfer) {
+				if (sound_dim > sc->num_tx_chains - 1)
+					sound_dim = sc->num_tx_chains - 1;
+				vht_cap |= sound_dim <<
+				    IEEE80211_VHTCAP_SOUNDING_DIMENSIONS_SHIFT;
+			}
+			if (!subfee)
+				vht_cap &= ~IEEE80211_VHTCAP_BEAMFORMEE_STS_MASK;
+
+			vht_cap &= ~IEEE80211_VHTCAP_SUPP_CHAN_WIDTH_MASK;
+			vht_cap &= ~IEEE80211_VHTCAP_SHORT_GI_160;
+			if (sc->num_tx_chains <= 1)
+				vht_cap &= ~IEEE80211_VHTCAP_TXSTBC;
+
+			for (i = 0; i < 8; i++) {
+				txmcs_map |= (i < sc->num_tx_chains ?
+				    IEEE80211_VHT_MCS_SUPPORT_0_9 :
+				    IEEE80211_VHT_MCS_NOT_SUPPORTED) << (i * 2);
+				rxmcs_map |= (i < sc->num_rx_chains ?
+				    IEEE80211_VHT_MCS_SUPPORT_0_9 :
+				    IEEE80211_VHT_MCS_NOT_SUPPORTED) << (i * 2);
+			}
+
+			ic->ic_vhtcaps = vht_cap;
+			ic->ic_vht_rx_mcs_map = htole16(rxmcs_map);
+			ic->ic_vht_tx_mcs_map = htole16(txmcs_map);
+			ic->ic_vht_rx_highest = 0;
+			ic->ic_vht_tx_highest = 0;
+			memset(ic->ic_vht_sup_mcs, 0, sizeof(ic->ic_vht_sup_mcs));
+			for (i = 0; i < sc->num_rx_chains && i < (int)nitems(ic->ic_vht_sup_mcs); i++)
+				ic->ic_vht_sup_mcs[i] = 0x03ff;
+
+			if ((ic->ic_userflags & IEEE80211_F_NOVHT) == 0)
+				ic->ic_flags |= IEEE80211_F_VHTON;
+
+			qwz_log("qwz: 802.11ac: fw ht_cap 0x%x vht_cap 0x%x -> htcaps 0x%x vhtcaps 0x%x, %d tx / %d rx chains\n",
+			    ht_cap, cap->vht_cap, ic->ic_htcaps, ic->ic_vhtcaps,
+			    sc->num_tx_chains, sc->num_rx_chains);
+		}
+	}
+	qwz_mac_setup_he_cap(sc, pdev);
 	return 0;
+}
+
+void
+qwz_gen_ppe_thresh(struct ath11k_ppe_threshold *fw_ppet, uint8_t *he_ppet)
+{
+	uint32_t numss_m1 = fw_ppet->numss_m1;
+	uint32_t nss;
+	int ru, i;
+	uint8_t bit = 7;
+
+	if (numss_m1 > PSOC_HOST_MAX_NUM_SS - 1)
+		numss_m1 = PSOC_HOST_MAX_NUM_SS - 1;
+
+	he_ppet[0] = numss_m1 & IEEE80211_PPE_THRES_NSS_MASK;
+	he_ppet[0] |= (fw_ppet->ru_bit_mask <<
+	    IEEE80211_PPE_THRES_RU_INDEX_BITMASK_POS) &
+	    IEEE80211_PPE_THRES_RU_INDEX_BITMASK_MASK;
+	for (nss = 0; nss <= numss_m1; nss++) {
+		for (ru = 0; ru < 4; ru++) {
+			uint8_t val;
+
+			if ((fw_ppet->ru_bit_mask & BIT(ru)) == 0)
+				continue;
+			val = (fw_ppet->ppet16_ppet8_ru3_ru0[nss] >> (ru * 6)) & 0x3f;
+			val = (uint8_t)(((val >> 3) & 0x7) | ((val & 0x7) << 3));
+			for (i = 5; i >= 0; i--) {
+				he_ppet[bit / 8] |= (uint8_t)
+				    (((val >> i) & 0x1) << ((bit % 8)));
+				bit++;
+			}
+		}
+	}
+}
+
+void
+qwz_mac_setup_he_cap(struct qwz_softc *sc, struct qwz_pdev *pdev)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ath11k_pdev_cap *cap = &pdev->cap;
+	struct ath11k_band_cap *band = NULL, *band2g = NULL;
+	struct ieee80211_he_cap_elem *he = &ic->ic_he_cap_elem;
+	uint16_t txmcs_map = 0, rxmcs_map = 0;
+	int i, ntx, nrx;
+
+	if ((ic->ic_userflags & IEEE80211_F_HEON) == 0)
+		return;
+
+	if (cap->supported_bands & WMI_HOST_WLAN_5G_CAP) {
+		band = &cap->band[1];
+		if (cap->supported_bands & WMI_HOST_WLAN_2G_CAP)
+			band2g = &cap->band[0];
+	} else if (cap->supported_bands & WMI_HOST_WLAN_2G_CAP)
+		band = &cap->band[0];
+
+	if (band == NULL || (band->he_cap_info[0] == 0 &&
+	    band->he_cap_info[1] == 0 && band->he_cap_phy_info[0] == 0 &&
+	    band->he_cap_phy_info[1] == 0 && band->he_cap_phy_info[2] == 0)) {
+		qwz_log("%s: 802.11ax: firmware reports no HE capabilities; HE stays off\n",
+		    sc->sc_dev.dv_xname);
+		return;
+	}
+
+	ntx = (int)hweight32(cap->tx_chain_mask);
+	nrx = (int)hweight32(cap->rx_chain_mask);
+	if (ntx < 1)
+		ntx = 1;
+	if (nrx < 1)
+		nrx = 1;
+
+	memset(he, 0, sizeof(*he));
+	memcpy(he->mac_cap_info, band->he_cap_info, sizeof(he->mac_cap_info));
+	memcpy(he->phy_cap_info, band->he_cap_phy_info, sizeof(he->phy_cap_info));
+
+	if (band2g != NULL)
+		he->phy_cap_info[0] |=
+		    ((const uint8_t *)band2g->he_cap_phy_info)[0] &
+		    IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
+
+	he->mac_cap_info[1] &= IEEE80211_HE_MAC_CAP1_TF_MAC_PAD_DUR_MASK;
+	he->phy_cap_info[0] &=
+	    IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G |
+	    IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G;
+	he->phy_cap_info[5] &=
+	    ~IEEE80211_HE_PHY_CAP5_BEAMFORMEE_NUM_SND_DIM_UNDER_80MHZ_MASK;
+	he->phy_cap_info[5] |= ntx - 1;
+
+	he->mac_cap_info[0] &= ~(IEEE80211_HE_MAC_CAP0_TWT_RES |
+	    IEEE80211_HE_MAC_CAP0_TWT_REQ);
+	he->phy_cap_info[9] |=
+	    IEEE80211_HE_PHY_CAP9_TX_1024_QAM_LESS_THAN_242_TONE_RU;
+
+	for (i = 0; i < 8; i++) {
+		txmcs_map |= (i < ntx ? IEEE80211_HE_MCS_SUPPORT_0_11 :
+		    IEEE80211_HE_MCS_NOT_SUPPORTED) << (i * 2);
+		rxmcs_map |= (i < nrx ? IEEE80211_HE_MCS_SUPPORT_0_11 :
+		    IEEE80211_HE_MCS_NOT_SUPPORTED) << (i * 2);
+	}
+	ic->ic_he_mcs_nss_supp.rx_mcs_80 = htole16(rxmcs_map);
+	ic->ic_he_mcs_nss_supp.tx_mcs_80 = htole16(txmcs_map);
+	ic->ic_he_mcs_nss_supp.rx_mcs_160 = htole16(0xffff);
+	ic->ic_he_mcs_nss_supp.tx_mcs_160 = htole16(0xffff);
+	ic->ic_he_mcs_nss_supp.rx_mcs_80p80 = htole16(0xffff);
+	ic->ic_he_mcs_nss_supp.tx_mcs_80p80 = htole16(0xffff);
+
+	memset(ic->ic_ppe_thres, 0, sizeof(ic->ic_ppe_thres));
+	if (he->phy_cap_info[6] & IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT)
+		qwz_gen_ppe_thresh(&band->he_ppet, ic->ic_ppe_thres);
+
+	ic->ic_flags |= IEEE80211_F_HEON;
+	qwz_log("%s: 802.11ax: HE80 enabled (%d tx / %d rx chains, mcs rx 0x%04x tx 0x%04x)\n",
+	    sc->sc_dev.dv_xname, ntx, nrx,
+	    le16toh(ic->ic_he_mcs_nss_supp.rx_mcs_80),
+	    le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80));
 }
 
 int
@@ -24062,8 +24341,50 @@ qwz_mac_vdev_start_restart(struct qwz_softc *sc, struct qwz_vif *arvif,
 	arg.channel.band_center_freq1 = chan->ic_freq;
 	arg.channel.band_center_freq2 = chan->ic_freq;
 
-	/* Deduce a legacy mode based on the channel characteristics. */
-	if (ieee80211_node_supports_ht(ic->ic_bss) &&
+	/* Deduce channel width and phy mode (supports VHT80/40/20 + HT40/20). */
+	if ((ic->ic_bss->ni_flags & IEEE80211_NODE_VHT) &&
+	    IEEE80211_IS_CHAN_5GHZ(chan) &&
+	    (chan->ic_flags & IEEE80211_CHAN_VHT)) {
+		arg.channel.allow_ht = 1;
+		arg.channel.allow_vht = 1;
+		switch (ic->ic_bss->ni_chw) {
+		case IEEE80211_CHAN_WIDTH_80:
+		case IEEE80211_CHAN_WIDTH_80P80:
+		case IEEE80211_CHAN_WIDTH_160: {
+			arg.channel.mode = MODE_11AC_VHT80;
+			if (chan->ic_center_freq1 == 0) {
+				int ch = (chan->ic_freq - 5000) / 5;
+				int base = (ch >= 149) ? (149 + ((ch - 149) / 16) * 16) : (36 + ((ch - 36) / 16) * 16);
+				arg.channel.band_center_freq1 = 5000 + (base + 6) * 5;
+			} else if (ic->ic_bss->ni_chw == IEEE80211_CHAN_WIDTH_160) {
+				arg.channel.band_center_freq1 =
+				    chan->ic_freq > chan->ic_center_freq1 ?
+				    chan->ic_center_freq1 + 40 :
+				    chan->ic_center_freq1 - 40;
+			} else {
+				arg.channel.band_center_freq1 = chan->ic_center_freq1;
+			}
+			break;
+		}
+		case IEEE80211_CHAN_WIDTH_40:
+			if (IEEE80211_CHAN_40MHZ_ALLOWED(chan) &&
+			    ieee80211_node_supports_ht_chan40(ic->ic_bss))
+				sco = ic->ic_bss->ni_htop0 & IEEE80211_HTOP0_SCO_MASK;
+			if (sco == IEEE80211_HTOP0_SCO_SCA) {
+				arg.channel.band_center_freq1 = chan->ic_freq + 10;
+				arg.channel.mode = MODE_11AC_VHT40;
+			} else if (sco == IEEE80211_HTOP0_SCO_SCB) {
+				arg.channel.band_center_freq1 = chan->ic_freq - 10;
+				arg.channel.mode = MODE_11AC_VHT40;
+			} else {
+				arg.channel.mode = MODE_11AC_VHT20;
+			}
+			break;
+		default:
+			arg.channel.mode = MODE_11AC_VHT20;
+			break;
+		}
+	} else if (ieee80211_node_supports_ht(ic->ic_bss) &&
 	    (chan->ic_flags & IEEE80211_CHAN_HT)) {
 		arg.channel.allow_ht = 1;
 		if (IEEE80211_CHAN_40MHZ_ALLOWED(chan) &&
@@ -24087,6 +24408,34 @@ qwz_mac_vdev_start_restart(struct qwz_softc *sc, struct qwz_vif *arvif,
 		arg.channel.mode = MODE_11G;
 	else
 		arg.channel.mode = MODE_11B;
+
+	if ((ic->ic_flags & IEEE80211_F_HEON) &&
+	    (ic->ic_bss->ni_flags & IEEE80211_NODE_HE)) {
+		arg.channel.allow_he = 1;
+		switch (arg.channel.mode) {
+		case MODE_11AC_VHT80:
+			arg.channel.mode = MODE_11AX_HE80;
+			break;
+		case MODE_11AC_VHT40:
+		case MODE_11NA_HT40:
+			arg.channel.mode = MODE_11AX_HE40;
+			break;
+		case MODE_11AC_VHT20:
+		case MODE_11NA_HT20:
+		case MODE_11A:
+			arg.channel.mode = MODE_11AX_HE20;
+			break;
+		case MODE_11NG_HT40:
+			arg.channel.mode = MODE_11AX_HE40_2G;
+			break;
+		case MODE_11NG_HT20:
+		case MODE_11G:
+			arg.channel.mode = MODE_11AX_HE20_2G;
+			break;
+		default:
+			break;
+		}
+	}
 
 	arg.channel.min_power = 0;
 	arg.channel.max_power = 20; /* XXX */
@@ -24149,6 +24498,9 @@ qwz_mac_vdev_start_restart(struct qwz_softc *sc, struct qwz_vif *arvif,
 
 	if (!restart)
 		sc->num_started_vdevs++;
+	arvif->is_started = true;
+	arvif->chan_mode = arg.channel.mode;
+	arvif->chan_cfreq1 = arg.channel.band_center_freq1;
 
 	DNPRINTF(QWZ_D_MAC, "%s: vdev %d started\n", __func__, arvif->vdev_id);
 
@@ -26027,13 +26379,13 @@ qwz_wmi_start_scan_init(struct qwz_softc *sc, struct scan_req_params *arg)
 		arg->scan_priority = WMI_SCAN_PRIORITY_MEDIUM;
 	else
 		arg->scan_priority = WMI_SCAN_PRIORITY_LOW;
-	arg->dwell_time_active = 50;
+	arg->dwell_time_active = 35;
 	arg->dwell_time_active_2g = 0;
-	arg->dwell_time_passive = 150;
+	arg->dwell_time_passive = 110;
 	arg->dwell_time_active_6g = 40;
 	arg->dwell_time_passive_6g = 30;
-	arg->min_rest_time = 50;
-	arg->max_rest_time = 500;
+	arg->min_rest_time = 25;
+	arg->max_rest_time = 100;
 	arg->repeat_probe_time = 0;
 	arg->probe_spacing_time = 0;
 	arg->idle_time = 0;
@@ -26275,7 +26627,7 @@ qwz_scan(struct qwz_softc *sc, int bgscan)
 	struct ieee80211_channel *chan, *lastc;
 	int ret = 0, num_channels, i;
 	uint32_t scan_timeout;
-	int scan_2ghz = 1, scan_5ghz = 1;
+	int scan_2ghz = 1, scan_5ghz = 1, join_hint = 0;
 
 	/*
 	 * TODO Will we need separate scan iterations on devices with
@@ -26330,6 +26682,43 @@ qwz_scan(struct qwz_softc *sc, int bgscan)
 	arg->vdev_id = arvif->vdev_id;
 	arg->scan_id = ATH11K_SCAN_ID;
 
+#ifdef AIRPORT_WCL
+	if (ic->ic_wcl_join_requested && !ic->ic_wcl_scan_requested && !bgscan) {
+		const int named = ic->ic_wcl_join_chan;
+
+		ic->ic_wcl_join_chan = 0;
+		if (named > 0 && named <= IEEE80211_CHAN_MAX &&
+		    ic->ic_channels[named].ic_flags != 0)
+			join_hint = named;
+	}
+
+	if (ic->ic_wcl_scan_requested &&
+	    AirportWCL::scanUsesProbes(true, ic->ic_wcl_scan_active)) {
+		if (ic->ic_wcl_scan_ssid_count > 0 &&
+		    ic->ic_wcl_scan_ssid_count <= nitems(ic->ic_wcl_scan_ssids) &&
+		    ic->ic_wcl_scan_ssid_count <= nitems(arg->ssid)) {
+			arg->num_ssids = ic->ic_wcl_scan_ssid_count;
+			for (unsigned j = 0; j < arg->num_ssids; ++j) {
+				arg->ssid[j].length = ic->ic_wcl_scan_ssid_lengths[j];
+				if (arg->ssid[j].length > sizeof(arg->ssid[j].ssid)) {
+					ret = EINVAL;
+					goto exit;
+				}
+				memcpy(arg->ssid[j].ssid, ic->ic_wcl_scan_ssids[j], arg->ssid[j].length);
+				if (arg->ssid[j].length == 0)
+					arg->scan_f_bcast_probe = 1;
+			}
+		} else if (ic->ic_wcl_scan_ssid_length > 0 &&
+		    ic->ic_wcl_scan_ssid_length <= IEEE80211_NWID_LEN) {
+			arg->num_ssids = 1;
+			arg->ssid[0].length = ic->ic_wcl_scan_ssid_length;
+			memcpy(&arg->ssid[0].ssid, ic->ic_wcl_scan_ssid,
+			    ic->ic_wcl_scan_ssid_length);
+		}
+	} else if (ic->ic_wcl_scan_requested) {
+		arg->scan_flags |= WMI_SCAN_FLAG_PASSIVE;
+	} else
+#endif
 	if (ic->ic_des_esslen != 0) {
 		arg->num_ssids = 1;
 		arg->ssid[0].length  = ic->ic_des_esslen;
@@ -26351,6 +26740,18 @@ qwz_scan(struct qwz_softc *sc, int bgscan)
 			scan_5ghz = 0;
 	}
 
+	if (join_hint) {
+		const struct ieee80211_channel *named = &ic->ic_channels[join_hint];
+		if ((!scan_2ghz && IEEE80211_IS_CHAN_2GHZ(named)) ||
+		    (!scan_5ghz && IEEE80211_IS_CHAN_5GHZ(named)) ||
+		    ieee80211_mhz2ieee(named->ic_freq, 0) != join_hint) {
+			join_hint = 0;
+		} else {
+			arg->dwell_time_active = 120;
+			arg->dwell_time_passive = 160;
+		}
+	}
+
 	lastc = &ic->ic_channels[IEEE80211_CHAN_MAX];
 	num_channels = 0;
 	for (chan = &ic->ic_channels[1]; chan <= lastc; chan++) {
@@ -26359,6 +26760,14 @@ qwz_scan(struct qwz_softc *sc, int bgscan)
 		if ((!scan_2ghz && IEEE80211_IS_CHAN_2GHZ(chan)) ||
 		    (!scan_5ghz && IEEE80211_IS_CHAN_5GHZ(chan)))
 			continue;
+		if (join_hint && ieee80211_mhz2ieee(chan->ic_freq, 0) != join_hint)
+			continue;
+#ifdef AIRPORT_WCL
+		if (!AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels,
+		    ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted,
+		    ieee80211_mhz2ieee(chan->ic_freq, 0)))
+			continue;
+#endif
 		num_channels++;
 	}
 	if (num_channels) {
@@ -26378,6 +26787,14 @@ qwz_scan(struct qwz_softc *sc, int bgscan)
 			if ((!scan_2ghz && IEEE80211_IS_CHAN_2GHZ(chan)) ||
 			    (!scan_5ghz && IEEE80211_IS_CHAN_5GHZ(chan)))
 				continue;
+			if (join_hint && ieee80211_mhz2ieee(chan->ic_freq, 0) != join_hint)
+				continue;
+#ifdef AIRPORT_WCL
+			if (!AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels,
+			    ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted,
+			    ieee80211_mhz2ieee(chan->ic_freq, 0)))
+				continue;
+#endif
 			if (isset(sc->wmi.svc_map,
 			    WMI_TLV_SERVICE_SCAN_CONFIG_PER_CHANNEL)) {
 				arg->chan_list[i++] = chan->ic_freq &
@@ -26911,7 +27328,72 @@ qwz_peer_assoc_h_phymode(struct qwz_softc *sc, struct ieee80211_node *ni,
 	enum wmi_phy_mode phymode;
 	uint8_t sco;
 
-	if (ni->ni_flags & IEEE80211_NODE_HT) {
+	if (ni->ni_flags & IEEE80211_NODE_HE) {
+		int width = 20;
+		switch (ni->ni_chw) {
+		case IEEE80211_CHAN_WIDTH_80:
+		case IEEE80211_CHAN_WIDTH_80P80:
+		case IEEE80211_CHAN_WIDTH_160:
+			width = 80;
+			break;
+		case IEEE80211_CHAN_WIDTH_40:
+			width = 40;
+			break;
+		default:
+			width = 20;
+			break;
+		}
+		if (sc->sc_vif.is_started) {
+			int vw = (sc->sc_vif.chan_mode == MODE_11AX_HE80 ||
+			     sc->sc_vif.chan_mode == MODE_11AC_VHT80) ? 80 :
+			    (sc->sc_vif.chan_mode == MODE_11AX_HE40 ||
+			     sc->sc_vif.chan_mode == MODE_11AX_HE40_2G ||
+			     sc->sc_vif.chan_mode == MODE_11AC_VHT40 ||
+			     sc->sc_vif.chan_mode == MODE_11NA_HT40 ||
+			     sc->sc_vif.chan_mode == MODE_11NG_HT40) ? 40 : 20;
+			if (width > vw)
+				width = vw;
+		}
+		if (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan))
+			phymode = width >= 40 ? MODE_11AX_HE40_2G : MODE_11AX_HE20_2G;
+		else if (width >= 80)
+			phymode = MODE_11AX_HE80;
+		else if (width >= 40)
+			phymode = MODE_11AX_HE40;
+		else
+			phymode = MODE_11AX_HE20;
+	} else if (ni->ni_flags & IEEE80211_NODE_VHT) {
+		int width = 20;
+		switch (ni->ni_chw) {
+		case IEEE80211_CHAN_WIDTH_80:
+		case IEEE80211_CHAN_WIDTH_80P80:
+		case IEEE80211_CHAN_WIDTH_160:
+			width = 80;
+			break;
+		case IEEE80211_CHAN_WIDTH_40:
+			width = 40;
+			break;
+		default:
+			width = 20;
+			break;
+		}
+		if (sc->sc_vif.is_started) {
+			int vw = (sc->sc_vif.chan_mode == MODE_11AC_VHT80) ? 80 :
+			    (sc->sc_vif.chan_mode == MODE_11AC_VHT40 ||
+			     sc->sc_vif.chan_mode == MODE_11NA_HT40 ||
+			     sc->sc_vif.chan_mode == MODE_11NG_HT40) ? 40 : 20;
+			if (width > vw)
+				width = vw;
+		}
+		if (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan))
+			phymode = width >= 40 ? MODE_11AC_VHT40 : MODE_11AC_VHT20;
+		else if (width >= 80)
+			phymode = MODE_11AC_VHT80;
+		else if (width >= 40)
+			phymode = MODE_11AC_VHT40;
+		else
+			phymode = MODE_11AC_VHT20;
+	} else if (ni->ni_flags & IEEE80211_NODE_HT) {
 		sco = IEEE80211_HTOP0_SCO_SCN;
 		if (IEEE80211_CHAN_40MHZ_ALLOWED(ni->ni_chan) &&
 		    ieee80211_node_supports_ht_chan40(ni))
@@ -27086,6 +27568,213 @@ qwz_peer_assoc_h_ht(struct qwz_softc *sc, struct qwz_vif *arvif,
 	    arg->peer_mac, arg->peer_ht_rates.num_rates, arg->peer_nss);
 }
 
+#define QWZ_VHT_MCS_SUPPORT_0_11_MASK		0x00ff0000
+#define QWZ_DISABLE_VHT_MCS_SUPPORT_0_11	0x01000000
+
+void
+qwz_peer_assoc_h_vht(struct qwz_softc *sc, struct qwz_vif *arvif,
+    struct ieee80211_node *ni, struct peer_assoc_params *arg)
+{
+	uint16_t rx_mcs_map, tx_mcs_map;
+	uint8_t ampdu_factor, max_nss, mcs;
+	int i;
+
+	if ((ni->ni_flags & IEEE80211_NODE_VHT) == 0)
+		return;
+
+	arg->vht_flag = true;
+	arg->vht_capable = true;
+	if (IEEE80211_IS_CHAN_2GHZ(ni->ni_chan))
+		arg->vht_ng_flag = true;
+	arg->peer_vht_caps = ni->ni_vhtcaps;
+
+	ampdu_factor = (ni->ni_vhtcaps &
+	    IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK) >>
+	    IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT;
+	arg->peer_max_mpdu = MAX(arg->peer_max_mpdu,
+	    (1U << (13 + ampdu_factor)) - 1);
+
+	switch (ni->ni_chw) {
+	case IEEE80211_CHAN_WIDTH_80:
+	case IEEE80211_CHAN_WIDTH_80P80:
+	case IEEE80211_CHAN_WIDTH_160:
+		if (!arvif->is_started || arvif->chan_mode == MODE_11AC_VHT80)
+			arg->bw_80 = true;
+		break;
+	default:
+		break;
+	}
+
+	rx_mcs_map = le16toh(ni->ni_vht_mcsinfo.rx_mcs_map);
+	tx_mcs_map = le16toh(ni->ni_vht_mcsinfo.tx_mcs_map);
+	for (i = 0, max_nss = 0; i < 8; i++) {
+		mcs = (rx_mcs_map >> (2 * i)) & 3;
+		if (mcs != IEEE80211_VHT_MCS_NOT_SUPPORTED)
+			max_nss = i + 1;
+	}
+	if (max_nss == 0)
+		max_nss = 1;
+	if (ni->ni_rx_nss != 0 && ni->ni_rx_nss < max_nss)
+		max_nss = ni->ni_rx_nss;
+	if (sc->num_rx_chains > 0 && max_nss > sc->num_rx_chains)
+		max_nss = sc->num_rx_chains;
+	arg->peer_nss = max_nss;
+
+	arg->rx_max_rate = le16toh(ni->ni_vht_mcsinfo.rx_highest);
+	arg->rx_mcs_set = rx_mcs_map;
+	arg->tx_max_rate = le16toh(ni->ni_vht_mcsinfo.tx_highest);
+	arg->tx_mcs_set = tx_mcs_map;
+	arg->tx_mcs_set &= ~QWZ_VHT_MCS_SUPPORT_0_11_MASK;
+	arg->tx_mcs_set |= QWZ_DISABLE_VHT_MCS_SUPPORT_0_11;
+
+	if ((arg->tx_mcs_set & IEEE80211_VHT_MCS_NOT_SUPPORTED) ==
+	    IEEE80211_VHT_MCS_NOT_SUPPORTED)
+		arg->peer_vht_caps &= ~IEEE80211_VHTCAP_MU_BEAMFORMEE_CAPABLE;
+}
+
+uint16_t
+qwz_mac_get_max_he_mcs_map(uint16_t mcs_map, int nss)
+{
+	switch ((mcs_map >> (2 * nss)) & 0x3) {
+	case IEEE80211_HE_MCS_SUPPORT_0_7:
+		return BIT(8) - 1;
+	case IEEE80211_HE_MCS_SUPPORT_0_9:
+		return BIT(10) - 1;
+	case IEEE80211_HE_MCS_SUPPORT_0_11:
+		return BIT(12) - 1;
+	}
+	return 0;
+}
+
+uint16_t
+qwz_peer_assoc_h_he_limit(uint16_t tx_mcs_set, const uint16_t *he_mcs_limit)
+{
+	int idx_limit, nss;
+	uint16_t mcs_map, mcs;
+
+	for (nss = 0; nss < 8; nss++) {
+		mcs_map = qwz_mac_get_max_he_mcs_map(tx_mcs_set, nss) &
+		    he_mcs_limit[nss];
+		idx_limit = mcs_map ? (fls(mcs_map) - 1) : -1;
+		switch (idx_limit) {
+		case 0 ... 7:
+			mcs = IEEE80211_HE_MCS_SUPPORT_0_7;
+			break;
+		case 8:
+		case 9:
+			mcs = IEEE80211_HE_MCS_SUPPORT_0_9;
+			break;
+		case 10:
+		case 11:
+			mcs = IEEE80211_HE_MCS_SUPPORT_0_11;
+			break;
+		default:
+			mcs = IEEE80211_HE_MCS_NOT_SUPPORTED;
+			break;
+		}
+		tx_mcs_set &= ~(0x3 << (nss * 2));
+		tx_mcs_set |= mcs << (nss * 2);
+	}
+	return tx_mcs_set;
+}
+
+void
+qwz_peer_assoc_h_he(struct qwz_softc *sc, struct qwz_vif *arvif,
+    struct ieee80211_node *ni, struct peer_assoc_params *arg)
+{
+	uint16_t he_mcs_mask[8];
+	uint8_t ampdu_factor, max_nss;
+	uint8_t rx_mcs_80 = IEEE80211_HE_MCS_NOT_SUPPORTED;
+	uint16_t mcs_80_map, he_tx_mcs = 0, v = 0;
+	int i, rx_nss;
+
+	if ((ni->ni_flags & IEEE80211_NODE_HE) == 0)
+		return;
+
+	for (i = 0; i < (int)nitems(he_mcs_mask); i++)
+		he_mcs_mask[i] = 0xffff;
+
+	arg->he_flag = true;
+	rx_nss = ni->ni_rx_nss != 0 ? ni->ni_rx_nss : 1;
+
+	mcs_80_map = le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_80);
+	for (i = 7; i >= 0; i--) {
+		uint8_t mcs_80 = (mcs_80_map >> (2 * i)) & 3;
+		if (mcs_80 != IEEE80211_HE_MCS_NOT_SUPPORTED) {
+			rx_mcs_80 = (uint8_t)(i + 1);
+			break;
+		}
+	}
+	max_nss = rx_mcs_80;
+	arg->peer_nss = (uint32_t)MIN(rx_nss, (int)max_nss);
+
+	memcpy(&arg->peer_he_cap_macinfo, ni->ni_he_cap_elem.mac_cap_info,
+	    sizeof(ni->ni_he_cap_elem.mac_cap_info));
+	memcpy(&arg->peer_he_cap_phyinfo, ni->ni_he_cap_elem.phy_cap_info,
+	    sizeof(ni->ni_he_cap_elem.phy_cap_info));
+	arg->peer_he_ops = ni->ni_he_oper_params & 0xffffff;
+
+	ampdu_factor = (ni->ni_he_cap_elem.mac_cap_info[3] &
+	    IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_MASK) >>
+	    IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_SHIFT;
+	if (ampdu_factor) {
+		if (ni->ni_flags & IEEE80211_NODE_VHT)
+			arg->peer_max_mpdu = (1U <<
+			    (IEEE80211_HE_VHT_MAX_AMPDU_FACTOR + ampdu_factor)) - 1;
+		else if (ni->ni_flags & IEEE80211_NODE_HT)
+			arg->peer_max_mpdu = (1U <<
+			    (IEEE80211_HE_HT_MAX_AMPDU_FACTOR + ampdu_factor)) - 1;
+	}
+
+	if (ni->ni_he_cap_elem.phy_cap_info[6] &
+	    IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT) {
+		int bit = 7, ru;
+		uint32_t nss;
+		arg->peer_ppet.numss_m1 = ni->ni_ppe_thres[0] &
+		    IEEE80211_PPE_THRES_NSS_MASK;
+		arg->peer_ppet.ru_bit_mask =
+		    (ni->ni_ppe_thres[0] &
+		    IEEE80211_PPE_THRES_RU_INDEX_BITMASK_MASK) >>
+		    IEEE80211_PPE_THRES_RU_INDEX_BITMASK_POS;
+		for (nss = 0; nss <= arg->peer_ppet.numss_m1 &&
+		    nss < PSOC_HOST_MAX_NUM_SS; nss++) {
+			for (ru = 0; ru < 4; ru++) {
+				uint32_t val = 0;
+				int j;
+				if ((arg->peer_ppet.ru_bit_mask & BIT(ru)) == 0)
+					continue;
+				for (j = 0; j < 6; j++) {
+					val >>= 1;
+					val |= (uint32_t)((ni->ni_ppe_thres[bit / 8] >>
+					    (bit % 8)) & 0x1) << 5;
+					bit++;
+				}
+				arg->peer_ppet.ppet16_ppet8_ru3_ru0[nss] |=
+				    val << (ru * 6);
+			}
+		}
+	}
+
+	v = le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_80);
+	v = qwz_peer_assoc_h_he_limit(v, he_mcs_mask);
+	arg->peer_he_rx_mcs_set[WMI_HECAP_TXRX_MCS_NSS_IDX_80] = v;
+
+	v = le16toh(ni->ni_he_mcs_nss_supp.tx_mcs_80);
+	arg->peer_he_tx_mcs_set[WMI_HECAP_TXRX_MCS_NSS_IDX_80] = v;
+	he_tx_mcs = v;
+	arg->peer_he_mcs_count = 1;
+
+	for (i = 0, max_nss = 0; i < 8; i++) {
+		if (((he_tx_mcs >> (2 * i)) & 3) != IEEE80211_HE_MCS_NOT_SUPPORTED)
+			max_nss = (uint8_t)(i + 1);
+	}
+	if (max_nss == 0)
+		max_nss = 1;
+	if (sc->num_tx_chains > 0 && max_nss > sc->num_tx_chains)
+		max_nss = sc->num_tx_chains;
+	arg->peer_nss = (uint32_t)MIN(rx_nss, (int)max_nss);
+}
+
 void
 qwz_peer_assoc_h_qos(struct qwz_softc *sc, struct qwz_vif *vif,
     struct ieee80211_node *ni, struct peer_assoc_params *arg)
@@ -27108,9 +27797,9 @@ qwz_peer_assoc_prepare(struct qwz_softc *sc, struct qwz_vif *arvif,
 	qwz_peer_assoc_h_rates(ni, arg);
 	qwz_peer_assoc_h_phymode(sc, ni, arg);
 	qwz_peer_assoc_h_ht(sc, arvif, ni, arg);
-#if 0
 	qwz_peer_assoc_h_vht(sc, arvif, ni, arg);
 	qwz_peer_assoc_h_he(sc, arvif, ni, arg);
+#if 0
 	qwz_peer_assoc_h_he_6ghz(sc, arvif, ni, arg);
 #endif
 	qwz_peer_assoc_h_qos(sc, arvif, ni, arg);
@@ -27455,7 +28144,9 @@ qwz_run(struct qwz_softc *sc)
 	}
 
 	nq->phymode = peer_arg.peer_phymode;
-	if (peer_arg.bw_40)
+	if (peer_arg.bw_80)
+		nq->chwidth = WMI_PEER_CHWIDTH_80MHZ;
+	else if (peer_arg.bw_40)
 		nq->chwidth = WMI_PEER_CHWIDTH_40MHZ;
 	else
 		nq->chwidth = WMI_PEER_CHWIDTH_20MHZ;

@@ -93,10 +93,10 @@ CORE=$(find itl80211 include/HAL qwz firmware sae \( -name '*.c' -o -name '*.cpp
 if [ "$PRODUCT" = all ] || [ "$PRODUCT" = QwzMac ]; then
   build_kext QwzMac Info.plist qwzmac "$CORE $(find controller -name '*.cpp' | sort)"
 fi
-if [ "$PRODUCT" = all ] || [ "$PRODUCT" = AirportWCN7850 ]; then
+if [ "$PRODUCT" = all ] || [ "$PRODUCT" = AirportWCN6855 ] || [ "$PRODUCT" = AirportWCN7850 ]; then
   # controller/ItlQwz.cpp is the HAL and is shared; itlwm.cpp, the user client and pm.cpp are HeliPort-only.
   # The AWDL interface class is the AWDL kext's alone: with it in this kext the Mac froze at boot.
-  build_kext AirportWCN7850 airport/Info.plist airport "$CORE controller/ItlQwz.cpp $(find airport -name '*.cpp' ! -name AirportWCN7850AWDLInterface.cpp | sort)" \
+  build_kext AirportWCN6855 airport/Info.plist airport "$CORE controller/ItlQwz.cpp $(find airport -name '*.cpp' ! -name AirportWCN7850AWDLInterface.cpp | sort)" \
     -I airport -I airport/WCL -I include/Airport $(find include/Airport -type d | sed 's/^/-I /' | tr '\n' ' ') \
     -DAIRPORT -DAIRPORT_WCL -D__IO80211_TARGET=__MAC_26_0 -DIO80211FAMILY_V2
 fi
