@@ -244,6 +244,13 @@ qwz_init_impl(struct ifnet *ifp)
 	struct ieee80211com *ic = &sc->sc_ic;
 	int s = splnet();
 
+	if (sc->mon_active) {
+		if (QWZ_CRASHED(sc) || !sc->fw_initialized)
+			qwz_mon_epoch_reset(sc);
+		else
+			qwz_mon_stop(sc);
+	}
+
 	sc->fw_mode = ATH11K_FIRMWARE_MODE_NORMAL;
 	/*
 	 * There are several known hardware/software crypto issues
@@ -281,6 +288,8 @@ qwz_init_impl(struct ifnet *ifp)
 	/* This flag will be cleared if firmware starts up successfully. */
 	set_bit(ATH11K_FLAG_QMI_FAIL, sc->sc_flags);
 
+	sc->mon_radio_services = 0;
+
 	error = qwz_core_init(sc);
 	if (error) {
 		splx(s);
@@ -305,6 +314,7 @@ qwz_init_impl(struct ifnet *ifp)
 	}
 	sc->fw_initialized = 1;
 	sc->sc_fw_epoch++;
+	sc->mon_radio_services_epoch = sc->sc_fw_epoch;
 
 	if (sc->attached) {
 		/* Update MAC in case the upper layers changed it. */
@@ -457,6 +467,12 @@ qwz_stop(struct ifnet *ifp)
 
 	rw_assert_wrlock(&sc->ioctl_rwl);
 
+	if (sc->mon_active) {
+		sc->mon_driver_stopping = 1;
+		qwz_mon_stop(sc);
+		sc->mon_driver_stopping = 0;
+	}
+
 	was_running = (ifp->if_flags & IFF_RUNNING) != 0;
 	if (was_running && ic->ic_opmode == IEEE80211_M_STA &&
 	    ic->ic_state == IEEE80211_S_RUN &&
@@ -572,6 +588,8 @@ qwz_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 		ifp->if_flags |= IFF_UP;
 		/* FALLTHROUGH */
 	case SIOCSIFFLAGS:
+		if (qwz_mon_holding(&sc->sc_ic))
+			break;
 		if (ifp->if_flags & IFF_UP) {
 			if (!(ifp->if_flags & IFF_RUNNING)) {
 				/* Force reload of firmware image from disk. */
@@ -592,6 +610,8 @@ qwz_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 		err = ieee80211_ioctl(ifp, cmd, data);
 	}
 
+	if (err == ENETRESET && qwz_mon_holding(&sc->sc_ic))
+		err = 0;
 	if (err == ENETRESET) {
 		err = 0;
 		if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) ==
@@ -741,6 +761,8 @@ qwz_watchdog(struct ifnet *ifp)
 		ifp->if_timer = 1;
 	}
 
+	if (sc->mon_coex || sc->mon_coex_probe || sc->mon_radio_rx.lease)
+		qwz_mon_coex_probe(sc);
 	ieee80211_watchdog(ifp);
 }
 
@@ -1186,6 +1208,40 @@ qwz_newstate_task(void *arg)
 		refcnt_rele_wake(&sc->task_refs);
 		splx(s);
 		return;
+	}
+
+	/*
+	 * K5 (L1-C2): a coex cell is being started beside the station (qwz_mon_start holds mon_coex_setup): vdev_setup_done is one softc flag shared with
+	 * the station's own vdev start/stop, so this task waits, for at most 2 s in 10 ms steps, until the cell's vdev is up. Only ever set with
+	 * debug.qwz.moncoex 1; at 0 the field stays 0 and the loop is not entered.
+	 */
+	if (sc->mon_coex_setup) {
+		int coexn = 0;
+
+		while (sc->mon_coex_setup && ++coexn < 200 && !QWZ_CRASHED(sc))
+			tsleep_nsec(&sc->mon_coex_setup, 0, "qwzcoex", MSEC_TO_NSEC(10));
+		nstate = sc->ns_nstate;	/* both may have moved while this task slept */
+		ostate = ic->ic_state;
+		if (QWZ_CRASHED(sc)) {
+			refcnt_rele_wake(&sc->task_refs);
+			splx(s);
+			return;
+		}
+	}
+
+	/*
+	 * K5 (L1-C13): the station leaves RUN while a coex cell runs: stop the cell before any of the vdev work below (qwz_mon_coex_halt: bounded, falls
+	 * back to a host-only end). Not counted in task_refs. Only reachable with a coex cell, so K4 never enters it.
+	 */
+	if (ostate == IEEE80211_S_RUN && nstate != IEEE80211_S_RUN && qwz_mon_coex_running(sc)) {
+		qwz_mon_coex_halt(sc);
+		nstate = sc->ns_nstate;	/* both may have moved while the halt slept */
+		ostate = ic->ic_state;
+		if (QWZ_CRASHED(sc)) {
+			refcnt_rele_wake(&sc->task_refs);
+			splx(s);
+			return;
+		}
 	}
 
 	if (ostate == IEEE80211_S_SCAN) {
@@ -11467,8 +11523,10 @@ qwz_wmi_tlv_services_parser(struct qwz_softc *sc, uint16_t tag, uint16_t len,
 		    i++) {
 			do {
 				if (ev->wmi_service_segment_bitmap[i] &
-				    BIT(j % WMI_AVAIL_SERVICE_BITS_IN_SIZE32))
+				    BIT(j % WMI_AVAIL_SERVICE_BITS_IN_SIZE32)) {
 					setbit(sc->wmi.svc_map, j);
+					sc->mon_radio_services |= qwz_radio_service_bit(j);
+				}
 			} while (++j % WMI_AVAIL_SERVICE_BITS_IN_SIZE32);
 		}
 
@@ -11666,8 +11724,10 @@ qwz_wmi_service_bitmap_copy(struct qwz_pdev_wmi *wmi,
 
 	for (i = 0; i < WMI_SERVICE_BM_SIZE && j < WMI_MAX_SERVICE; i++) {
 		do {
-			if (wmi_svc_bm[i] & BIT(j % WMI_SERVICE_BITS_IN_SIZE32))
+			if (wmi_svc_bm[i] & BIT(j % WMI_SERVICE_BITS_IN_SIZE32)) {
 				setbit(wmi->wmi->svc_map, j);
+				wmi->wmi->sc->mon_radio_services |= qwz_radio_service_bit(j);
+			}
 		} while (++j % WMI_SERVICE_BITS_IN_SIZE32);
 	}
 }
@@ -12618,6 +12678,15 @@ qwz_vdev_start_resp_event(struct qwz_softc *sc, struct mbuf *m)
 		   qwz_wmi_vdev_resp_print(status));
 	}
 
+	if (sc->mon_vdev_created && vdev_start_resp.vdev_id == sc->sc_monvif.vdev_id) {
+		if (sc->mon_vdev_wait == QWZ_MON_VDEV_START) {
+			sc->mon_vdev_error = status ? EIO : 0;
+			sc->mon_vdev_done = 1;
+			wakeup(&sc->mon_vdev_done);
+		}
+		return;
+	}
+
 	sc->vdev_setup_done = 1;
 	wakeup(&sc->vdev_setup_done);
 
@@ -12663,6 +12732,15 @@ qwz_vdev_stopped_event(struct qwz_softc *sc, struct mbuf *m)
 	if (qwz_pull_vdev_stopped_param_tlv(sc, m, &vdev_id) != 0) {
 		printf("%s: failed to extract vdev stopped event\n",
 		    sc->sc_dev.dv_xname);
+		return;
+	}
+
+	if (sc->mon_vdev_created && vdev_id == sc->sc_monvif.vdev_id) {
+		if (sc->mon_vdev_wait == QWZ_MON_VDEV_STOP) {
+			sc->mon_vdev_error = 0;
+			sc->mon_vdev_done = 1;
+			wakeup(&sc->mon_vdev_done);
+		}
 		return;
 	}
 
@@ -13585,6 +13663,14 @@ qwz_scan_event(struct qwz_softc *sc, struct mbuf *m)
 		    sc->sc_dev.dv_xname);
 		return;
 	}
+	if ((sc->mon_dwell_scan_id != 0 && scan_ev.scan_id == sc->mon_dwell_scan_id) || scan_ev.scan_req_id == QWZ_MON_DWELL_REQ_ID) {
+		/* F2e: a dwell visit's events never touch the station's scan state machine */
+		if (scan_ev.scan_id == sc->mon_dwell_scan_id && scan_ev.scan_req_id == QWZ_MON_DWELL_REQ_ID &&
+		    scan_ev.vdev_id == sc->sc_vif.vdev_id)
+			qwz_mon_dwell_event(sc, scan_ev.event_type, scan_ev.channel_freq, scan_ev.reason);
+		return;
+	}
+
 #ifdef notyet
 	rcu_read_lock();
 #endif
@@ -13883,6 +13969,34 @@ qwz_mgmt_rx_event(struct qwz_softc *sc, struct mbuf *m)
 	status->rate_idx = ath11k_mac_bitrate_to_idx(sband, rx_ev.rate / 100);
 #endif
 
+	if (M_LEN(m) < sizeof(*wh)) {
+		m_freem(m);
+		goto exit;
+	}
+	if (sc->mon_active) {
+		const uint8_t *frame = mtod(m, const uint8_t *);
+		size_t len = M_LEN(m);
+
+		sc->mon_stats.wmi_mgmt_rx_events++;
+		if (sc->mon_coex && qwz_mon_is_station_frame(sc, frame, len))
+			sc->mon_stats.coex_st_mgmt++;
+		else if (!sc->mon_coex || qwz_mon_claims_mgmt(sc, frame, len, rx_ev.chan_freq)) {
+			if (sc->mon_coex)
+				sc->mon_stats.coex_cell_mgmt++;
+			qwz_mon_capture_mgmt_mbuf(sc, m, rxi.rxi_rssi, rx_ev.rate);
+			m_freem(m);
+			goto exit;
+		} else if (qwz_mon_is_scan_frame(sc, frame, len)) {
+			if (sc->mon_stats.coex_scan_mgmt++ == 0)
+				sc->mon_stats.coex_scan_rssi_min = sc->mon_stats.coex_scan_rssi_max = rxi.rxi_rssi;
+			else {
+				sc->mon_stats.coex_scan_rssi_min = MIN(sc->mon_stats.coex_scan_rssi_min, rxi.rxi_rssi);
+				sc->mon_stats.coex_scan_rssi_max = MAX(sc->mon_stats.coex_scan_rssi_max, rxi.rxi_rssi);
+			}
+		}
+	}
+	sc->sc_stall_mgmt_seen++;
+
 	wh = mtod(m, struct ieee80211_frame *);
 	ni = ieee80211_find_rxnode(ic, wh);
 
@@ -13992,6 +14106,11 @@ qwz_wmi_process_mgmt_tx_comp(struct qwz_softc *sc,
 	struct qwz_vif *arvif = &sc->sc_vif;
 	struct ifnet *ifp = &ic->ic_if;
 	struct qwz_tx_data *tx_data;
+
+	static_assert(nitems(arvif->txmgmt.data) <= QWZ_MON_TX_DESC_BASE,
+	    "station and cell management descriptor IDs must be disjoint");
+	if (qwz_mon_tx_compl(sc, tx_compl_param))
+		return;
 
 	if (tx_compl_param->desc_id >= nitems(arvif->txmgmt.data)) {
 		printf("%s: received mgmt tx compl for invalid buf_id: %d\n",
@@ -14303,11 +14422,30 @@ qwz_wmi_tlv_op_rx(struct qwz_softc *sc, struct mbuf *m)
 	case WMI_SCAN_EVENTID:
 		qwz_scan_event(sc, m);
 		break;
-#if 0
 	case WMI_PEER_STA_KICKOUT_EVENTID:
-		ath11k_peer_sta_kickout_event(ab, skb);
+		if (M_LEN(m) >= TLV_HDR_SIZE + IEEE80211_ADDR_LEN) {
+			const struct wmi_tlv *tlv = mtod(m, const struct wmi_tlv *);
+
+			if (FIELD_GET(WMI_TLV_TAG, tlv->header) == WMI_TAG_PEER_STA_KICKOUT_EVENT &&
+			    FIELD_GET(WMI_TLV_LEN, tlv->header) >= IEEE80211_ADDR_LEN)
+				qwz_mon_dp_kickout(sc, tlv->value);
+		}
 		break;
-#endif
+	case WMI_VDEV_DELETE_RESP_EVENTID: {
+		const struct wmi_tlv *tlv = mtod(m, const struct wmi_tlv *);
+		uint32_t id;
+
+		if (M_LEN(m) >= TLV_HDR_SIZE + sizeof(id) &&
+		    FIELD_GET(WMI_TLV_TAG, tlv->header) == WMI_TAG_VDEV_DELETE_RESP_EVENT &&
+		    FIELD_GET(WMI_TLV_LEN, tlv->header) >= sizeof(id)) {
+			memcpy(&id, tlv->value, sizeof(id));
+			if (sc->vdev_delete_pending && le32toh(id) == sc->vdev_delete_id) {
+				sc->vdev_delete_done = 1;
+				wakeup(&sc->vdev_delete_done);
+			}
+		}
+		break;
+	}
 	case WMI_ROAM_EVENTID:
 		qwz_roam_event(sc, m);
 		break;
@@ -14361,9 +14499,6 @@ qwz_wmi_tlv_op_rx(struct qwz_softc *sc, struct mbuf *m)
 		break;
 	case WMI_PDEV_DFS_RADAR_DETECTION_EVENTID:
 		ath11k_wmi_pdev_dfs_radar_detected_event(ab, skb);
-		break;
-	case WMI_VDEV_DELETE_RESP_EVENTID:
-		ath11k_vdev_delete_resp_event(ab, skb);
 		break;
 	case WMI_WOW_WAKEUP_HOST_EVENTID:
 		ath11k_wmi_event_wow_wakeup_host(ab, skb);
@@ -14693,6 +14828,8 @@ qwz_htc_send(struct qwz_htc *htc, enum ath11k_htc_ep_id eid, struct mbuf *m)
 	if (ret)
 		goto err_unmap;
 
+	if (credit_flow_enabled)
+		qwz_mon_lat_credit(sc, eid, credits, 0);
 	return 0;
 
 err_unmap:
@@ -14702,6 +14839,7 @@ err_credits:
 #ifdef notyet
 		spin_lock_bh(&htc->tx_lock);
 #endif
+		qwz_mon_lat_credit(sc, eid, credits, 2);
 		ep->tx_credits += credits;
 		DNPRINTF(QWZ_D_HTC, "%s: ep %d credits reverted %d total %d\n",
 		    __func__, eid, credits, ep->tx_credits);
@@ -15151,6 +15289,18 @@ qwz_peer_find_by_id(struct qwz_softc *sc, uint16_t peer_id)
 			return peer;
 	}
 
+	return NULL;
+}
+
+struct ath11k_peer *
+qwz_peer_find_by_addr(struct qwz_softc *sc, const uint8_t *addr)
+{
+	struct ath11k_peer *peer;
+
+	TAILQ_FOREACH(peer, &sc->peers, entry) {
+		if (IEEE80211_ADDR_EQ(peer->addr, addr))
+			return peer;
+	}
 	return NULL;
 }
 
@@ -16275,6 +16425,13 @@ qwz_dp_tx_free_txbuf(struct qwz_softc *sc, int msdu_id,
 	tx_data = &tx_ring->data[msdu_id];
 
 	if (tx_data->m) {
+		if (tx_data->ni != NULL && tx_data->ni == sc->mon_dp_ni)
+			qwz_mon_dp_done(sc, tx_data, msdu_id, NULL);
+		if (tx_data->flags & QWZ_TXF_AWDL) {
+			tx_data->flags &= ~QWZ_TXF_AWDL;
+			if (sc->sc_awdl_inflight > 0)
+				sc->sc_awdl_inflight--;
+		}
 		bus_dmamap_unload(sc->sc_dmat, tx_data->map);
 		m_freem(tx_data->m);
 		tx_data->m = NULL;
@@ -16432,6 +16589,13 @@ qwz_dp_tx_complete_msdu(struct qwz_softc *sc, struct dp_tx_ring *tx_ring,
 	}
 
 	if (tx_data->m) {
+		if (tx_data->ni != NULL && tx_data->ni == sc->mon_dp_ni)
+			qwz_mon_dp_done(sc, tx_data, msdu_id, ts);
+		if (tx_data->flags & QWZ_TXF_AWDL) {
+			tx_data->flags &= ~QWZ_TXF_AWDL;
+			if (sc->sc_awdl_inflight > 0)
+				sc->sc_awdl_inflight--;
+		}
 		bus_dmamap_unload(sc->sc_dmat, tx_data->map);
 		m_freem(tx_data->m);
 		tx_data->m = NULL;
@@ -17001,6 +17165,12 @@ qwz_dp_rx_wbm_err(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ifnet *ifp = &ic->ic_if;
 	int drop = 1;
+
+	if (qwz_mon_capture_wbm_msdu(sc, msdu)) {
+		m_freem(msdu->m);
+		msdu->m = NULL;
+		return;
+	}
 
 	switch (msdu->err_rel_src) {
 	case HAL_WBM_REL_SRC_MODULE_REO:
@@ -17885,6 +18055,18 @@ qwz_dp_rx_deliver_msdu(struct qwz_softc *sc, struct qwz_rx_msdu *msdu)
 	struct ieee80211_node *ni;
 
 	wh = mtod(msdu->m, struct ieee80211_frame *);
+	if (sc->mon_active && (qwz_mon_flags & QWZ_MON_F_REO) &&
+	    (!sc->mon_coex || (M_LEN(msdu->m) >= sizeof(*wh) &&
+	    qwz_mon_claims_data(sc, wh->i_addr1, wh->i_addr2, wh->i_addr3)))) {
+		if (sc->mon_coex)
+			sc->mon_stats.coex_cell_data++;
+		qwz_mon_capture_reo_mbuf(sc, msdu->m);
+		m_freem(msdu->m);
+		return;
+	}
+	if (sc->mon_active && sc->mon_coex)
+		sc->mon_stats.coex_st_data++;
+	sc->sc_stall_data_seen++;
 	ni = ieee80211_find_rxnode(ic, wh);
 
 #if NBPFILTER > 0
@@ -18011,6 +18193,8 @@ try_again:
 		setbit(rx_ring->freemap, idx);
 
 		num_buffs_reaped[mac_id]++;
+		if (!purge && sc->mon_active)
+			qwz_mon_lat_rxring(sc, ring_id, 1);
 
 		push_reason = (enum hal_reo_dest_ring_push_reason)(FIELD_GET(HAL_REO_DEST_RING_INFO0_PUSH_REASON,
 		    desc->info0));
@@ -18169,6 +18353,8 @@ qwz_dp_rx_reap_mon_status_ring(struct qwz_softc *sc, int mac_id,
 
 	srng_id = sc->hw_params.hw_ops->mac_id_to_srng_id(&sc->hw_params,
 	    mac_id);
+	if (srng_id < 0 || (size_t)srng_id >= nitems(dp->rx_mon_status_refill_ring))
+		return 0;
 	rx_ring = &dp->rx_mon_status_refill_ring[srng_id];
 	if (rx_ring->rx_data == NULL || rx_ring->bufs_max == 0)
 		return 0;
@@ -18402,6 +18588,7 @@ qwz_dp_process_rxdma_err(struct qwz_softc *sc, int mac_id, int purge)
 	struct dp_srng *err_ring;
 	struct dp_rxdma_ring *rx_ring;
 	struct dp_link_desc_bank *link_desc_banks = sc->dp.link_desc_banks;
+	struct hal_rx_msdu_link *link;
 	struct hal_srng *srng;
 	uint32_t msdu_cookies[HAL_NUM_RX_MSDUS_PER_LINK_DESC];
 	enum hal_rx_buf_return_buf_manager rbm;
@@ -18437,8 +18624,16 @@ qwz_dp_process_rxdma_err(struct qwz_softc *sc, int mac_id, int purge)
 #if 0
 		ab->soc_stats.rxdma_error[rxdma_err_code]++;
 #endif
+		if (desc_bank >= nitems(sc->dp.link_desc_banks) ||
+		    link_desc_banks[desc_bank].mem == NULL ||
+		    link_desc_banks[desc_bank].size < sizeof(*link) ||
+		    paddr < link_desc_banks[desc_bank].paddr ||
+		    paddr - link_desc_banks[desc_bank].paddr >
+		    link_desc_banks[desc_bank].size - sizeof(*link))
+			continue;
 		link_desc_va = link_desc_banks[desc_bank].vaddr +
 		     (paddr - link_desc_banks[desc_bank].paddr);
+		link = (struct hal_rx_msdu_link *)link_desc_va;
 		qwz_hal_rx_msdu_link_info_get(link_desc_va, &num_msdus,
 		    msdu_cookies, &rbm);
 
@@ -18452,6 +18647,9 @@ qwz_dp_process_rxdma_err(struct qwz_softc *sc, int mac_id, int purge)
 			rx_data = &rx_ring->rx_data[idx];
 
 			bus_dmamap_unload(sc->sc_dmat, rx_data->map);
+			if (!purge && sc->mon_active)
+				qwz_mon_capture_rxdma_mbuf(sc, rx_data->m,
+				    le32toh(link->msdu_link[i].rx_msdu_info.info0));
 			m_freem(rx_data->m);
 			rx_data->m = NULL;
 			setbit(rx_ring->freemap, idx);
@@ -20531,12 +20729,19 @@ qwz_wmi_mgmt_send(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 	int ret, len;
 	uint64_t paddr;
 
+	const bool cell = arvif == &sc->sc_monvif;
+	const bool txp = cell && sc->mon_txp_valid;
+	uint32_t aligned_len;
+
 	paddr = tx_data->map->dm_segs[0].ds_addr;
 
 	buf_len = M_PKTLEN(frame) < WMI_MGMT_SEND_DOWNLD_LEN ?
 	    M_PKTLEN(frame) : WMI_MGMT_SEND_DOWNLD_LEN;
 
-	len = sizeof(*cmd) + sizeof(*frame_tlv) + roundup(buf_len, 4);
+	aligned_len = roundup(buf_len, sizeof(uint32_t));
+	len = sizeof(*cmd) + sizeof(*frame_tlv) + aligned_len;
+	if (txp)
+		len += 3 * sizeof(uint32_t);
 
 	m = qwz_wmi_alloc_mbuf(len);
 	if (!m)
@@ -20547,38 +20752,94 @@ qwz_wmi_mgmt_send(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_MGMT_TX_SEND_CMD) |
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
 	cmd->vdev_id = arvif->vdev_id;
-	cmd->desc_id = buf_id;
-	cmd->chanfreq = 0;
+	cmd->desc_id = buf_id + (cell ? QWZ_MON_TX_DESC_BASE : 0);
+	cmd->chanfreq = cell && sc->mon_dwell_onchannel ? sc->mon_freq : 0;
 	cmd->paddr_lo = paddr & 0xffffffff;
 	cmd->paddr_hi = paddr >> 32;
 	cmd->frame_len = M_PKTLEN(frame);
 	cmd->buf_len = buf_len;
-	cmd->tx_params_valid = 0;
+	cmd->tx_params_valid = txp;
 
 	frame_tlv = (struct wmi_tlv *)(mtod(m, uint8_t *) +
 	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr) +
 	    sizeof(*cmd));
 	frame_tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_BYTE) |
-	    FIELD_PREP(WMI_TLV_LEN, buf_len);
+	    FIELD_PREP(WMI_TLV_LEN, cell ? aligned_len : buf_len);
 
 	m_copydata(frame, 0, buf_len, frame_tlv->value);
 #if 0 /* Not needed on OpenBSD? */
 	ath11k_ce_byte_swap(frame_tlv->value, buf_len);
 #endif
-	ret = qwz_wmi_cmd_send(wmi, m, WMI_MGMT_TX_SEND_CMDID);
+	if (txp) {
+		uint32_t *params = (uint32_t *)(frame_tlv->value + aligned_len);
+		params[0] = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_TX_SEND_PARAMS) |
+		    FIELD_PREP(WMI_TLV_LEN, 2 * sizeof(uint32_t));
+		params[1] = sc->mon_txp_d0;
+		params[2] = sc->mon_txp_d1;
+	}
+	ret = cell ? qwz_wmi_cmd_send_nowait(wmi, m, WMI_MGMT_TX_SEND_CMDID) :
+	    qwz_wmi_cmd_send(wmi, m, WMI_MGMT_TX_SEND_CMDID);
 	if (ret) {
+		if (txp)
+			sc->mon_txp_err = ret;
 		if (ret != ESHUTDOWN) {
 			printf("%s: failed to submit "
 			    "WMI_MGMT_TX_SEND_CMDID cmd\n",
 			    sc->sc_dev.dv_xname);
 		}
-		m_freem(m);
+		/* HTC consumes the command on DMA-map errors. */
+		if (!cell || (ret != ENOMEM && ret != EFBIG))
+			m_freem(m);
 		return ret;
 	}
 
 	DNPRINTF(QWZ_D_WMI, "%s: cmd mgmt tx send", __func__);
 
 	tx_data->m = frame;
+	return 0;
+}
+
+int
+qwz_mac_vdev_delete_wait(struct qwz_softc *sc, struct qwz_vif *arvif)
+{
+	struct wmi_vdev_delete_cmd *cmd;
+	struct mbuf *m;
+	int ret;
+
+	const uint32_t epoch = sc->sc_fw_epoch;
+
+	if (sc->vdev_delete_pending)
+		return EBUSY;
+	m = qwz_wmi_alloc_mbuf(sizeof(*cmd));
+	if (m == NULL)
+		return ENOMEM;
+
+	cmd = (struct wmi_vdev_delete_cmd *)(mtod(m, uint8_t *) +
+	    sizeof(struct ath11k_htc_hdr) + sizeof(struct wmi_cmd_hdr));
+	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_VDEV_DELETE_CMD) |
+	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
+	cmd->vdev_id = arvif->vdev_id;
+	sc->vdev_delete_id = arvif->vdev_id;
+	sc->vdev_delete_done = 0;
+	sc->vdev_delete_pending = 1;
+
+	ret = qwz_wmi_cmd_send(&sc->wmi.wmi[sc->pdevs[0].pdev_id], m,
+	    WMI_VDEV_DELETE_CMDID);
+	if (ret && ret != ENOMEM && ret != EFBIG)
+		m_freem(m);
+	while (ret == 0 && sc->vdev_delete_pending && !sc->vdev_delete_done &&
+	    !QWZ_CRASHED(sc) && sc->sc_fw_epoch == epoch)
+		ret = tsleep_nsec(&sc->vdev_delete_done, 0, "qwzvdevdel", SEC_TO_NSEC(3));
+	if (sc->sc_fw_epoch != epoch || !sc->vdev_delete_pending)
+		return ESHUTDOWN;
+	sc->vdev_delete_pending = 0;
+	if (ret)
+		return ret;
+	if (!sc->vdev_delete_done)
+		return ESHUTDOWN;
+	sc->num_created_vdevs--;
+	sc->allocated_vdev_map &= ~(1U << arvif->vdev_id);
+	sc->free_vdev_map |= 1U << arvif->vdev_id;
 	return 0;
 }
 
@@ -21225,6 +21486,7 @@ qwz_core_deinit(struct qwz_softc *sc)
 	mutex_unlock(&ab->core_lock);
 #endif
 	sc->ops.power_down(sc);
+	qwz_mon_epoch_reset(sc);
 #if 0
 	ath11k_mac_destroy(ab);
 	ath11k_debugfs_soc_destroy(ab);
@@ -21236,6 +21498,10 @@ qwz_core_deinit(struct qwz_softc *sc)
 	qwz_qmi_deinit_service(sc);
 
 	hal->num_shadow_reg_configured = 0;
+	if (sc->vdev_delete_pending) {
+		sc->vdev_delete_pending = 0;
+		wakeup(&sc->vdev_delete_done);
+	}
 	qwz_fw_epoch_reset(sc);
 	sc->fw_initialized = 0;
 
@@ -22471,6 +22737,7 @@ qwz_htc_process_credit_report(struct qwz_htc *htc,
 		ep = &htc->endpoint[report->eid];
 		ep->tx_credits += report->credits;
 
+		qwz_mon_lat_credit(sc, report->eid, report->credits, 1);
 		DNPRINTF(QWZ_D_HTC, "%s: ep %d credits got %d total %d\n",
 		    __func__, report->eid, report->credits, ep->tx_credits);
 
@@ -24349,14 +24616,121 @@ qwz_mac_vdev_stop(struct qwz_softc *sc, struct qwz_vif *arvif, int pdev_id)
 	return 0;
 }
 
+void
+qwz_mac_vdev_chan_args(struct qwz_softc *sc, struct ieee80211_node *ni,
+    struct wmi_vdev_start_req_arg *arg)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_channel *chan = ni->ni_chan;
+	uint8_t sco = IEEE80211_HTOP0_SCO_SCN;
+
+	arg->channel.freq = chan->ic_freq;
+	arg->channel.band_center_freq1 = chan->ic_freq;
+	arg->channel.band_center_freq2 = chan->ic_freq;
+
+	/* Deduce channel width and phy mode (supports VHT80/40/20 + HT40/20). */
+	if ((ni->ni_flags & IEEE80211_NODE_VHT) &&
+	    IEEE80211_IS_CHAN_5GHZ(chan) &&
+	    (chan->ic_flags & IEEE80211_CHAN_VHT)) {
+		arg->channel.allow_ht = 1;
+		arg->channel.allow_vht = 1;
+		switch (ni->ni_chw) {
+		case IEEE80211_CHAN_WIDTH_80:
+		case IEEE80211_CHAN_WIDTH_80P80:
+		case IEEE80211_CHAN_WIDTH_160: {
+			arg->channel.mode = MODE_11AC_VHT80;
+			if (chan->ic_center_freq1 == 0) {
+				int ch = (chan->ic_freq - 5000) / 5;
+				int base = (ch >= 149) ? (149 + ((ch - 149) / 16) * 16) : (36 + ((ch - 36) / 16) * 16);
+				arg->channel.band_center_freq1 = 5000 + (base + 6) * 5;
+			} else if (ni->ni_chw == IEEE80211_CHAN_WIDTH_160) {
+				arg->channel.band_center_freq1 =
+				    chan->ic_freq > chan->ic_center_freq1 ?
+				    chan->ic_center_freq1 + 40 :
+				    chan->ic_center_freq1 - 40;
+			} else {
+				arg->channel.band_center_freq1 = chan->ic_center_freq1;
+			}
+			break;
+		}
+		case IEEE80211_CHAN_WIDTH_40:
+			if (IEEE80211_CHAN_40MHZ_ALLOWED(chan) &&
+			    ieee80211_node_supports_ht_chan40(ni))
+				sco = ni->ni_htop0 & IEEE80211_HTOP0_SCO_MASK;
+			if (sco == IEEE80211_HTOP0_SCO_SCA) {
+				arg->channel.band_center_freq1 = chan->ic_freq + 10;
+				arg->channel.mode = MODE_11AC_VHT40;
+			} else if (sco == IEEE80211_HTOP0_SCO_SCB) {
+				arg->channel.band_center_freq1 = chan->ic_freq - 10;
+				arg->channel.mode = MODE_11AC_VHT40;
+			} else {
+				arg->channel.mode = MODE_11AC_VHT20;
+			}
+			break;
+		default:
+			arg->channel.mode = MODE_11AC_VHT20;
+			break;
+		}
+	} else if (ieee80211_node_supports_ht(ni) &&
+	    (chan->ic_flags & IEEE80211_CHAN_HT)) {
+		arg->channel.allow_ht = 1;
+		if (IEEE80211_CHAN_40MHZ_ALLOWED(chan) &&
+		    ieee80211_node_supports_ht_chan40(ni))
+			sco = ni->ni_htop0 &
+			    IEEE80211_HTOP0_SCO_MASK;
+		if (sco == IEEE80211_HTOP0_SCO_SCA) {
+			arg->channel.band_center_freq1 = chan->ic_freq + 10;
+			arg->channel.mode = IEEE80211_IS_CHAN_5GHZ(chan) ?
+			    MODE_11NA_HT40 : MODE_11NG_HT40;
+		} else if (sco == IEEE80211_HTOP0_SCO_SCB) {
+			arg->channel.band_center_freq1 = chan->ic_freq - 10;
+			arg->channel.mode = IEEE80211_IS_CHAN_5GHZ(chan) ?
+			    MODE_11NA_HT40 : MODE_11NG_HT40;
+		} else
+			arg->channel.mode = IEEE80211_IS_CHAN_5GHZ(chan) ?
+			    MODE_11NA_HT20 : MODE_11NG_HT20;
+	} else if (IEEE80211_IS_CHAN_5GHZ(chan))
+		arg->channel.mode = MODE_11A;
+	else if (ni->ni_flags & IEEE80211_NODE_ERP)
+		arg->channel.mode = MODE_11G;
+	else
+		arg->channel.mode = MODE_11B;
+
+	if ((ic->ic_flags & IEEE80211_F_HEON) &&
+	    (ni->ni_flags & IEEE80211_NODE_HE)) {
+		arg->channel.allow_he = 1;
+		switch (arg->channel.mode) {
+		case MODE_11AC_VHT80:
+			arg->channel.mode = MODE_11AX_HE80;
+			break;
+		case MODE_11AC_VHT40:
+		case MODE_11NA_HT40:
+			arg->channel.mode = MODE_11AX_HE40;
+			break;
+		case MODE_11AC_VHT20:
+		case MODE_11NA_HT20:
+		case MODE_11A:
+			arg->channel.mode = MODE_11AX_HE20;
+			break;
+		case MODE_11NG_HT40:
+			arg->channel.mode = MODE_11AX_HE40_2G;
+			break;
+		case MODE_11NG_HT20:
+		case MODE_11G:
+			arg->channel.mode = MODE_11AX_HE20_2G;
+			break;
+		default:
+			break;
+		}
+	}
+}
+
 int
 qwz_mac_vdev_start_restart(struct qwz_softc *sc, struct qwz_vif *arvif,
     int pdev_id, int restart)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
-	struct ieee80211_channel *chan = ic->ic_bss->ni_chan;
 	struct wmi_vdev_start_req_arg arg = {};
-	uint8_t sco = IEEE80211_HTOP0_SCO_SCN;
 	int ret = 0;
 #ifdef notyet
 	lockdep_assert_held(&ar->conf_mutex);
@@ -24368,105 +24742,7 @@ qwz_mac_vdev_start_restart(struct qwz_softc *sc, struct qwz_vif *arvif,
 	arg.dtim_period = ic->ic_dtim_period;
 	arg.bcn_intval = ic->ic_lintval;
 
-	arg.channel.freq = chan->ic_freq;
-	arg.channel.band_center_freq1 = chan->ic_freq;
-	arg.channel.band_center_freq2 = chan->ic_freq;
-
-	/* Deduce channel width and phy mode (supports VHT80/40/20 + HT40/20). */
-	if ((ic->ic_bss->ni_flags & IEEE80211_NODE_VHT) &&
-	    IEEE80211_IS_CHAN_5GHZ(chan) &&
-	    (chan->ic_flags & IEEE80211_CHAN_VHT)) {
-		arg.channel.allow_ht = 1;
-		arg.channel.allow_vht = 1;
-		switch (ic->ic_bss->ni_chw) {
-		case IEEE80211_CHAN_WIDTH_80:
-		case IEEE80211_CHAN_WIDTH_80P80:
-		case IEEE80211_CHAN_WIDTH_160: {
-			arg.channel.mode = MODE_11AC_VHT80;
-			if (chan->ic_center_freq1 == 0) {
-				int ch = (chan->ic_freq - 5000) / 5;
-				int base = (ch >= 149) ? (149 + ((ch - 149) / 16) * 16) : (36 + ((ch - 36) / 16) * 16);
-				arg.channel.band_center_freq1 = 5000 + (base + 6) * 5;
-			} else if (ic->ic_bss->ni_chw == IEEE80211_CHAN_WIDTH_160) {
-				arg.channel.band_center_freq1 =
-				    chan->ic_freq > chan->ic_center_freq1 ?
-				    chan->ic_center_freq1 + 40 :
-				    chan->ic_center_freq1 - 40;
-			} else {
-				arg.channel.band_center_freq1 = chan->ic_center_freq1;
-			}
-			break;
-		}
-		case IEEE80211_CHAN_WIDTH_40:
-			if (IEEE80211_CHAN_40MHZ_ALLOWED(chan) &&
-			    ieee80211_node_supports_ht_chan40(ic->ic_bss))
-				sco = ic->ic_bss->ni_htop0 & IEEE80211_HTOP0_SCO_MASK;
-			if (sco == IEEE80211_HTOP0_SCO_SCA) {
-				arg.channel.band_center_freq1 = chan->ic_freq + 10;
-				arg.channel.mode = MODE_11AC_VHT40;
-			} else if (sco == IEEE80211_HTOP0_SCO_SCB) {
-				arg.channel.band_center_freq1 = chan->ic_freq - 10;
-				arg.channel.mode = MODE_11AC_VHT40;
-			} else {
-				arg.channel.mode = MODE_11AC_VHT20;
-			}
-			break;
-		default:
-			arg.channel.mode = MODE_11AC_VHT20;
-			break;
-		}
-	} else if (ieee80211_node_supports_ht(ic->ic_bss) &&
-	    (chan->ic_flags & IEEE80211_CHAN_HT)) {
-		arg.channel.allow_ht = 1;
-		if (IEEE80211_CHAN_40MHZ_ALLOWED(chan) &&
-		    ieee80211_node_supports_ht_chan40(ic->ic_bss))
-			sco = ic->ic_bss->ni_htop0 &
-			    IEEE80211_HTOP0_SCO_MASK;
-		if (sco == IEEE80211_HTOP0_SCO_SCA) {
-			arg.channel.band_center_freq1 = chan->ic_freq + 10;
-			arg.channel.mode = IEEE80211_IS_CHAN_5GHZ(chan) ?
-			    MODE_11NA_HT40 : MODE_11NG_HT40;
-		} else if (sco == IEEE80211_HTOP0_SCO_SCB) {
-			arg.channel.band_center_freq1 = chan->ic_freq - 10;
-			arg.channel.mode = IEEE80211_IS_CHAN_5GHZ(chan) ?
-			    MODE_11NA_HT40 : MODE_11NG_HT40;
-		} else
-			arg.channel.mode = IEEE80211_IS_CHAN_5GHZ(chan) ?
-			    MODE_11NA_HT20 : MODE_11NG_HT20;
-	} else if (IEEE80211_IS_CHAN_5GHZ(chan))
-		arg.channel.mode = MODE_11A;
-	else if (ic->ic_bss->ni_flags & IEEE80211_NODE_ERP)
-		arg.channel.mode = MODE_11G;
-	else
-		arg.channel.mode = MODE_11B;
-
-	if ((ic->ic_flags & IEEE80211_F_HEON) &&
-	    (ic->ic_bss->ni_flags & IEEE80211_NODE_HE)) {
-		arg.channel.allow_he = 1;
-		switch (arg.channel.mode) {
-		case MODE_11AC_VHT80:
-			arg.channel.mode = MODE_11AX_HE80;
-			break;
-		case MODE_11AC_VHT40:
-		case MODE_11NA_HT40:
-			arg.channel.mode = MODE_11AX_HE40;
-			break;
-		case MODE_11AC_VHT20:
-		case MODE_11NA_HT20:
-		case MODE_11A:
-			arg.channel.mode = MODE_11AX_HE20;
-			break;
-		case MODE_11NG_HT40:
-			arg.channel.mode = MODE_11AX_HE40_2G;
-			break;
-		case MODE_11NG_HT20:
-		case MODE_11G:
-			arg.channel.mode = MODE_11AX_HE20_2G;
-			break;
-		default:
-			break;
-		}
-	}
+	qwz_mac_vdev_chan_args(sc, ic->ic_bss, &arg);
 
 	arg.channel.min_power = 0;
 	arg.channel.max_power = 20; /* XXX */
@@ -24505,7 +24781,7 @@ qwz_mac_vdev_start_restart(struct qwz_softc *sc, struct qwz_vif *arvif,
 	}
 #endif
 	/* XXX */
-	arg.channel.passive |= !!(ieee80211_chan2ieee(ic, chan) >= 52);
+	arg.channel.passive |= !!(ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan) >= 52);
 
 	DNPRINTF(QWZ_D_MAC, "%s: vdev %d start center_freq %d phymode %s\n",
 	    __func__, arg.vdev_id, arg.channel.freq,
@@ -24999,6 +25275,8 @@ qwz_mac_scan_finish(struct qwz_softc *sc)
 		if (!sc->scan.is_roc)
 			ieee80211_end_scan(ifp);
 
+		qwz_mon_radio_scan_finished(sc);
+		qwz_mon_scanfix_scan_finished(sc);
 		wakeup(&sc->scan.state);
 		break;
 	}
@@ -26218,6 +26496,12 @@ qwz_dp_tx(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 		return ENOMEM;
 	}
 
+	if (arvif == &sc->sc_monvif) {
+		tx_data->t_ms = (uint32_t)(getnsecuptime() / 1000000ULL);
+		tx_data->flags |= QWZ_TXF_AWDL;
+		sc->sc_awdl_inflight++;
+		sc->sc_dp_last_slot = msdu_id;
+	}
 	tx_data->m = m;
 	tx_data->ni = ni;
 
@@ -26314,7 +26598,8 @@ qwz_mac_mgmt_tx_wmi(struct qwz_softc *sc, struct qwz_vif *arvif,
 
 	DNPRINTF(QWZ_D_MAC, "%s: tx mgmt frame, buf id %d\n", __func__, buf_id);
 
-	if (txmgmt->queued >= nitems(txmgmt->data)) {
+	if (txmgmt->queued >= nitems(txmgmt->data) ||
+	    (arvif == &sc->sc_monvif && txmgmt->data[buf_id].m != NULL)) {
 		m_freem(m);
 		return ENOSPC;
 	}
@@ -26324,7 +26609,7 @@ qwz_mac_mgmt_tx_wmi(struct qwz_softc *sc, struct qwz_vif *arvif,
 	wh = mtod(m, struct ieee80211_frame *);
 	subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
 
-	if ((ni->ni_flags & IEEE80211_NODE_MFP) &&
+	if (ni != NULL && (ni->ni_flags & IEEE80211_NODE_MFP) &&
 	    (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) &&
 	    (subtype == IEEE80211_FC0_SUBTYPE_DISASSOC ||
 	     subtype == IEEE80211_FC0_SUBTYPE_DEAUTH ||
@@ -26380,6 +26665,11 @@ qwz_mac_mgmt_tx_wmi(struct qwz_softc *sc, struct qwz_vif *arvif,
 	}
 
 	ret = qwz_wmi_mgmt_send(sc, arvif, pdev_id, buf_id, m, tx_data);
+	if (arvif == &sc->sc_monvif && sc->mon_txp_valid && sc->mon_txp_err != 0 &&
+	    ret != ESHUTDOWN) {
+		sc->mon_txp_valid = 0;
+		ret = qwz_wmi_mgmt_send(sc, arvif, pdev_id, buf_id, m, tx_data);
+	}
 	if (ret) {
 		printf("%s: failed to send mgmt frame: %d\n",
 		    sc->sc_dev.dv_xname, ret);
@@ -26391,7 +26681,7 @@ qwz_mac_mgmt_tx_wmi(struct qwz_softc *sc, struct qwz_vif *arvif,
 	txmgmt->cur = (txmgmt->cur + 1) % nitems(txmgmt->data);
 	txmgmt->queued++;
 
-	if (txmgmt->queued >= nitems(txmgmt->data) - 1)
+	if (arvif == &sc->sc_vif && txmgmt->queued >= nitems(txmgmt->data) - 1)
 		sc->qfullmsk |= (1U << QWZ_MGMT_QUEUE_ID);
 
 	return 0;
@@ -26647,6 +26937,70 @@ qwz_start_scan(struct qwz_softc *sc, struct scan_req_params *arg)
 	return ret;
 }
 
+int
+qwz_mon_dwell_start(struct qwz_softc *sc, uint32_t freq, int dwell_ms)
+{
+	struct scan_req_params *arg;
+	int ret;
+
+	if (sc->scan.state != ATH11K_SCAN_IDLE || sc->sc_awdltest_active || !sc->sc_vif.is_started || QWZ_CRASHED(sc) || !sc->fw_initialized)
+		return EBUSY;
+	arg = malloc(sizeof(*arg), M_DEVBUF, M_ZERO | M_NOWAIT);
+	if (arg == NULL)
+		return ENOMEM;
+	qwz_wmi_start_scan_init(sc, arg);
+	arg->vdev_id = sc->sc_vif.vdev_id;
+	arg->pdev_id = sc->pdevs[0].pdev_id;
+	// A late completion from an earlier visit must not release a new one.
+	sc->mon_dwell_scan_id = 0xA000 | ((sc->mon_dwell_scan_id + 1) & 0x0fff);
+	if (sc->mon_dwell_scan_id == 0xA000)
+		sc->mon_dwell_scan_id++;
+	arg->scan_id = sc->mon_dwell_scan_id;
+	arg->scan_req_id = QWZ_MON_DWELL_REQ_ID;
+	arg->scan_priority = WMI_SCAN_PRIORITY_HIGH;
+	arg->scan_f_passive = 1;
+	if (qwz_moncoexdwellflags & 1)	/* F2f: without this the firmware forwards only beacons and probe responses during a scan */
+		arg->scan_f_promisc_mode = 1;
+	if (qwz_moncoexdwellflags & 2)
+		arg->scan_f_offchan_mgmt_tx = 1;
+	if (qwz_moncoexdwellflags & 4)
+		arg->scan_f_offchan_data_tx = 1;
+	arg->dwell_time_passive = dwell_ms;
+	arg->dwell_time_active = dwell_ms;
+	arg->burst_duration = dwell_ms;	/* ath11k remain-on-channel: reserve a contiguous visit */
+	arg->max_scan_time = dwell_ms + 1000;
+	arg->notify_scan_events = WMI_SCAN_EVENT_STARTED | WMI_SCAN_EVENT_COMPLETED | WMI_SCAN_EVENT_BSS_CHANNEL | WMI_SCAN_EVENT_FOREIGN_CHAN |
+	    WMI_SCAN_EVENT_DEQUEUED | WMI_SCAN_EVENT_START_FAILED | WMI_SCAN_EVENT_PREEMPTED | WMI_SCAN_EVENT_FOREIGN_CHAN_EXIT;
+	arg->num_chan = 1;
+	arg->chan_list = mallocarray(1, sizeof(*arg->chan_list), M_DEVBUF, M_NOWAIT | M_ZERO);
+	if (arg->chan_list == NULL) {
+		free(arg, M_DEVBUF, sizeof(*arg));
+		return ENOMEM;
+	}
+	arg->chan_list[0] = freq;
+	const uint32_t radio_epoch = sc->sc_fw_epoch;
+	ret = qwz_wmi_send_scan_start_cmd(sc, arg);
+	if (ret == 0 && radio_epoch == sc->sc_fw_epoch)
+		sc->mon_radio_roc_busy = 1;
+	free(arg->chan_list, M_DEVBUF, sizeof(*arg->chan_list));
+	free(arg, M_DEVBUF, sizeof(*arg));
+	return ret;
+}
+
+int
+qwz_mon_dwell_cancel(struct qwz_softc *sc)
+{
+	if (!sc->mon_dwell_inflight || !sc->mon_dwell_scan_id)
+		return 0;
+	struct scan_cancel_param arg = {};
+	arg.req_type = WLAN_SCAN_CANCEL_SINGLE;
+	arg.scan_id = sc->mon_dwell_scan_id;
+	arg.requester = QWZ_MON_DWELL_REQ_ID;
+	arg.vdev_id = sc->sc_vif.vdev_id;
+	arg.pdev_id = sc->pdevs[0].pdev_id;
+	return qwz_wmi_send_scan_stop_cmd(sc, &arg);
+}
+
 #define ATH11K_MAC_SCAN_CMD_EVT_OVERHEAD		200 /* in msecs */
 
 int
@@ -26659,6 +27013,9 @@ qwz_scan(struct qwz_softc *sc, int bgscan)
 	int ret = 0, num_channels, i;
 	uint32_t scan_timeout;
 	int scan_2ghz = 1, scan_5ghz = 1, join_hint = 0;
+
+	if (qwz_mon_scan_hold(ic))
+		return EBUSY;
 
 	/*
 	 * TODO Will we need separate scan iterations on devices with
@@ -26702,6 +27059,13 @@ qwz_scan(struct qwz_softc *sc, int bgscan)
 #endif
 	if (ret)
 		goto exit;
+
+	ret = qwz_mon_scan_drain(sc);
+	if (ret) {
+		if (sc->scan.state == ATH11K_SCAN_STARTING)
+			qwz_mac_scan_finish(sc);
+		goto exit;
+	}
 
 	arg = malloc(sizeof(*arg), M_DEVBUF, M_ZERO | M_NOWAIT);
 	if (!arg) {
@@ -26861,6 +27225,9 @@ qwz_scan(struct qwz_softc *sc, int bgscan)
 	/* Add a margin to account for event/command processing */
 	scan_timeout += ATH11K_MAC_SCAN_CMD_EVT_OVERHEAD;
 
+	if (qwz_mon_scan_promisc(sc))
+		arg->scan_f_promisc_mode = 1;
+
 	ret = qwz_start_scan(sc, arg);
 #ifdef AIRPORT_WCL
 	if (ic->ic_wcl_join_requested)
@@ -26967,6 +27334,9 @@ qwz_bgscan(struct ieee80211com *ic)
 {
 	struct ifnet *ifp = &ic->ic_if;
 	struct qwz_softc *sc = (struct qwz_softc *)(ifp->if_softc);
+
+	if (qwz_mon_scan_hold(ic))
+		return EBUSY;
 
 	qwz_add_task(sc, systq, &sc->bgscan_task);
 
@@ -28296,6 +28666,8 @@ qwz_attach(struct qwz_softc *sc)
 
 	TAILQ_INIT(&sc->peers);
 
+	qwz_mon_attach(sc);
+
 	error = qwz_init(ifp);
 	if (error)
 		return;
@@ -28409,4 +28781,16 @@ qwz_activate(struct device *self, int act)
 	}
 
 	return 0;
+}
+
+int
+qwz_awdl_vdev_busy(struct qwz_softc *sc)
+{
+	return sc->sc_awdltest_active;
+}
+
+int
+qwz_mon_awdl_addr_ours(struct qwz_softc *sc, const uint8_t *addr)
+{
+	return sc->sc_awdl_addr_valid && IEEE80211_ADDR_EQ(addr, sc->sc_awdl_addr);
 }

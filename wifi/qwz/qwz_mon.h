@@ -159,8 +159,14 @@ int	qwz_mon_claims_data(struct qwz_softc *, const uint8_t *a1, const uint8_t *a2
 int	qwz_mon_coex_halt(struct qwz_softc *);
 /* K5 (L1-C13, C14): called once a second from qwz_watchdog under the gate: stops the cell when the station's channel changed, and runs the deaf-station probe after a coex cell stopped */
 void	qwz_mon_coex_probe(struct qwz_softc *);
-/* K5 (L1-C8): management-transmit descriptor ids below this belong to the station while a coex cell runs; the cell's ring is ids QWZ_MON_COEX_STA_SLOTS to 63 (qwz.c asserts it equals QWZ_BSS_TXMGMT_SLOTS) */
-#define QWZ_MON_COEX_STA_SLOTS	8
+/* Station descriptors occupy 0–63 and the legacy AWDL pool starts at 0x40. */
+#define QWZ_MON_TX_DESC_BASE	0x80
+enum {
+	QWZ_MON_VDEV_IDLE,
+	QWZ_MON_VDEV_START,
+	QWZ_MON_VDEV_STOP
+};
+
 /*
  * M3/M4: debug.qwz.awdlif = "feth0" | "-feth0". Sets or clears IFEF_AWDL
  * (xnu if_private.h: 0x00100000, which drags LOCALNET_PRIVATE, IPV6_ND6ALT
@@ -245,6 +251,7 @@ void	qwz_mon_capture_mgmt_mbuf(struct qwz_softc *, struct mbuf *, int rssi, uint
 void	qwz_mon_capture_reo_mbuf(struct qwz_softc *, struct mbuf *);
 struct qwz_rx_msdu;
 int	qwz_mon_capture_wbm_msdu(struct qwz_softc *, struct qwz_rx_msdu *);	/* K6 (K6-1): 1 = copied into the capture, the caller still frees the mbuf */
+void	qwz_mon_capture_rxdma_mbuf(struct qwz_softc *, struct mbuf *, uint32_t);
 /* K1 W2b: evidence hooks, no effect on any decision. what: 0 a WMI credit consumed (htc send), 1 a credit report arrived, 2 a consumed credit was given back unused. */
 void	qwz_mon_lat_credit(struct qwz_softc *, int eid, int credits, int what);
 /* K1 W2b: ring 0..3 = REO destination ring, n buffers reaped. */

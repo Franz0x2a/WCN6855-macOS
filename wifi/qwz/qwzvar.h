@@ -55,6 +55,8 @@ extern uint32_t	qwz_debug;
 #include "qwz_signal.h"
 #include "QwzSignal.hpp"
 #include "qwz_awdl.h"
+#include "qwz_radio_rx.h"
+#include "qwz_scanfix.h"
 
 #define ath12k_peer ath11k_peer
 #define ATH12K_HTC_EP_COUNT ATH11K_HTC_EP_COUNT
@@ -1960,7 +1962,8 @@ struct qwz_softc {
 	uint32_t			sc_bss_rssi_nsamples;
 	uint64_t			sc_bss_rssi_ns;
 	uint32_t			sc_peer_del_fail;
-	int				vdev_delete_done;
+	int				vdev_delete_done, vdev_delete_pending;
+	uint32_t			vdev_delete_id;
 	int				sc_awdl_listening;
 	void				(*sc_awdl_rx)(void *arg, const uint8_t *frame, size_t len, int rssi, uint32_t freq, uint32_t chan, uint32_t rate);
 	void				*sc_awdl_rx_arg;
@@ -1997,12 +2000,6 @@ struct qwz_softc {
 	struct {
 		uint32_t vdev_id, mac_id;
 	} hwm_map[8];
-	struct qwz_vif			sc_monvif;
-	int				mon_active, mon_coex, mon_coex_probe, mon_fw_dirty, mon_chan;
-	struct {
-		uint32_t frames, mgmt, reo, rx_psf, tx_sent, tx_ok, tx_fail, ufr_inflight;
-		uint32_t coex_cell_mgmt, coex_st_mgmt, coex_cell_data, coex_st_data, coex_drop;
-	} mon_stats;
 
 	struct ieee80211com		sc_ic;
 	uint32_t			sc_flags;
@@ -2159,6 +2156,163 @@ struct qwz_softc {
 
 	qwz_timeout_t			 mon_reap_timer;
 #define ATH11K_MON_TIMER_INTERVAL	10
+
+	qwz_timeout_t			 mon_cell_timer;
+
+	/* qwz_mon.c: monitor-mode capture (debug.qwz.mon). */
+	struct qwz_vif			 sc_monvif;
+	int				 mon_active, mon_vdev_created, mon_driver_stopping;
+	int				 mon_vdev_wait, mon_vdev_done, mon_vdev_error;
+	unsigned int			 mon_rx_filter_mask;
+	/* Qualcomm radio control: capability observer and opt-in persistent RX lease. */
+	uint32_t			 mon_radio_services, mon_radio_services_epoch;
+	int				 mon_radio_roc_busy; /* Cleared only by a real terminal event or a new epoch. */
+	struct qwz_radio_rx_state	 mon_radio_rx;
+	struct qwz_scanfix_state	 mon_scanfix;	/* W9: the cell on the station's channel is repaired after a station scan (qwz_scanfix.h) */
+	/*
+	 * K5 (L1-C1, debug.qwz.moncoex): the cell that shares the radio with the running station. mon_coex is 1 only while a coex cell runs (every K5 branch
+	 * tests it, never the sysctl, so a live write cannot flip a running cell); mon_coex_setup is 1 while qwz_mon_start of a coex cell is in progress
+	 * (qwz_newstate_task waits on it for at most 2 s) and also makes the create/start/filter code take the coex branches before mon_coex is set;
+	 * base_vdevs/base_peers are the station's counts recorded at admission; halt, swapped and probe belong to the stop path (C13, C10, C14);
+	 * mon_coex_sta_addr is the station's own address; mon_coex_stopped_ns is when the last coex cell stopped.
+	 */
+	int				 mon_coex, mon_coex_setup, mon_coex_base_vdevs, mon_coex_base_peers, mon_coex_halt, mon_coex_swapped, mon_coex_probe;
+	int				 mon_native_auto, mon_native_manual, mon_native_owned;
+	int				 mon_native_preferred_channel;
+	int				 mon_native_preferred_user;	/* W6: 1 = the preferred channel was chosen while running (debug.qwz.mon), not by the kext's property list: only that outranks debug.qwz.nativesamechan */
+	uint64_t			 mon_native_next_ns, mon_native_pause_until_ns;
+	/* F2e: host-paced visits to the cell's channel (debug.qwz.moncoexdwell): one single-channel passive scan at a time on the station vdev */
+	struct task			 mon_dwell_task;
+	/*
+	 * W4 probe (debug.qwz.celldata, qwz_mon.c): the AirDrop device served through the firmware's data path.
+	 * state: 0 none, 1 set-up asked (mon_dp_task), 2 ready, -1 failed until celldata is written again or the
+	 * cell restarts; gen: bumped by every cell teardown, so a set-up that slept across one stops.
+	 */
+	struct task			 mon_dp_task;
+	int				 mon_dp_state;
+	int				 mon_dp_seen;
+	uint32_t			 mon_dp_gen;
+	uint8_t				 mon_dp_addr[IEEE80211_ADDR_LEN];
+	struct ieee80211_node		*mon_dp_ni;
+	uint32_t			 mon_dp_sub, mon_dp_suberr, mon_dp_other, mon_dp_done, mon_dp_acked;
+	uint32_t			 mon_dp_status[8];
+	uint32_t			 mon_dp_rate, mon_dp_agesum, mon_dp_agemax;
+	/*
+	 * W5: state 3 = removal asked (mon_dp_task; mon_dp_why says why). epoch: the firmware start the peer belongs to.
+	 * last_ms: the last data frame handed to the data path (an idle peer is removed). Per slot of the data
+	 * transmit ring: the frame as the cell built it, kept until its completion so that an unacknowledged one
+	 * joins the re-send list exactly as a management-path frame does. sc_dp_last_slot: the slot qwz_dp_tx used.
+	 */
+	const char			*mon_dp_why;
+	uint32_t			 mon_dp_epoch, mon_dp_last_ms, mon_dp_rx, mon_dp_kept, mon_dp_removed;
+	/*
+	 * W6: the data path follows the transfer. alt_addr is the other device unicast data frames were addressed to while
+	 * the peer was someone else, alt_n how many of them since alt_ms; mon_dp_switched counts the peers given up for it.
+	 */
+	uint8_t				 mon_dp_alt_addr[IEEE80211_ADDR_LEN];
+	uint32_t			 mon_dp_alt_n, mon_dp_alt_ms, mon_dp_switched;
+	int				 sc_dp_last_slot;
+	struct {
+		struct mbuf	*orig;
+		uint64_t	 first_ns;
+		uint32_t	 serial;
+		uint8_t		 tries;
+	}				 mon_dp_slot[512];
+	int				 mon_dwell_inflight, mon_dwell_onchannel;
+	int				 mon_dwell_submitting;	/* a WMI sender may sleep while a scan waits */
+	uint32_t			 mon_dwell_scan_id;	/* changes each visit, survives cell stop/restart */
+	uint64_t			 mon_dwell_arrived_ns;
+	uint64_t			 mon_dwell_ended_ns;	/* AL (aligned visits): when the last visit ended, 0 before the first */
+	int				 mon_dwell_plan_ms;	/* AL: the length of the visit being started when it follows a receiver's schedule, 0 = debug.qwz.moncoexdwell */
+	uint64_t			 mon_dwell_next_ns, mon_dwell_sent_ns;
+	int				 mon_coex_swap_ring;	/* F2d: with debug.qwz.moncoexfilter 3 (mon_coex_swapped 2) the one rx_mac_buf_ring that carries the monitor filter, else -1 */
+	uint8_t				 mon_coex_sta_addr[IEEE80211_ADDR_LEN];
+	uint64_t			 mon_coex_stopped_ns;
+	struct task			 mon_coex_task;	/* K5 (L1-C13, C14): runs in the gate on systq (the 1 s watchdog tick runs on the workloop thread, which may not sleep); NOT reference-counted */
+	int				 mon_coex_task_why;	/* bit 1 stop the cell, 2 restore the RX filter, 4 restart the station vdev, 8 start the native cell, 16 repair the cell after a scan (W9); set by the tick, taken by the task */
+	int				 mon_fw_dirty;	/* a cell ran: restart the firmware before the station */
+	int				 mon_chan;
+	uint32_t			 mon_freq;
+	int				 mon_bssid_set;
+	uint8_t				 mon_bssid[IEEE80211_ADDR_LEN];
+	int				 mon_self_peer;	/* AP vdev's own peer entry exists */
+	int				 mon_sender_peer;	/* raw firmware peer for mon_sender_addr */
+	uint8_t				 mon_sender_addr[IEEE80211_ADDR_LEN];
+	uint8_t				 mon_tx_kind[64];	/* per transmit slot: 0 replay, 1 user mgmt, 2 user data, 3 user ctrl */
+	/*
+	 * RS (f2u), debug.qwz.nativeresend: a native data frame the receiver did not acknowledge is kept (qwz_mon_tx_compl) and waits here, ordered by its first
+	 * submission, for another try from the native pump. The per-slot arrays carry a frame's history across its submissions; the three ctx fields are set
+	 * around one qwz_mon_tx_bytes call by qwz_mon_native_resend_send. mon_tx_tries 0: not a native data frame, never kept.
+	 */
+	struct qwz_mon_resend {
+		struct mbuf	*m;
+		uint64_t	 first_ns, notbefore_ns;
+		uint32_t	 serial;
+		uint8_t		 tries;
+	}				 mon_rs[QWZ_MON_RS_MAX];
+	unsigned int			 mon_rs_count;
+	uint32_t			 mon_rs_serial, mon_rs_ctx_serial;
+	uint8_t				 mon_rs_ctx_tries;
+	uint64_t			 mon_rs_ctx_first_ns;
+	uint8_t				 mon_tx_tries[64];
+	uint32_t			 mon_tx_serial[64];
+	uint64_t			 mon_tx_first_ns[64];
+	/* SD (f2v), debug.qwz.nativescanrest: native AirDrop data frames, sent and received, counted in one-second windows; mon_busy_until_ns is until when a transfer counts as running (qwz_mon_native_busy) */
+	uint64_t			 mon_busy_win_ns, mon_busy_until_ns;
+	uint32_t			 mon_busy_cur;
+	int				 mon_rate_applied;	/* RT (f2u): the debug.qwz.monrate value the cell vdev was last given, -1 none since the cell started */
+	int				 mon_txp_valid, mon_txp_err;	/* K4 (M1), debug.qwz.monfmt: the next capture-vdev management send carries a tx_params TLV (set and cleared around one call by qwz_mon_tx_bytes); the error the firmware send returned for it */
+	uint32_t			 mon_txp_d0, mon_txp_d1;	/* K4 (M1): the two tx_params dwords of that send */
+	struct {
+		uint32_t entries, mpdus, frames, bufs, mgmt;
+		uint32_t reo, reo_err, wbm_err;
+		uint32_t rx_psf, tx_sent, tx_fail, tx_ok, tx_discard, tx_inspect, tx_noack, tx_other;
+		int32_t last_ack_rssi;
+		/* Frames handed in from userspace (M2), by 802.11 type. */
+		uint32_t ufr_sent, ufr_full, ufr_fail;
+		uint32_t ufr_mgmt_ok, ufr_mgmt_bad, ufr_data_ok, ufr_data_bad, ufr_ctrl_ok, ufr_ctrl_bad;
+		uint64_t ufr_data_acked_bytes;
+		uint32_t ufr_data_noack;
+		uint32_t ufr_data_resent, ufr_data_gaveup, ufr_data_rsfull;	/* RS (f2u): native data frames submitted again; dropped after the last allowed try or past the window; dropped because QWZ_MON_RS_MAX frames already waited */
+		uint32_t ufr_inflight;	/* K2b (W1b): user DATA and CONTROL frames (kind 2, 3) in flight in the capture TX ring, the number monqmax is compared with; management frames are never counted */
+		uint32_t ufr_nocred, ufr_qmax;	/* K1 (W1): refused early with ENOSPC by monnocred (no credit) and by monqmax; both are also counted in ufr_full */
+		uint32_t ufr_reaped, ufr_livefull;	/* K2c (C2): slots freed by the stale-slot reaper (debug.qwz.monreap); sends refused because the next slot was still occupied */
+		uint32_t ufr_compl_range, ufr_compl_nom, ufr_compl_sta;	/* K2c (C3): completions ignored by qwz_mon_tx_compl: descriptor id out of range, no frame in the capture slot, the slot belongs to the station's ring */
+		uint32_t ufr_gate;	/* K2c (C4): times qwz_mon_txframe_gated ran (command-gate holds taken by user frame writes) */
+		uint32_t wmi_mgmt_rx_events, ring_mgmt_frames;	/* K2c (C4): WMI management-RX events seen while the cell runs (before any filter); management frames that arrived through the RX ring path */
+		uint32_t ufr_fmt, ufr_fmtfail;	/* K4 (M1): user frames sent with a tx_params block (debug.qwz.monfmt); of those, frames whose tx_params send failed and went again without */
+		uint32_t badcookie, nolink, duplink, linkret_fail;
+		uint32_t coex_st_mgmt, coex_cell_mgmt, coex_st_data, coex_cell_data, coex_drop;
+		uint32_t coex_scan_mgmt;
+		int coex_scan_rssi_min, coex_scan_rssi_max;
+		uint32_t dwell_start, dwell_done, dwell_onchan, dwell_fail, dwell_lost;	/* F2e: visits asked, completed, arrivals on the cell's channel, refused or failed, never answered */
+		uint32_t dwell_wrongfreq, dwell_lastfreq, dwell_lastms;
+		uint32_t dwell_aligned, dwell_deferred;	/* AL: visits started for a receiver's run on the channel; starts put off until one */
+		uint32_t coex_awdl_otherfreq;	/* F2d: AWDL-BSS management frames the firmware reported on another frequency than the cell's (refused as before; evidence) */	/* K5 (L1-C6, C7, C15): while a coex cell runs, frames the claim tests sent to the station (st_*), to the cell's capture (cell_*), or dropped (drop); reset with the rest of mon_stats at cell start */
+		uint32_t coex_wbm_taken, coex_wbm_skipped, coex_wbm_badhdr;	/* K6 (K6-1): coex cell, WBM error ring: peer-less data frames copied to the capture (taken), multi-buffer or already-processed frames left alone (skipped), frames whose descriptor or length could not be used (badhdr); reset at cell start */
+		uint64_t last_log;
+	} mon_stats;
+
+	/*
+	 * K1 W2b: the cell's evidence counters, printed once per 5 s as the 'qwz: mon: lat:' line (qwz_mon.c). Reset when a cell starts. Latency samples are
+	 * kept in microseconds for the current 5 s window only (the arrays are emptied at each print); samples that do not fit are counted in *_lost.
+	 */
+	struct {
+		uint64_t tx_ns[64];		/* per management-transmit slot: when it was handed to the firmware, 0 = no sample */
+		uint64_t rx_bytes, tx_bytes;	/* since the cell started */
+		uint64_t rx_bytes_l, tx_bytes_l;	/* values at the previous print */
+		uint32_t rx_frames, tx_frames;
+		uint32_t rx_frames_l, tx_frames_l;
+		uint32_t rxring[5];		/* reaps: [0..3] REO destination ring buffers, [4] the cell's RXDMA error ring (mpdus) */
+		uint32_t rxring_l[5];
+		uint32_t cl[256];		/* management-transmit completion latency, us */
+		uint32_t ncl, cl_lost;
+		uint32_t cr[256];		/* credit-return latency (WMI send to next credit report), us */
+		uint32_t ncr, cr_lost;
+		uint64_t cr_stamp;		/* when the oldest unreported WMI send happened */
+		uint32_t cr_out;		/* WMI credits sent and not yet reported */
+		uint32_t cr_reports;		/* credit reports seen for the WMI endpoint */
+	} mon_lat;
 
 	/* Provided by attachment driver: */
 	struct qwz_ops			ops;

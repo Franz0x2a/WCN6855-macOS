@@ -112,6 +112,7 @@ qwz_wake_all_waiters(struct qwz_softc *sc)
 	wakeup(&sc->qmi_resp);		wakeup(&sc->scan.state);	wakeup(&sc->peer_mapped);
 	wakeup(&sc->peer_assoc_done);	wakeup(&sc->ctl_resp);		wakeup(&sc->wmi.unified_ready);
 	wakeup(&sc->wmi.service_ready);	wakeup(&sc->wmi.hw_mode_ready);	wakeup(&sc->vdev_setup_done);
+	wakeup(&sc->mon_vdev_done);
 	wakeup(&sc->vdev_delete_done);	wakeup(&sc->sc_req_mem_ind);	wakeup(&sc->qrtr_server);
 	wakeup(&sc->peer_delete_done);	wakeup(&sc->install_key_done);	wakeup(&sc->fwmem_ready);
 	wakeup(&sc->fw_ready);		wakeup(sc->dp.rx_tid_retire);	wakeup(&sc->dp.htt_tgt_version_received);
