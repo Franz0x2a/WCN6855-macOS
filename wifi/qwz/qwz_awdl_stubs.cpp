@@ -141,7 +141,13 @@ void qwz_awdl_pool_log(struct qwz_softc *) {}
 int qwz_awdl_vdev_params(struct qwz_softc *, const char *) { return 0; }
 int qwz_wmi_force_fw_hang(struct qwz_softc *, uint32_t, uint32_t) { return ENOTSUP; }
 int qwz_mac_vdev_delete_wait(struct qwz_softc *, struct qwz_vif *) { return 0; }
-void qwz_wpa3_sync(struct ieee80211com *) {}
+void qwz_wpa3_sync(struct ieee80211com *ic) {
+	ic->ic_wpa3 = qwz_wpa3 != 0;
+	if (ic->ic_wpa3)
+		ic->ic_caps |= IEEE80211_C_MFP;
+	else
+		ic->ic_caps &= ~IEEE80211_C_MFP;
+}
 void qwz_he160_sync(struct ieee80211com *) {}
 
 int qwz_stage_park(struct qwz_softc *, int n, const char *what)

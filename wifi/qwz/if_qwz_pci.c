@@ -1069,8 +1069,15 @@ unsupported_wcn6855_soc:
 	    IEEE80211_C_MONITOR |	/* monitor mode supported */
 #endif
 	    IEEE80211_C_SHSLOT |	/* short slot time supported */
-	    IEEE80211_C_SHPREAMBLE |	/* short preamble supported */
-	    IEEE80211_C_MFP;		/* management frame protection */
+	    IEEE80211_C_SHPREAMBLE;	/* short preamble supported */
+
+	{
+		int wpa3 = 0;
+		qwz_wpa3 = PE_parse_boot_argn("-itlwmwpa3", &wpa3, sizeof(wpa3)) ? 1 : 0;
+		qwz_wpa3_sync(ic);
+		qwz_log("qwz: wpa3: %s at start (boot-arg -itlwmwpa3 %s)\n",
+		    qwz_wpa3 ? "on" : "off", qwz_wpa3 ? "given" : "not given");
+	}
 
 	ic->ic_sup_rates[IEEE80211_MODE_11A] = ieee80211_std_rateset_11a;
 	ic->ic_sup_rates[IEEE80211_MODE_11B] = ieee80211_std_rateset_11b;
