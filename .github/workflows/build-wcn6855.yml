@@ -1,94 +1,69 @@
-name: Build WCN6855 (FastConnect 6900) Kexts
+name: Build AirportWCN6855 (FastConnect 6900) Kext
 
 on:
   push:
-    branches: [ wcn6855, main ]
-  pull_request:
+    branches: [ main, wcn6855 ]
   workflow_dispatch:
 
 jobs:
-  build-wifi:
+  build-airport-wcn6855:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch Wi-Fi firmware (WCN6855)
+      - name: Check macOS toolchain
+        run: |
+          sw_vers
+          xcode-select -p
+          xcrun clang++ --version
+
+      - name: Fetch WCN6855 firmware
         run: ./wifi/scripts/fetch-firmware.sh
 
-      - name: Build QwzMac.kext (initial pass)
-        id: build_pass1
+      - name: Build AirportWCN6855.kext
+        id: build
         continue-on-error: true
-        run: PRODUCT=QwzMac ./wifi/build.sh
+        run: PRODUCT=AirportWCN6855 ./wifi/build.sh
 
-      - name: Auto-apply cxx_casts.py and rebuild if needed
-        id: build_pass2
-        if: steps.build_pass1.outcome == 'failure'
-        continue-on-error: true
+      - name: Dump compiler logs on failure
+        if: steps.build.outcome == 'failure'
         run: |
-          cd wifi
-          VERSION=$(cat VERSION)
-          MKSDK=$PWD/deps/MacKernelSDK
-          FLAGS=(-arch x86_64 -mmacosx-version-min=13.0 -fapple-kext -mkernel -nostdinc
-            -isystem "$MKSDK/Headers" -isystem itl80211/openbsd -isystem itl80211 -isystem include -iquote itl80211/linux -I qwz -I controller -I firmware -I sae
-            -include controller/PrivateSPI.pch
-            -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -D__PRIVATE_SPI__ -DIEEE80211_STA_ONLY
-            -DITLWM_VERSION="\"$VERSION\"" -DGIT_COMMIT="\"$(git rev-parse --short HEAD 2>/dev/null || echo none)\""
-            -DQWZMAC_VERSION="\"$VERSION\""
-            -x c++ -std=gnu++14 -fno-rtti -fno-exceptions -fno-builtin -fno-common -fno-cxx-exceptions
-            -O2 -g -Wno-deprecated-register -Wno-everything)
-          for pass in 1 2; do
-            echo "=== cxx_casts pass $pass ==="
-            for f in qwz/qwz.c qwz/if_qwz_pci.c; do
-              xcrun clang++ "${FLAGS[@]}" -fdiagnostics-print-source-range-info -ferror-limit=0 -c "$f" -o /dev/null 2> /tmp/diag.txt || true
-              python3 scripts/port/cxx_casts.py /tmp/diag.txt "$f"
-            done
-          done
-          cd ..
-          git diff wifi/qwz/ > qwz-cxx.patch || true
-          PRODUCT=QwzMac ./wifi/build.sh
-
-      - name: Dump compiler diagnostics on failure
-        if: steps.build_pass1.outcome == 'failure' && steps.build_pass2.outcome == 'failure'
-        run: |
-          for l in wifi/build/obj-qwzmac/*.log; do
+          for l in wifi/build/obj-airport/*.log; do
             if [ -s "$l" ] && grep -q 'error:' "$l"; then
               echo "=== $l ==="
               cat "$l"
             fi
           done
-          cd wifi
-          VERSION=$(cat VERSION)
-          MKSDK=$PWD/deps/MacKernelSDK
-          FLAGS=(-arch x86_64 -mmacosx-version-min=13.0 -fapple-kext -mkernel -nostdinc
-            -isystem "$MKSDK/Headers" -isystem itl80211/openbsd -isystem itl80211 -isystem include -iquote itl80211/linux -I qwz -I controller -I firmware -I sae
-            -include controller/PrivateSPI.pch
-            -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -D__PRIVATE_SPI__ -DIEEE80211_STA_ONLY
-            -DITLWM_VERSION="\"$VERSION\"" -DGIT_COMMIT="\"$(git rev-parse --short HEAD 2>/dev/null || echo none)\""
-            -DQWZMAC_VERSION="\"$VERSION\""
-            -x c++ -std=gnu++14 -fno-rtti -fno-exceptions -fno-builtin -fno-common -fno-cxx-exceptions
-            -O2 -g -Wno-deprecated-register -Wno-everything -ferror-limit=0)
-          xcrun clang++ "${FLAGS[@]}" -c qwz/qwz.c -o /dev/null 2> ../qwz-full-errors.log || true
-          echo "=== qwz.c full errors (line count: $(wc -l < ../qwz-full-errors.log)) ==="
-          cat ../qwz-full-errors.log
 
-      - name: Upload QwzMac diagnostics and patch
-        if: always()
+      - name: Upload diagnostics on failure
+        if: steps.build.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
-          name: QwzMac-diagnostics
+          name: AirportWCN6855-diagnostics
           if-no-files-found: ignore
-          path: |
-            qwz-cxx.patch
-            qwz-full-errors.log
-            wifi/build/obj-qwzmac/*.log
+          path: wifi/build/obj-airport/*.log
 
-      - name: Upload QwzMac.kext
-        if: steps.build_pass1.outcome == 'success' || steps.build_pass2.outcome == 'success'
+      - name: Fail if build failed
+        if: steps.build.outcome == 'failure'
+        run: exit 1
+
+      - name: Verify and package AirportWCN6855.kext
+        run: |
+          mkdir -p dist
+          KEXT=wifi/build/AirportWCN6855.kext
+          BIN="$KEXT/Contents/MacOS/AirportWCN6855"
+          ls -la "$KEXT/Contents" "$KEXT/Contents/MacOS"
+          file "$BIN"
+          otool -h "$BIN"
+          (cd wifi/build && zip -r -9 ../../dist/AirportWCN6855-Tahoe.zip AirportWCN6855.kext)
+          (cd dist && shasum -a 256 AirportWCN6855-Tahoe.zip > SHA256SUMS.txt)
+          shasum -a 256 "$BIN" >> dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload AirportWCN6855-Tahoe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: QwzMac-wcn6855
-          path: wifi/build/QwzMac.kext
-
-      - name: Fail job if QwzMac.kext build failed
-        if: steps.build_pass1.outcome == 'failure' && steps.build_pass2.outcome == 'failure'
-        run: exit 1
+          name: AirportWCN6855-Tahoe
+          path: |
+            dist/AirportWCN6855-Tahoe.zip
+            dist/SHA256SUMS.txt
