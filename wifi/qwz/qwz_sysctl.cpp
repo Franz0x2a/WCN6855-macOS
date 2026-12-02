@@ -792,7 +792,7 @@ SYSCTL_INT(_debug_qwz, OID_AUTO, moncoexwbm, CTLFLAG_RW | CTLFLAG_LOCKED,
 SYSCTL_INT(_debug_qwz, OID_AUTO, moncoexscan, CTLFLAG_RW | CTLFLAG_LOCKED,
     &qwz_moncoexscan, 0, "K5 L1-C1/C11: 1 = while a coex cell runs, scans are answered from the node table and never reach the firmware (default); 0 = passed to the firmware; read live");
 SYSCTL_INT(_debug_qwz, OID_AUTO, moncoexcred, CTLFLAG_RW | CTLFLAG_LOCKED,
-    &qwz_moncoexcred, 0, "K5 L1-C1/C9: 1 = the coex cell never takes the last WMI credit, the station keeps it (default); 0 = no reservation; read live");
+    &qwz_moncoexcred, 0, "WMI credits reserved for the station during coex (default 1), capped below the endpoint's allocation; read live");
 SYSCTL_INT(_debug_qwz, OID_AUTO, moncoexfw, CTLFLAG_RW | CTLFLAG_LOCKED,
     &qwz_moncoexfw, 0, "K5 L1-C1/C13: 0 = a coex cell stop does not mark the firmware for a restart (default); 1 = the old restart at the next qwz_init; read live");
 SYSCTL_INT(_debug_qwz, OID_AUTO, moncoexnss, CTLFLAG_RW | CTLFLAG_LOCKED,

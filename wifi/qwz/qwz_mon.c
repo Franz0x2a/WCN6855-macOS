@@ -33,6 +33,7 @@ int	qwz_mac_setup_vdev_create_params(struct qwz_softc *, struct qwz_vif *, struc
 int	qwz_mac_op_update_vif_offload(struct qwz_softc *, struct qwz_pdev *, struct qwz_vif *);
 int	qwz_get_num_chains(uint32_t);
 int	qwz_dp_tx_htt_rx_filter_setup(struct qwz_softc *, uint32_t, int, enum hal_ring_type, size_t, struct htt_rx_ring_tlv_filter *);
+uint8_t	qwz_htc_get_credit_allocation(struct qwz_htc *, uint16_t);
 struct mbuf *qwz_wmi_alloc_mbuf(size_t);
 int	qwz_wmi_cmd_send(struct qwz_pdev_wmi *, struct mbuf *, uint32_t);
 int	qwz_wmi_cmd_send_nowait(struct qwz_pdev_wmi *, struct mbuf *, uint32_t);
@@ -341,17 +342,18 @@ qwz_mon_fw_unavail(struct qwz_softc *sc)
 }
 
 /*
- * K5 (L1-C9): beside the station the cell leaves debug.qwz.moncoexcred (default 1) WMI credits to the station: 1 when only that many are left. 0 outside a
- * coex cell and with the switch at 0, so K4 is unchanged. Read live.
+ * Reserve credits for the station when the shared endpoint has room for both
+ * users. Shadow-register hardware such as WCN6855 gets only one WMI credit.
+ * Leave at least one usable for the cell; HTC still serializes both senders.
  */
 static int
-qwz_mon_cred_reserved(struct qwz_softc *sc)
+qwz_mon_credit_reserve(struct qwz_softc *sc, const struct qwz_htc_ep *ep)
 {
-	struct qwz_pdev_wmi *wmi = &sc->wmi.wmi[sc->pdevs[0].pdev_id];
-
-	if (!sc->mon_coex || qwz_moncoexcred <= 0 || (unsigned int)wmi->eid >= (unsigned int)ATH11K_HTC_EP_COUNT)
+	if (!sc->mon_coex || qwz_moncoexcred <= 0 ||
+	    !sc->hw_params.credit_flow || !ep->tx_credit_flow_enabled)
 		return 0;
-	return sc->htc.endpoint[wmi->eid].tx_credits <= qwz_moncoexcred;
+	const int allocated = qwz_htc_get_credit_allocation(&sc->htc, ep->service_id);
+	return allocated <= 1 ? 0 : MIN(qwz_moncoexcred, allocated - 1);
 }
 
 static int
@@ -359,10 +361,12 @@ qwz_mon_no_credit(struct qwz_softc *sc)
 {
 	struct qwz_pdev_wmi *wmi = &sc->wmi.wmi[sc->pdevs[0].pdev_id];
 
-	if (qwz_mon_cred_reserved(sc))	/* K5 (L1-C9) */
+	if ((unsigned int)wmi->eid >= (unsigned int)ATH11K_HTC_EP_COUNT ||
+	    (__atomic_load_n(&sc->sc_inject, __ATOMIC_ACQUIRE) & QWZ_INJ_WMI_STARVE) != 0)
 		return 1;
-	return (unsigned int)wmi->eid >= (unsigned int)ATH11K_HTC_EP_COUNT || sc->htc.endpoint[wmi->eid].tx_credits == 0 ||
-	    (__atomic_load_n(&sc->sc_inject, __ATOMIC_ACQUIRE) & QWZ_INJ_WMI_STARVE) != 0;
+	const struct qwz_htc_ep *ep = &sc->htc.endpoint[wmi->eid];
+	return sc->hw_params.credit_flow && ep->tx_credit_flow_enabled &&
+	    ep->tx_credits <= qwz_mon_credit_reserve(sc, ep);
 }
 
 /*
@@ -372,20 +376,11 @@ qwz_mon_no_credit(struct qwz_softc *sc)
 static int
 qwz_mon_tx_blocked(struct qwz_softc *sc)
 {
-	struct qwz_pdev_wmi *wmi = &sc->wmi.wmi[sc->pdevs[0].pdev_id];
-
-	if (QWZ_CRASHED(sc) || !sc->fw_initialized || __atomic_load_n(&qwz_pm_pending, __ATOMIC_ACQUIRE) != 0)
-		return 1;
-	if (sc->mon_coex_halt)	/* K5 (L1-C13) */
+	if (qwz_mon_fw_unavail(sc))
 		return 1;
 	if (sc->mon_native_owned && (sc->scan.state != ATH11K_SCAN_IDLE || sc->sc_ic.ic_wcl_scan_requested))
 		return 1;
-	if (qwz_mon_cred_reserved(sc))	/* K5 (L1-C9) */
-		return 1;
-	if ((unsigned int)wmi->eid >= (unsigned int)ATH11K_HTC_EP_COUNT || sc->htc.endpoint[wmi->eid].tx_credits == 0 ||
-	    (__atomic_load_n(&sc->sc_inject, __ATOMIC_ACQUIRE) & QWZ_INJ_WMI_STARVE) != 0)
-		return 1;
-	return 0;
+	return qwz_mon_no_credit(sc);
 }
 
 /*
@@ -2357,12 +2352,15 @@ qwz_mon_reap(void *arg)
 		    sc->mon_stats.reo_err, sc->mon_stats.wbm_err, sc->mon_stats.bufs,
 		    sc->mon_stats.badcookie, sc->mon_stats.nolink, sc->mon_stats.duplink,
 		    sc->mon_stats.linkret_fail, moncap_dropped, sc->mon_stats.wmi_mgmt_rx_events, sc->mon_stats.ring_mgmt_frames);
-		if (sc->mon_coex)	/* K5 (L1-C15): totals since the cell started of what the claim tests did, plus the credit reserve, the credits left and the filter mode */
+		if (sc->mon_coex) {
+			const unsigned int eid = sc->wmi.wmi[sc->pdevs[0].pdev_id].eid;
+			const struct qwz_htc_ep *ep = eid < ATH11K_HTC_EP_COUNT ? &sc->htc.endpoint[eid] : NULL;
 			printf("qwz: mon: coex: counters st_mgmt %u cell_mgmt %u st_data %u cell_data %u drop %u; resv %d credits_left %d filter %d ring %d otherfreq %u\n",
 			    sc->mon_stats.coex_st_mgmt, sc->mon_stats.coex_cell_mgmt, sc->mon_stats.coex_st_data, sc->mon_stats.coex_cell_data,
-			    sc->mon_stats.coex_drop, qwz_moncoexcred, (unsigned int)sc->wmi.wmi[sc->pdevs[0].pdev_id].eid < (unsigned int)ATH11K_HTC_EP_COUNT ?
-			    (int)sc->htc.endpoint[sc->wmi.wmi[sc->pdevs[0].pdev_id].eid].tx_credits : -1, qwz_moncoexfilter,
+			    sc->mon_stats.coex_drop, ep ? qwz_mon_credit_reserve(sc, ep) : -1,
+			    ep ? (int)ep->tx_credits : -1, qwz_moncoexfilter,
 			    sc->mon_coex_swap_ring, sc->mon_stats.coex_awdl_otherfreq);	/* F2d: the swapped ring (-1 none) and the other-frequency count */
+		}
 		if (sc->mon_coex && sc->mon_stats.coex_scan_mgmt)
 			printf("qwz: mon: native scan: beacons/probe responses handed %u rssi %d..%d dBm\n",
 			    sc->mon_stats.coex_scan_mgmt, sc->mon_stats.coex_scan_rssi_min, sc->mon_stats.coex_scan_rssi_max);
@@ -3483,10 +3481,13 @@ qwz_mon_capture_rx_desc(struct qwz_softc *sc, struct mbuf *m, uint16_t flags)
 
 	if (!(le32toh(attention->info2) & RX_ATTENTION_INFO2_MSDU_DONE) ||
 	    (le32toh(attention->info1) & (RX_ATTENTION_INFO1_FCS_ERR |
-	    RX_ATTENTION_INFO1_DECRYPT_ERR | RX_ATTENTION_INFO1_UNDECRYPT_FRAME_ERR)))
+	    RX_ATTENTION_INFO1_DECRYPT_ERR | RX_ATTENTION_INFO1_UNDECRYPT_FRAME_ERR |
+	    RX_ATTENTION_INFO1_OVERFLOW_ERR | RX_ATTENTION_INFO1_MSDU_LEN_ERR |
+	    RX_ATTENTION_INFO1_MPDU_LEN_ERR | RX_ATTENTION_INFO1_TKIP_MIC_ERR)))
 		return 0;
 	mpdu = &d->u.wcn6855.mpdu_start;
 	if (sc->mon_coex && ((le32toh(mpdu->info1) & valid) != valid ||
+	    (le16toh(mpdu->frame_ctrl) & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_DATA ||
 	    !qwz_mon_claims_data(sc, mpdu->addr1, mpdu->addr2, mpdu->addr3)))
 		return 0;
 
@@ -3526,7 +3527,18 @@ qwz_mon_capture_rx_desc(struct qwz_softc *sc, struct mbuf *m, uint16_t flags)
 
 	qwz_mon_rx_hook(sc, frame, len, flags);
 	moncap_put(frame, len, flags, decap, (uint8_t)sc->mon_chan, 0, 0);
+	if (sc->mon_coex)
+		sc->mon_stats.coex_cell_data++;
 	return 1;
+}
+
+/* ath11k may report the missing queue on the REO exception ring or WBM.
+ * In both cases the caller still owns the buffer and its ring bookkeeping. */
+void
+qwz_mon_capture_reo_error(struct qwz_softc *sc, struct mbuf *m)
+{
+	if (sc->mon_coex && (qwz_mon_flags & QWZ_MON_F_REO))
+		qwz_mon_capture_rx_desc(sc, m, QWZ_MONCAP_F_REO);
 }
 
 int

@@ -31,9 +31,9 @@ prefix = r'''
 #define nitems(a) (sizeof(a)/sizeof((a)[0]))
 #define isset(a,n) ((a)[(n)/8] & (1U<<((n)%8)))
 constexpr unsigned IEEE80211_CHAN_PASSIVE=0x200,IEEE80211_CHAN_DFS=0x80000,IEEE80211_CHAN_NOADHOC=0x200000;
-constexpr int IEEE80211_S_RUN=4,ATH12K_SCAN_IDLE=0,RW_WRITE=1,RW_NOSLEEP=0x40;
+constexpr int IEEE80211_S_RUN=4,ATH11K_SCAN_IDLE=0,RW_WRITE=1,RW_NOSLEEP=0x40;
 constexpr unsigned IEEE80211_F_BGSCAN=1U<<12;
-constexpr unsigned QWZ_MON_F_OFFSETS=1,QWZ_MON_F_RXMON=2,QWZ_MON_F_KEEP_FILTER=8,QWZ_MON_F_REO=256,QWZ_MON_F_AP=1024;
+constexpr unsigned QWZ_MON_F_KEEP_FILTER=8,QWZ_MON_F_REO=256,QWZ_MON_F_AP=1024;
 struct task {int adds=0;};
 struct rwlock {int held=0;};
 struct ieee80211_channel {uint32_t ic_freq=0,ic_flags=0;};
@@ -121,7 +121,8 @@ int main() {
     sc.ioctl_rwl.held=0;
     qwz_mon_native_auto_start(&sc);
     assert(starts==1 && chosen==149 && sc.mon_native_owned && sc.mon_active);
-    assert(qwz_mon_flags==1291 && qwz_moncoex && qwz_moncoexmcc);
+    assert(qwz_mon_flags == (QWZ_MON_F_KEEP_FILTER | QWZ_MON_F_REO | QWZ_MON_F_AP) &&
+           qwz_moncoex && qwz_moncoexmcc);
     assert(qwz_moncoexquota==0 && qwz_moncoexfilter==0);
     assert(qwz_moncoexdwell==100 && qwz_moncoexrest==100 && qwz_moncoexdwellflags==7);
     qwz_mon_native_auto_tick(); assert(starts==1 && sc.mon_coex_task.adds==1);

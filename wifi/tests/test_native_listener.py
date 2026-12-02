@@ -36,8 +36,9 @@ def function(source, name):
 events = re.search(r"enum wmi_scan_event_type\s*\{.*?\};", REG, re.S)
 assert events, "scan event constants"
 dispatch = block(QWZ, "if ((sc->mon_dwell_scan_id != 0 && scan_ev.scan_id")
-frequency = QWZ[QWZ.index("\tcmd->chanfreq = 0;", QWZ.index("\nqwz_wmi_mgmt_send(")):]
-frequency = frequency[:frequency.index("\tcmd->paddr_lo")]
+mgmt_send = function(QWZ, "qwz_wmi_mgmt_send")
+frequency = "\n".join(re.search(pattern, mgmt_send, re.M).group() for pattern in (
+    r"^\s*const bool cell = .*;$", r"^\s*cmd->chanfreq = .*;$"))
 
 prefix = r'''
 #include <cassert>
@@ -52,7 +53,7 @@ prefix = r'''
 #define IEEE80211_ADDR_COPY(a,b) memcpy((a),(b),6)
 #define QWZ_MON_DWELL_REQ_ID 2
 #define QWZ_CRASHED(sc) ((sc)->crashed)
-constexpr int ATH12K_SCAN_IDLE=0, WMI_SCAN_PRIORITY_HIGH=3;
+constexpr int ATH11K_SCAN_IDLE=0, WMI_SCAN_PRIORITY_HIGH=3;
 constexpr int M_DEVBUF=0, M_ZERO=1, M_NOWAIT=2;
 struct ieee80211_channel { uint32_t ic_freq; };
 struct ieee80211_node { ieee80211_channel *ni_chan; };
@@ -78,7 +79,7 @@ constexpr int WLAN_SCAN_CANCEL_SINGLE=1;
 struct scan_cancel_param {uint32_t requester,scan_id,req_type,vdev_id,pdev_id;};
 struct wmi_scan_event { uint32_t scan_id, scan_req_id, vdev_id, event_type, channel_freq, reason; };
 struct scan_req_params {
-    uint32_t vdev_id, scan_id, scan_req_id, scan_priority, scan_f_passive,
+    uint32_t pdev_id, vdev_id, scan_id, scan_req_id, scan_priority, scan_f_passive,
         scan_f_promisc_mode, scan_f_offchan_mgmt_tx, scan_f_offchan_data_tx,
         dwell_time_passive, dwell_time_active, burst_duration, max_scan_time,
         notify_scan_events, num_chan;

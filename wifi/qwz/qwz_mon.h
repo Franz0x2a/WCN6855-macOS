@@ -251,6 +251,7 @@ void	qwz_mon_capture_mgmt_mbuf(struct qwz_softc *, struct mbuf *, int rssi, uint
 void	qwz_mon_capture_reo_mbuf(struct qwz_softc *, struct mbuf *);
 struct qwz_rx_msdu;
 int	qwz_mon_capture_wbm_msdu(struct qwz_softc *, struct qwz_rx_msdu *);	/* K6 (K6-1): 1 = copied into the capture, the caller still frees the mbuf */
+void	qwz_mon_capture_reo_error(struct qwz_softc *, struct mbuf *);
 void	qwz_mon_capture_rxdma_mbuf(struct qwz_softc *, struct mbuf *, uint32_t);
 /* K1 W2b: evidence hooks, no effect on any decision. what: 0 a WMI credit consumed (htc send), 1 a credit report arrived, 2 a consumed credit was given back unused. */
 void	qwz_mon_lat_credit(struct qwz_softc *, int eid, int credits, int what);

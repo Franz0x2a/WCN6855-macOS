@@ -10042,11 +10042,17 @@ qwz_dp_link_desc_bank_alloc(struct qwz_softc *sc,
 		if (i == (n_link_desc_bank - 1) && last_bank_sz)
 			desc_sz = last_bank_sz;
 
-		desc_bank[i].mem = qwz_dmamem_alloc(sc->sc_dmat, desc_sz,
-		    PAGE_SIZE);
-		if (!desc_bank[i].mem) {
-			ret = ENOMEM;
-			goto err;
+		if (desc_bank[i].mem != NULL && desc_bank[i].size == desc_sz) {
+			memset(QWZ_DMA_KVA(desc_bank[i].mem), 0, desc_sz);
+		} else {
+			if (desc_bank[i].mem != NULL)
+				qwz_dmamem_free(sc->sc_dmat, desc_bank[i].mem);
+			desc_bank[i].mem = qwz_dmamem_alloc(sc->sc_dmat, desc_sz,
+			    PAGE_SIZE);
+			if (!desc_bank[i].mem) {
+				ret = ENOMEM;
+				goto err;
+			}
 		}
 
 		desc_bank[i].vaddr = (caddr_t *)(QWZ_DMA_KVA(desc_bank[i].mem));
@@ -11021,7 +11027,13 @@ qwz_dp_link_desc_cleanup(struct qwz_softc *sc,
     struct dp_link_desc_bank *desc_bank, uint32_t ring_type,
     struct dp_srng *ring)
 {
+#ifndef __APPLE__
 	qwz_dp_link_desc_bank_free(sc, desc_bank);
+#else
+	/* Keep the 2 MB contiguous <4GB link_desc_banks across stop/re-init to avoid ENOMEM from RAM fragmentation. */
+	if (desc_bank != sc->dp.link_desc_banks)
+		qwz_dp_link_desc_bank_free(sc, desc_bank);
+#endif
 
 	if (ring_type != HAL_RXDMA_MONITOR_DESC) {
 		qwz_dp_srng_cleanup(sc, ring);
@@ -14755,20 +14767,20 @@ qwz_htc_prepare_tx_mbuf(struct qwz_htc_ep *ep, struct mbuf *m)
 int
 qwz_htc_send(struct qwz_htc *htc, enum ath11k_htc_ep_id eid, struct mbuf *m)
 {
-	struct qwz_htc_ep *ep = &htc->endpoint[eid];
 	struct qwz_softc *sc = htc->sc;
-	struct qwz_ce_pipe *pipe = &sc->ce.ce_pipe[ep->ul_pipe_id];
 	void *ctx;
 	struct qwz_tx_data *tx_data;
 	int credits = 0;
 	int ret;
-	int credit_flow_enabled = (sc->hw_params.credit_flow &&
-	    ep->tx_credit_flow_enabled);
 
-	if (eid >= ATH11K_HTC_EP_COUNT) {
+	if ((unsigned int)eid >= ATH11K_HTC_EP_COUNT) {
 		printf("%s: Invalid endpoint id: %d\n", __func__, eid);
 		return ENOENT;
 	}
+
+	struct qwz_htc_ep *ep = &htc->endpoint[eid];
+	struct qwz_ce_pipe *pipe = &sc->ce.ce_pipe[ep->ul_pipe_id];
+	int credit_flow_enabled = sc->hw_params.credit_flow && ep->tx_credit_flow_enabled;
 
 	if (credit_flow_enabled) {
 		credits = howmany(M_PKTLEN(m), htc->target_credit_size);
@@ -14804,8 +14816,6 @@ qwz_htc_send(struct qwz_htc *htc, enum ath11k_htc_ep_id eid, struct mbuf *m)
 	if (ret) {
 		printf("%s: can't map mbuf (error %d)\n",
 		    sc->sc_dev.dv_xname, ret);
-		if (ret != ENOBUFS)
-			m_freem(m);
 		goto err_credits;
 	}
 
@@ -14828,6 +14838,8 @@ qwz_htc_send(struct qwz_htc *htc, enum ath11k_htc_ep_id eid, struct mbuf *m)
 	if (ret)
 		goto err_unmap;
 
+	/* Completion owns the command mbuf after a successful CE submission. */
+	tx_data->m = m;
 	if (credit_flow_enabled)
 		qwz_mon_lat_credit(sc, eid, credits, 0);
 	return 0;
@@ -14927,8 +14939,7 @@ qwz_htc_connect_service(struct qwz_htc *htc,
 
 	status = qwz_htc_send(htc, ATH11K_HTC_EP_0, m);
 	if (status) {
-		if (status != ENOBUFS)
-			m_freem(m);
+		m_freem(m);
 		return status;
 	}
 
@@ -16891,7 +16902,7 @@ qwz_dp_rx_h_msdu_start_rx_bw(struct qwz_softc *sc, struct hal_rx_desc *desc)
 
 void
 qwz_dp_process_rx_err_buf(struct qwz_softc *sc, uint32_t *ring_desc,
-    int buf_id, int drop)
+    int buf_id, int drop, bool peerless_data)
 {
 	struct qwz_pdev_dp *dp = &sc->pdev_dp;
 	struct dp_rxdma_ring *rx_ring = &dp->rx_refill_buf_ring;
@@ -16911,6 +16922,8 @@ qwz_dp_process_rx_err_buf(struct qwz_softc *sc, uint32_t *ring_desc,
 	setbit(rx_ring->freemap, buf_id);
 
 	if (drop) {
+		if (peerless_data)
+			qwz_mon_capture_reo_error(sc, m);
 		m_freem(m);
 		return;
 	}
@@ -16958,7 +16971,6 @@ qwz_dp_process_rx_err(struct qwz_softc *sc, int purge)
 	uint64_t paddr;
 	uint32_t *desc;
 	int is_frag;
-	uint8_t drop = purge ? 1 : 0;
 
 	tot_n_bufs_reaped = 0;
 
@@ -17002,12 +17014,17 @@ qwz_dp_process_rx_err(struct qwz_softc *sc, int purge)
 
 		is_frag = !!(reo_desc->rx_mpdu_info.info0 &
 		    RX_MPDU_DESC_INFO0_FRAG_FLAG);
+		const bool drop = purge || !is_frag || num_msdus > 1;
+		const bool peerless_data = !purge && !is_frag && num_msdus == 1 &&
+		    FIELD_GET(HAL_REO_DEST_RING_INFO0_PUSH_REASON, reo_desc->info0) ==
+		    HAL_REO_DEST_RING_PUSH_REASON_ERR_DETECTED &&
+		    FIELD_GET(HAL_REO_DEST_RING_INFO0_ERROR_CODE, reo_desc->info0) ==
+		    HAL_REO_DEST_RING_ERROR_CODE_DESC_ADDR_ZERO;
 
 		/* Process only rx fragments with one msdu per link desc below,
 		 * and drop msdu's indicated due to error reasons.
 		 */
 		if (!is_frag || num_msdus > 1) {
-			drop = 1;
 			/* Return the link desc back to wbm idle list */
 			qwz_dp_rx_link_desc_return(sc, desc,
 			   HAL_WBM_REL_BM_ACT_PUT_IN_IDLE);
@@ -17020,7 +17037,7 @@ qwz_dp_process_rx_err(struct qwz_softc *sc, int purge)
 			mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID,
 			    msdu_cookies[i]);
 
-			qwz_dp_process_rx_err_buf(sc, desc, buf_id, drop);
+			qwz_dp_process_rx_err_buf(sc, desc, buf_id, drop, peerless_data);
 			n_bufs_reaped[mac_id]++;
 			tot_n_bufs_reaped++;
 		}
@@ -17031,6 +17048,8 @@ qwz_dp_process_rx_err(struct qwz_softc *sc, int purge)
 	spin_unlock_bh(&srng->lock);
 #endif
 	if (!purge) {
+		if (sc->mon_active)
+			sc->mon_stats.reo_err += tot_n_bufs_reaped;
 		for (i = 0; i < sc->num_radios; i++) {
 			if (!n_bufs_reaped[i])
 				continue;
@@ -17284,6 +17303,8 @@ qwz_dp_rx_process_wbm_err(struct qwz_softc *sc, int purge)
 		goto done;
 	}
 
+	if (sc->mon_active)
+		sc->mon_stats.wbm_err += total_num_buffs_reaped;
 	for (i = 0; i < sc->num_radios; i++) {
 		if (!num_buffs_reaped[i])
 			continue;
@@ -20787,9 +20808,7 @@ qwz_wmi_mgmt_send(struct qwz_softc *sc, struct qwz_vif *arvif, uint8_t pdev_id,
 			    "WMI_MGMT_TX_SEND_CMDID cmd\n",
 			    sc->sc_dev.dv_xname);
 		}
-		/* HTC consumes the command on DMA-map errors. */
-		if (!cell || (ret != ENOMEM && ret != EFBIG))
-			m_freem(m);
+		m_freem(m);
 		return ret;
 	}
 
@@ -23429,6 +23448,17 @@ qwz_ce_init_pipes(struct qwz_softc *sc)
 				return ret;
 			}
 
+			/* Commands outstanding when the old firmware stopped will
+			 * never complete on the newly initialized ring. */
+			for (unsigned int slot = 0; slot < pipe->src_ring->nentries; slot++) {
+				struct qwz_tx_data *tx_data = (struct qwz_tx_data *)
+				    pipe->src_ring->per_transfer_context[slot];
+				if (tx_data->m != NULL) {
+					bus_dmamap_unload(sc->sc_dmat, tx_data->map);
+					m_freem(tx_data->m);
+					tx_data->m = NULL;
+				}
+			}
 			pipe->src_ring->write_index = 0;
 			pipe->src_ring->sw_index = 0;
 		}
