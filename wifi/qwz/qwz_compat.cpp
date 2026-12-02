@@ -1286,31 +1286,92 @@ qwz_mclgetl(mbuf_t m, int how, size_t len)
 	return m;
 }
 
-/* Only the append case (skip == packet length) is used: making room for a MIC. */
+/*
+ * OpenBSD m_makespace(m0, skip, hlen, &off):
+ * Make hlen bytes of contiguous space at byte offset skip in mbuf chain m0.
+ * Returns the mbuf containing the gap and sets *off to the offset within it.
+ * For skip == 0, returns the (possibly new) head of the chain with *off = 0.
+ */
 mbuf_t
 m_makespace(mbuf_t m0, int skip, int hlen, int *off)
 {
 	mbuf_t m, last = m0, n;
+	int pktlen;
 
-	if (skip != (int)mbuf_pkthdr_len(m0)) {
-		QWZLOG("m_makespace: insertion at %d not supported", skip);
+	if (m0 == NULL || skip < 0 || hlen < 0)
 		return NULL;
+
+	/* Prepend at start of packet (used by RX 802.3 -> 802.11 undecap). */
+	if (skip == 0) {
+		if (mbuf_prepend(&m0, (size_t)hlen, MBUF_DONTWAIT) != 0)
+			return NULL;
+		*off = 0;
+		return m0;
 	}
-	for (m = m0; m != NULL; m = mbuf_next(m))
-		last = m;
-	if (mbuf_trailingspace(last) >= (size_t)hlen) {
-		*off = (int)mbuf_len(last);
-		mbuf_setlen(last, mbuf_len(last) + hlen);
-		n = last;
-	} else {
+
+	pktlen = (int)mbuf_pkthdr_len(m0);
+
+	/* Append at end of packet (used for MIC / trailer). */
+	if (skip == pktlen) {
+		for (m = m0; m != NULL; m = mbuf_next(m))
+			last = m;
+		if (mbuf_trailingspace(last) >= (size_t)hlen) {
+			*off = (int)mbuf_len(last);
+			mbuf_setlen(last, mbuf_len(last) + hlen);
+			n = last;
+		} else {
+			if (mbuf_get(MBUF_DONTWAIT, MBUF_TYPE_DATA, &n) != 0)
+				return NULL;
+			mbuf_setlen(n, hlen);
+			mbuf_setnext(last, n);
+			*off = 0;
+		}
+		mbuf_pkthdr_setlen(m0, pktlen + hlen);
+		return n;
+	}
+
+	/* Insert in the middle of packet (used for CCMP header in MFP mgmt TX). */
+	if (skip < pktlen) {
+		int remain = skip;
+		for (m = m0; m != NULL && remain > (int)mbuf_len(m); m = mbuf_next(m))
+			remain -= (int)mbuf_len(m);
+		if (m == NULL)
+			return NULL;
+
+		size_t tail = mbuf_len(m) - (size_t)remain;
+		if (mbuf_trailingspace(m) >= (size_t)hlen) {
+			uint8_t *d = (uint8_t *)mbuf_data(m);
+			if (tail > 0)
+				memmove(d + remain + hlen, d + remain, tail);
+			mbuf_setlen(m, mbuf_len(m) + hlen);
+			mbuf_pkthdr_setlen(m0, pktlen + hlen);
+			*off = remain;
+			return m;
+		}
+
+		/* Not enough trailing space in m: split into a new mbuf n. */
 		if (mbuf_get(MBUF_DONTWAIT, MBUF_TYPE_DATA, &n) != 0)
 			return NULL;
-		mbuf_setlen(n, hlen);
-		mbuf_setnext(last, n);
+		if ((size_t)hlen + tail > mbuf_maxlen(n)) {
+			mbuf_freem(n);
+			if (mbuf_getcluster(MBUF_DONTWAIT, MBUF_TYPE_DATA,
+			    (size_t)hlen + tail, &n) != 0)
+				return NULL;
+		}
+		if (tail > 0)
+			memcpy((uint8_t *)mbuf_data(n) + hlen,
+			    (uint8_t *)mbuf_data(m) + remain, tail);
+		mbuf_setlen(n, (size_t)hlen + tail);
+		mbuf_setlen(m, (size_t)remain);
+		mbuf_setnext(n, mbuf_next(m));
+		mbuf_setnext(m, n);
+		mbuf_pkthdr_setlen(m0, pktlen + hlen);
 		*off = 0;
+		return n;
 	}
-	mbuf_pkthdr_setlen(m0, mbuf_pkthdr_len(m0) + hlen);
-	return n;
+
+	QWZLOG("m_makespace: invalid skip %d > pktlen %d", skip, pktlen);
+	return NULL;
 }
 
 int

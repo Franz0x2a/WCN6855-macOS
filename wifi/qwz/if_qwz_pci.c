@@ -1098,9 +1098,14 @@ unsupported_wcn6855_soc:
 	memcpy(ifp->if_xname, sc->sc_dev.dv_xname, IFNAMSIZ);
 	if_attach(ifp);
 	ieee80211_ifattach(ifp, pa->pa_controller);
-	ieee80211_media_init(ifp);
-
+	/*
+	 * macOS: install both node hooks before ieee80211_media_init allocates
+	 * ic_bss, so every node (ic_bss included) is a full struct qwz_node and
+	 * is freed by the allocator that created it.
+	 */
 	ic->ic_node_alloc = qwz_node_alloc;
+	ic->ic_node_free = qwz_node_free;
+	ieee80211_media_init(ifp);
 
 	/* Override 802.11 state transition machine. */
 	sc->sc_newstate = ic->ic_newstate;
@@ -1563,11 +1568,13 @@ qwz_pcic_ext_irq_enable(struct qwz_softc *sc)
 void
 qwz_pcic_ce_irq_enable(struct qwz_softc *sc, uint16_t ce_id)
 {
-	/* In case of one MSI vector, we handle irq enable/disable in a
-	 * uniform way since we only have one irq
+	/*
+	 * macOS: keep the software mask in single-vector mode too. Upstream
+	 * returned early here, so msi_ce_irqmask stayed 0 and qwz_ce_intr()
+	 * dropped every copy-engine interrupt as unexpected (the HTC connect
+	 * then timed out). The mask is bookkeeping only; nothing is masked
+	 * in hardware either way.
 	 */
-	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
-		return;
 
 	/* OpenBSD PCI stack does not yet implement MSI interrupt masking. */
 	sc->msi_ce_irqmask |= (1U << ce_id);
@@ -1576,12 +1583,6 @@ qwz_pcic_ce_irq_enable(struct qwz_softc *sc, uint16_t ce_id)
 void
 qwz_pcic_ce_irq_disable(struct qwz_softc *sc, uint16_t ce_id)
 {
-	/* In case of one MSI vector, we handle irq enable/disable in a
-	 * uniform way since we only have one irq
-	 */
-	if (!test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, sc->sc_flags))
-		return;
-
 	/* OpenBSD PCI stack does not yet implement MSI interrupt masking. */
 	sc->msi_ce_irqmask &= ~(1U << ce_id);
 }

@@ -160,10 +160,17 @@ qwz_node_alloc(struct ieee80211com *ic)
 {
 	struct qwz_node *nq;
 
-	nq = malloc(sizeof(struct qwz_node), M_DEVBUF, M_NOWAIT | M_ZERO);
+	nq = (struct qwz_node *)malloc(sizeof(struct qwz_node), M_DEVBUF, M_NOWAIT | M_ZERO);
 	if (nq != NULL)
 		nq->peer_id = HAL_INVALID_PEERID;
 	return (struct ieee80211_node *)nq;
+}
+
+void
+qwz_node_free(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+	ieee80211_node_cleanup(ic, ni);
+	free(ni, M_DEVBUF, sizeof(struct qwz_node));
 }
 
 void
@@ -176,7 +183,7 @@ qwz_node_clear_peer_id(struct qwz_softc *sc, struct ath11k_peer *peer)
 
 	s = splnet();
 
-	if (nq->peer_id == peer->peer_id)
+	if (nq != NULL && nq->peer_id == peer->peer_id)
 		nq->peer_id = HAL_INVALID_PEERID;
 
 	RB_FOREACH(ni, ieee80211_tree, &ic->ic_tree) {
@@ -1225,15 +1232,24 @@ next_scan:
 		return;
 
 	case IEEE80211_S_AUTH:
+		qwz_log("qwz: state %s -> AUTH\n", ieee80211_state_name[ostate]);
 		err = qwz_auth(sc);
+		if (err)
+			qwz_log("qwz: qwz_auth failed: %d\n", err);
 		break;
 
 	case IEEE80211_S_ASSOC:
+		qwz_log("qwz: state %s -> ASSOC\n", ieee80211_state_name[ostate]);
 		err = qwz_assoc(sc);
+		if (err)
+			qwz_log("qwz: qwz_assoc failed: %d\n", err);
 		break;
 
 	case IEEE80211_S_RUN:
+		qwz_log("qwz: state %s -> RUN\n", ieee80211_state_name[ostate]);
 		err = qwz_run(sc);
+		if (err)
+			qwz_log("qwz: qwz_run failed: %d\n", err);
 		break;
 	}
 out:
@@ -9941,7 +9957,8 @@ qwz_hal_setup_link_idle_list(struct qwz_softc *sc,
 	int i;
 	uint32_t reg_scatter_buf_sz = HAL_WBM_IDLE_SCATTER_BUF_SIZE / 64;
 
-	link_addr = (uint8_t *)sbuf[0].vaddr + HAL_WBM_IDLE_SCATTER_BUF_SIZE;
+	link_addr = (struct ath11k_buffer_addr *)((uint8_t *)sbuf[0].vaddr +
+	    HAL_WBM_IDLE_SCATTER_BUF_SIZE);
 
 	for (i = 1; i < nsbufs; i++) {
 		link_addr->info0 = sbuf[i].paddr & HAL_ADDR_LSB_REG_MASK;
@@ -9951,8 +9968,8 @@ qwz_hal_setup_link_idle_list(struct qwz_softc *sc,
 		    FIELD_PREP(HAL_WBM_SCATTERED_DESC_MSB_BASE_ADDR_MATCH_TAG,
 		    BASE_ADDR_MATCH_TAG_VAL);
 
-		link_addr = (uint8_t *)sbuf[i].vaddr +
-		    HAL_WBM_IDLE_SCATTER_BUF_SIZE;
+		link_addr = (struct ath11k_buffer_addr *)((uint8_t *)sbuf[i].vaddr +
+		    HAL_WBM_IDLE_SCATTER_BUF_SIZE);
 	}
 
 	sc->ops.write32(sc,
@@ -16229,7 +16246,8 @@ qwz_dp_tx_process_htt_tx_complete(struct qwz_softc *sc, void *desc,
 	struct qwz_dp_htt_wbm_tx_status ts = {0};
 	enum hal_wbm_htt_tx_comp_status wbm_status;
 
-	status_desc = ((uint8_t *)desc) + HTT_TX_WBM_COMP_STATUS_OFFSET;
+	status_desc = (struct htt_tx_wbm_completion *)(((uint8_t *)desc) +
+	    HTT_TX_WBM_COMP_STATUS_OFFSET);
 
 	wbm_status = (enum hal_wbm_htt_tx_comp_status)(FIELD_GET(HTT_TX_WBM_COMP_INFO0_STATUS,
 	    status_desc->info0));
@@ -17285,7 +17303,7 @@ qwz_dp_rx_h_undecap_nwifi(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
 		if (m == NULL)
 			return ENOMEM;
 
-		memcpy(mtod((uint8_t *)(m, void *)) + off, wh, hdr_len);
+		memcpy(mtod(m, uint8_t *) + off, wh, hdr_len);
 
 		/*
 		 * Original 802.11 header has a different DA and in
@@ -17339,7 +17357,7 @@ qwz_dp_rx_h_undecap_nwifi(struct qwz_softc *sc, struct qwz_rx_msdu *msdu,
 		if (m == NULL)
 			return ENOMEM;
 
-		memcpy(mtod((uint8_t *)(m, void *)) + off, decap_hdr, hdr_len);
+		memcpy(mtod(m, uint8_t *) + off, decap_hdr, hdr_len);
 		qwh = mtod(m, struct ieee80211_qosframe *);
 		*(u_int16_t *)qwh->i_qos = htole16(qos_ctl);
 	
@@ -17424,7 +17442,7 @@ qwz_dp_rx_h_mpdu_start_enctype(struct qwz_softc *sc, struct hal_rx_desc *desc)
 	if (!sc->hw_params.hw_ops->rx_desc_encrypt_valid(desc))
 		return HAL_ENCRYPT_TYPE_OPEN;
 
-	return sc->hw_params.hw_ops->rx_desc_get_encrypt_type(desc);
+	return (enum hal_encrypt_type)sc->hw_params.hw_ops->rx_desc_get_encrypt_type(desc);
 }
 
 static inline uint8_t
@@ -17969,6 +17987,9 @@ qwz_dp_rx_alloc_mon_status_buf(struct qwz_softc *sc,
 	const size_t size = DP_RX_BUFFER_SIZE;
 	int ret, idx;
 
+	if (rx_ring == NULL || rx_ring->rx_data == NULL || rx_ring->bufs_max == 0)
+		return NULL;
+
 	m = m_gethdr(M_DONTWAIT, MT_DATA);
 	if (m == NULL)
 		return NULL;
@@ -18034,6 +18055,8 @@ qwz_dp_rx_reap_mon_status_ring(struct qwz_softc *sc, int mac_id,
 	srng_id = sc->hw_params.hw_ops->mac_id_to_srng_id(&sc->hw_params,
 	    mac_id);
 	rx_ring = &dp->rx_mon_status_refill_ring[srng_id];
+	if (rx_ring->rx_data == NULL || rx_ring->bufs_max == 0)
+		return 0;
 
 	srng = &sc->hal.srng_list[rx_ring->refill_buf_ring.ring_id];
 #ifdef notyet
@@ -18275,7 +18298,7 @@ qwz_dp_process_rxdma_err(struct qwz_softc *sc, int mac_id, int purge)
 	uint64_t paddr;
 	uint32_t desc_bank;
 	void *link_desc_va;
-	int num_msdus;
+	uint32_t num_msdus;
 	int i, idx, srng_id;
 
 	srng_id = sc->hw_params.hw_ops->mac_id_to_srng_id(&sc->hw_params,
@@ -18321,7 +18344,7 @@ qwz_dp_process_rxdma_err(struct qwz_softc *sc, int mac_id, int purge)
 			num_buf_freed++;
 		}
 
-		qwz_dp_rx_link_desc_return(sc, desc,
+		qwz_dp_rx_link_desc_return(sc, (uint32_t *)desc,
 		    HAL_WBM_REL_BM_ACT_PUT_IN_IDLE);
 	}
 
@@ -18668,6 +18691,12 @@ qwz_dp_service_srng(struct qwz_softc *sc, int grp_id)
 			ret = 1;
 	}
 
+#if 0
+	/*
+	 * macOS single-MSI: rx_mon_status_refill_ring setup is #if 0'd out in
+	 * OpenBSD qwx(4), so rx_data is NULL; polling it on every shared MSI
+	 * interrupt crashes in qwz_dp_rx_alloc_mon_status_buf().
+	 */
 	for (i = 0; i < sc->num_radios; i++) {
 		for (j = 0; j < sc->hw_params.num_rxmda_per_pdev; j++) {
 			int id = i * sc->hw_params.num_rxmda_per_pdev + j;
@@ -18680,6 +18709,7 @@ qwz_dp_service_srng(struct qwz_softc *sc, int grp_id)
 				ret = 1;
 		}
 	}
+#endif
 
 	if (sc->hw_params.ring_mask->reo_status[grp_id] &&
 	    qwz_dp_process_reo_status(sc, 0))
@@ -20022,6 +20052,12 @@ qwz_wmi_send_peer_assoc_cmd(struct qwz_softc *sc, uint8_t pdev_id,
 		ptr = (uint8_t *)ptr + (sizeof(*he_mcs));
 	}
 
+	qwz_log("qwz: peer_assoc: vdev %u new %u aid %u flags 0x%x phymode %u nss %u legacy %u ht %u htcaps 0x%x\n",
+	    cmd->vdev_id, cmd->peer_new_assoc, cmd->peer_associd,
+	    cmd->peer_flags, cmd->peer_phymode, cmd->peer_nss,
+	    cmd->num_peer_legacy_rates, cmd->num_peer_ht_rates,
+	    cmd->peer_ht_caps);
+
 	ret = qwz_wmi_cmd_send(wmi, m, WMI_PEER_ASSOC_CMDID);
 	if (ret) {
 		if (ret != ESHUTDOWN) {
@@ -20166,7 +20202,8 @@ qwz_init_cmd_send(struct qwz_pdev_wmi *wmi, struct wmi_init_cmd_param *param)
 	    FIELD_PREP(WMI_TLV_LEN, sizeof(*cfg) - TLV_HDR_SIZE);
 
 	ptr = (uint8_t *)ptr + (sizeof(*cfg));
-	host_mem_chunks = ((uint8_t *)ptr) + TLV_HDR_SIZE;
+	host_mem_chunks = (struct wlan_host_mem_chunk *)(((uint8_t *)ptr) +
+	    TLV_HDR_SIZE);
 	len = sizeof(struct wlan_host_mem_chunk);
 
 	for (idx = 0; idx < param->num_mem_chunks; ++idx) {
@@ -20781,7 +20818,7 @@ qwz_wmi_vdev_start(struct qwz_softc *sc, struct wmi_vdev_start_req_arg *arg,
 	if (test_bit(ATH11K_FLAG_HW_CRYPTO_DISABLED, sc->sc_flags))
 		cmd->flags |= WMI_VDEV_START_HW_ENCRYPTION_DISABLED;
 
-	ptr = mtod((uint8_t *)(m, void *)) + sizeof(struct ath11k_htc_hdr) +
+	ptr = mtod(m, uint8_t *) + sizeof(struct ath11k_htc_hdr) +
 	    sizeof(struct wmi_cmd_hdr) + sizeof(*cmd);
 	chan = (struct wmi_channel *)(ptr);
 
@@ -21698,8 +21735,8 @@ qwz_hal_srng_shadow_config(struct qwz_softc *sc)
 			continue;
 
 		for (ring_num = 0; ring_num < cfg->max_rings; ring_num++) {
-			qwz_hal_srng_update_shadow_config(sc, ring_type,
-			    ring_num);
+			qwz_hal_srng_update_shadow_config(sc,
+			    (enum hal_ring_type)ring_type, ring_num);
 		}
 	}
 }
@@ -23273,7 +23310,8 @@ qwz_ce_recv_process_cb(struct qwz_ce_pipe *pipe)
 	struct mbuf *m;
 	struct mbuf_list ml = MBUF_LIST_INITIALIZER();
 	void *transfer_context;
-	unsigned int nbytes, max_nbytes;
+	int nbytes;
+	unsigned int max_nbytes;
 	int ret = 0, err;
 
 	while (qwz_ce_completed_recv_next(pipe, &transfer_context,
@@ -25599,8 +25637,8 @@ qwz_dp_tx_encap_nwifi(struct mbuf *m)
 	/* Trim QoS info. */
 	qwh = (struct ieee80211_qosframe *)wh;
 	qos_ctl = &qwh->i_qos[0];
-	memmove(mtod((uint8_t *)(m, void *)) + 2, mtod(m, void *),
-	    (void *)qos_ctl - mtod(m, void *));
+	memmove(mtod(m, uint8_t *) + 2, mtod(m, void *),
+	    (uint8_t *)qos_ctl - mtod(m, uint8_t *));
 	m_adj(m, 2);
 
 	wh = mtod(m, struct ieee80211_frame *);
@@ -26815,11 +26853,13 @@ qwz_peer_assoc_h_basic(struct qwz_softc *sc, struct qwz_vif *arvif,
 
 	IEEE80211_ADDR_COPY(arg->peer_mac, ni->ni_macaddr);
 	arg->vdev_id = arvif->vdev_id;
-	arg->peer_associd = ni->ni_associd;
+	arg->peer_associd = IEEE80211_AID(ni->ni_associd);
 	arg->auth_flag = 1;
 	arg->peer_listen_intval = 1;
 	arg->peer_nss = 1;
 	arg->peer_caps = ni->ni_capinfo;
+	arg->is_wme_set = 1;
+	arg->qos_flag = 1;
 }
 
 void
@@ -26871,17 +26911,7 @@ qwz_peer_assoc_h_phymode(struct qwz_softc *sc, struct ieee80211_node *ni,
 	enum wmi_phy_mode phymode;
 	uint8_t sco;
 
-	switch (ic->ic_curmode) {
-	case IEEE80211_MODE_11A:
-		phymode = MODE_11A;
-		break;
-	case IEEE80211_MODE_11B:
-		phymode = MODE_11B;
-		break;
-	case IEEE80211_MODE_11G:
-		phymode = MODE_11G;
-		break;
-	case IEEE80211_MODE_11N:
+	if (ni->ni_flags & IEEE80211_NODE_HT) {
 		sco = IEEE80211_HTOP0_SCO_SCN;
 		if (IEEE80211_CHAN_40MHZ_ALLOWED(ni->ni_chan) &&
 		    ieee80211_node_supports_ht_chan40(ni))
@@ -26893,10 +26923,35 @@ qwz_peer_assoc_h_phymode(struct qwz_softc *sc, struct ieee80211_node *ni,
 		else
 			phymode = IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) ?
 			    MODE_11NA_HT20 : MODE_11NG_HT20;
-		break;
-	default:
-		phymode = MODE_UNKNOWN;
-		break;
+	} else {
+		switch (ic->ic_curmode) {
+		case IEEE80211_MODE_11A:
+			phymode = MODE_11A;
+			break;
+		case IEEE80211_MODE_11B:
+			phymode = MODE_11B;
+			break;
+		case IEEE80211_MODE_11G:
+			phymode = MODE_11G;
+			break;
+		case IEEE80211_MODE_11N:
+			sco = IEEE80211_HTOP0_SCO_SCN;
+			if (IEEE80211_CHAN_40MHZ_ALLOWED(ni->ni_chan) &&
+			    ieee80211_node_supports_ht_chan40(ni))
+				sco = ni->ni_htop0 & IEEE80211_HTOP0_SCO_MASK;
+			if (sco == IEEE80211_HTOP0_SCO_SCA ||
+			    sco == IEEE80211_HTOP0_SCO_SCB)
+				phymode = IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) ?
+				    MODE_11NA_HT40 : MODE_11NG_HT40;
+			else
+				phymode = IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) ?
+				    MODE_11NA_HT20 : MODE_11NG_HT20;
+			break;
+		default:
+			phymode = IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) ?
+			    MODE_11A : MODE_11G;
+			break;
+		}
 	}
 
 	DNPRINTF(QWZ_D_MAC, "%s: peer %s phymode %s\n", __func__,
@@ -27346,7 +27401,7 @@ qwz_assoc(struct qwz_softc *sc)
 	WARN_ON(arvif->is_up);
 #endif
 
-	arvif->aid = ni->ni_associd;
+	arvif->aid = IEEE80211_AID(ni->ni_associd);
 	IEEE80211_ADDR_COPY(arvif->bssid, ni->ni_bssid);
 	sc->bss_peer_id = nq->peer_id;
 
@@ -27405,6 +27460,9 @@ qwz_run(struct qwz_softc *sc)
 	else
 		nq->chwidth = WMI_PEER_CHWIDTH_20MHZ;
 
+	arvif->aid = IEEE80211_AID(ni->ni_associd);
+	IEEE80211_ADDR_COPY(arvif->bssid, ni->ni_bssid);
+
 	ret = qwz_wmi_vdev_up(sc, arvif->vdev_id, pdev_id, arvif->aid,
 	    arvif->bssid, NULL, 0, 0);
 	if (ret) {
@@ -27428,6 +27486,8 @@ qwz_run(struct qwz_softc *sc)
 		   sc->sc_dev.dv_xname, ret);
 		return ret;
 	}
+
+	qwz_log("qwz: qwz_run ok: vdev %d aid %u\n", arvif->vdev_id, arvif->aid);
 
 	return 0;
 }
