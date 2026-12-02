@@ -9832,8 +9832,21 @@ qwz_dp_srng_setup(struct qwz_softc *sc, struct dp_srng *ring,
 	}
 #endif
 	if (!cached) {
+#ifdef __APPLE__
+		if (ring->mem != NULL && QWZ_DMA_LEN(ring->mem) == ring->size) {
+			memset(QWZ_DMA_KVA(ring->mem), 0, ring->size);
+		} else {
+			if (ring->mem != NULL) {
+				qwz_dmamem_free(sc->sc_dmat, ring->mem);
+				ring->mem = NULL;
+			}
+			ring->mem = qwz_dmamem_alloc(sc->sc_dmat, ring->size,
+			    PAGE_SIZE);
+		}
+#else
 		ring->mem = qwz_dmamem_alloc(sc->sc_dmat, ring->size,
 		    PAGE_SIZE);
+#endif
 		if (ring->mem == NULL) {
 			printf("%s: could not allocate DP SRNG DMA memory\n",
 			    sc->sc_dev.dv_xname);
@@ -10168,8 +10181,10 @@ qwz_dp_scatter_idle_link_desc_cleanup(struct qwz_softc *sc)
 		if (slist[i].mem == NULL)
 			continue;
 
+#ifndef __APPLE__
 		qwz_dmamem_free(sc->sc_dmat, slist[i].mem);
 		slist[i].mem = NULL;
+#endif
 		slist[i].vaddr = NULL;
 		slist[i].paddr = 0L;
 	}
@@ -10200,8 +10215,23 @@ qwz_dp_scatter_idle_link_desc_setup(struct qwz_softc *sc, int size,
 		return EINVAL;
 
 	for (i = 0; i < num_scatter_buf; i++) {
+#ifdef __APPLE__
+		if (slist[i].mem != NULL &&
+		    QWZ_DMA_LEN(slist[i].mem) == HAL_WBM_IDLE_SCATTER_BUF_SIZE_MAX) {
+			memset(QWZ_DMA_KVA(slist[i].mem), 0,
+			    HAL_WBM_IDLE_SCATTER_BUF_SIZE_MAX);
+		} else {
+			if (slist[i].mem != NULL) {
+				qwz_dmamem_free(sc->sc_dmat, slist[i].mem);
+				slist[i].mem = NULL;
+			}
+			slist[i].mem = qwz_dmamem_alloc(sc->sc_dmat,
+			    HAL_WBM_IDLE_SCATTER_BUF_SIZE_MAX, PAGE_SIZE);
+		}
+#else
 		slist[i].mem = qwz_dmamem_alloc(sc->sc_dmat,
 		    HAL_WBM_IDLE_SCATTER_BUF_SIZE_MAX, PAGE_SIZE);
+#endif
 		if (slist[i].mem == NULL) {
 			ret = ENOMEM;
 			goto err;
@@ -10391,6 +10421,7 @@ qwz_dp_srng_cleanup(struct qwz_softc *sc, struct dp_srng *ring)
 	if (ring->mem == NULL)
 		return;
 
+#ifndef __APPLE__
 #if 0
 	if (ring->cached)
 		kfree(ring->vaddr_unaligned);
@@ -10399,6 +10430,7 @@ qwz_dp_srng_cleanup(struct qwz_softc *sc, struct dp_srng *ring)
 		qwz_dmamem_free(sc->sc_dmat, ring->mem);
 
 	ring->mem = NULL;
+#endif
 	ring->vaddr = NULL;
 	ring->paddr = 0;
 }
@@ -11226,12 +11258,14 @@ qwz_dp_free(struct qwz_softc *sc)
 		dp->tx_ring[i].tx_status = NULL;
 	}
 
+#ifndef __APPLE__
 	for (i = 0; i <= HAL_DESC_REO_NON_QOS_TID; i++) {
 		if (dp->rx_tid_mem[i]) {
 			qwz_dmamem_free(sc->sc_dmat, dp->rx_tid_mem[i]);
 			dp->rx_tid_mem[i] = NULL;
 		}
 	}
+#endif
 
 	/* Deinit any SOC level resource */
 }
@@ -26054,6 +26088,9 @@ qwz_peer_rx_tid_setup(struct qwz_softc *sc, struct ieee80211_node *ni,
 #endif
 			return ENOMEM;
 		}
+	} else {
+		memset(QWZ_DMA_KVA(dp->rx_tid_mem[tid]), 0,
+		    dp->rx_tid_mem[tid]->size);
 	}
 
 	rx_tid->mem = dp->rx_tid_mem[tid];
@@ -28706,12 +28743,79 @@ qwz_attach(struct qwz_softc *sc)
 	qwz_core_deinit(sc);
 }
 
+#ifdef __APPLE__
+static void
+qwz_dp_srng_release(struct qwz_softc *sc, struct dp_srng *ring)
+{
+	if (ring->mem != NULL) {
+		qwz_dmamem_free(sc->sc_dmat, ring->mem);
+		ring->mem = NULL;
+	}
+	ring->vaddr = NULL;
+	ring->paddr = 0;
+}
+
+static void
+qwz_dp_dma_release(struct qwz_softc *sc)
+{
+	struct qwz_dp *dp = &sc->dp;
+	struct qwz_pdev_dp *pdp = &sc->pdev_dp;
+	int i;
+
+	qwz_dp_link_desc_bank_free(sc, dp->link_desc_banks);
+	qwz_dp_srng_release(sc, &dp->wbm_idle_ring);
+	for (i = 0; i < DP_IDLE_SCATTER_BUFS_MAX; i++) {
+		if (dp->scatter_list[i].mem != NULL) {
+			qwz_dmamem_free(sc->sc_dmat, dp->scatter_list[i].mem);
+			dp->scatter_list[i].mem = NULL;
+			dp->scatter_list[i].vaddr = NULL;
+			dp->scatter_list[i].paddr = 0L;
+		}
+	}
+
+	qwz_dp_srng_release(sc, &dp->wbm_desc_rel_ring);
+	qwz_dp_srng_release(sc, &dp->tcl_cmd_ring);
+	qwz_dp_srng_release(sc, &dp->tcl_status_ring);
+	for (i = 0; i < DP_TCL_NUM_RING_MAX; i++) {
+		qwz_dp_srng_release(sc, &dp->tx_ring[i].tcl_data_ring);
+		qwz_dp_srng_release(sc, &dp->tx_ring[i].tcl_comp_ring);
+	}
+	qwz_dp_srng_release(sc, &dp->reo_reinject_ring);
+	qwz_dp_srng_release(sc, &dp->rx_rel_ring);
+	qwz_dp_srng_release(sc, &dp->reo_except_ring);
+	qwz_dp_srng_release(sc, &dp->reo_cmd_ring);
+	qwz_dp_srng_release(sc, &dp->reo_status_ring);
+	for (i = 0; i < DP_REO_DST_RING_MAX; i++)
+		qwz_dp_srng_release(sc, &dp->reo_dst_ring[i]);
+
+	qwz_dp_srng_release(sc, &pdp->rx_refill_buf_ring.refill_buf_ring);
+	for (i = 0; i < MAX_RXDMA_PER_PDEV; i++) {
+		qwz_dp_srng_release(sc, &pdp->rx_mac_buf_ring[i]);
+		qwz_dp_srng_release(sc, &pdp->rxdma_err_dst_ring[i]);
+		qwz_dp_srng_release(sc,
+		    &pdp->rx_mon_status_refill_ring[i].refill_buf_ring);
+	}
+	qwz_dp_srng_release(sc, &pdp->rxdma_mon_buf_ring.refill_buf_ring);
+
+	for (i = 0; i <= HAL_DESC_REO_NON_QOS_TID; i++) {
+		if (dp->rx_tid_mem[i] != NULL) {
+			qwz_dmamem_free(sc->sc_dmat, dp->rx_tid_mem[i]);
+			dp->rx_tid_mem[i] = NULL;
+		}
+	}
+}
+#endif
+
 void
 qwz_detach(struct qwz_softc *sc)
 {
 	qwz_free_peers(sc);
 
 	qwz_vif_purge(sc);
+
+#ifdef __APPLE__
+	qwz_dp_dma_release(sc);
+#endif
 
 	if (sc->fwmem) {
 		qwz_dmamem_free(sc->sc_dmat, sc->fwmem);

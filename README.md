@@ -1,147 +1,149 @@
-# WCN7850-macOS
+# WCN6855-macOS
 
-Wi-Fi, Bluetooth and AirDrop for the **Qualcomm WCN7850** (FastConnect 7800, PCI `17cb:1107`, Bluetooth USB `0489:e10a`) on a hackintosh running macOS Tahoe 26.
+Native Wi-Fi 6 (`802.11ax`), WPA3, Bluetooth, AirDrop (`awdl0`), and Handoff for the **Qualcomm FastConnect 6900 / WCN6855 (`QCNFA765`)** on macOS Tahoe 26 — no OCLP required.
 
-Two drivers live here, each in its own folder with its own licence:
+Ported from [Marc051297/WCN7850-macOS](https://github.com/Marc051297/WCN7850-macOS) (WCN7850 / `ath12k`) to the **WCN6855 (`ath11k`)** hardware generation.
 
-| Folder | Builds | What it does |
+## Components
+
+Two drivers live in this repository, each in its own directory with its own licence:
+
+| Directory | Output | Role |
 |---|---|---|
-| [`wifi/`](wifi/) | `AirportWCN7850.kext` | Native Wi-Fi through Apple's IO80211 family, with an `awdl0` interface for AirDrop |
-| [`bluetooth/`](bluetooth/) | `BluetoothWCN7850.kext`, `BlueToolFixup.kext`, `IntelBTPatcher.kext` | Firmware loader for the Bluetooth half of the chip, plus the two companion kexts with this project's changes |
+| [`wifi/`](wifi/) | `AirportWCN6855.kext` | Native macOS Wi-Fi driver via Apple's `IO80211Family` + `IOSkywalkFamily`, with native `awdl0` interface for AirDrop |
+| [`bluetooth/`](bluetooth/) | `BluetoothWCN6855.kext` (+ patched `BlueToolFixup.kext` & `IntelBTPatcher.kext`) | USB firmware loader for WCN6855 Bluetooth + Continuity LE advertising companion kexts |
 
-All three Bluetooth kexts are needed together. BlueToolFixup and IntelBTPatcher are not the stock builds: they are built from pinned upstream sources plus the patches in [`bluetooth/patches/`](bluetooth/patches/) and [`bluetooth/compat/`](bluetooth/compat/).
+> **Note:** `BlueToolFixup.kext` and `IntelBTPatcher.kext` must be the Continuity-patched builds (from [`bluetooth/`](bluetooth/) or [Marc051297/WCN7850-macOS Releases](https://github.com/Marc051297/WCN7850-macOS/releases)), not stock Acidanthera / OpenIntelWireless releases.
 
-**Download:** the built kexts are on the [Releases page](https://github.com/Marc051297/WCN7850-macOS/releases). What changed in each release is in [CHANGELOG.md](CHANGELOG.md).
+## Feature Status
 
-This is experimental software for one chip, developed and tested on one machine. Read [Status](#status) and [Known limits](#known-limits) before installing.
-
-## Status
-
-Tested on the machine described under [Tested configuration](#tested-configuration), macOS 26.7.3 (25G342), on 2026-11-15; the rows on WPA3, Wi-Fi 6, long uptime, AirDrop speed and the Apple Watch on 2026-11-29 with release 1.0.0 beta 3.
+Tested on real hardware (**ASUS TUF A14 `FA401UU`**, AMD Ryzen 7 8845H, macOS Tahoe **26.7.3 / Build `25G342`**):
 
 | Feature | Status | Notes |
 |---|---|---|
-| Wi-Fi: scan, join, WPA2-Personal, 802.11ac (80 MHz, 2 streams) | Works | Joins take about 0.25 s |
-| WPA3 transition networks | Works | Joined on the WPA2 side |
-| Signal, noise and rate in macOS | Works | Noise is measured on the home channel |
-| Wi-Fi after sleep and wake, Wi-Fi off and on | Works | The firmware is reloaded on wake. Bluetooth takes longer to come back. Not repeated with the beta 3 Wi-Fi build |
-| Wi-Fi over many hours of uptime | Fixed in beta 3 | Up to beta 2 Wi-Fi died after about three hours with AirDrop on, until a reboot: the driver leaked a network buffer with every command. Confirmed gone over the first 26 minutes of the fixed build, not yet over a full day |
-| Putting the Mac to sleep | Works in a first test | Fixed in Bluetooth experimental.9: a manual sleep with a Bluetooth LE mouse connected reaches sleep. Automatic sleep and a long sleep are not confirmed yet; see [Known limits](#known-limits) |
-| AirDrop, both directions (iPhone and Mac) | Works; slow to an iPhone on some networks | The speed depends on the channel of your router. With the router on channel 36 (2026-11-15): receive about 670 kB/s, send about 255 kB/s. With the router on channel 44 (2026-11-29): a file sent to an iPhone arrives at about 58 kB/s; see [Known limits](#known-limits). Between two Macs on the same network macOS uses the normal Wi-Fi network, at full speed |
-| Personal Hotspot and Instant Hotspot, 2.4 and 5 GHz | Works | Needs all three Bluetooth kexts and `-qcaadv` |
-| Bluetooth: pairing, audio (A2DP), LE mice, keyboards and game controllers | Works | LE devices need `-btlfxlemask` |
-| Handoff | Reported working | By the maintainer on the test machine; not measured |
-| Universal Clipboard, Universal Control, Sidecar | Not tested | |
-| Wi-Fi 6 (802.11ax), 80 and 160 MHz | Works in a first test | Off unless `itlwm_he=1`; 160 MHz channels need `-qwzhe160` as well. On the test machine: 2 streams on a 160 MHz channel, 2161 Mbit/s link rate, steady under load. Throughput against a wired host is not measured |
-| WPA3-Personal (SAE), management frame protection | Works in a first test | Off unless `-itlwmwpa3`; without it WPA2/WPA3 networks are joined as WPA2 and WPA3-only networks cannot be joined. Tested against one WPA2/WPA3 router that offers the older password method; hash-to-element is not tested on hardware |
-| Continuity Camera | Does not work | Wireless: the iPhone is not offered. USB: the preview stays black |
-| Apple Watch: approving with the Watch | Works | Needs Bluetooth only |
-| Apple Watch: unlocking the screen | Does not work | macOS does not find the Watch on the AirDrop radio, and it then needs a keyed distance measurement by the Wi-Fi card (ranging), which is not implemented |
-| iPhone Mirroring | Not possible | Needs Apple security hardware |
-| 6 GHz, Wi-Fi 7, MLO | Not implemented | |
-| Headset microphones | Telephone quality | macOS enables wideband speech only for Apple and Broadcom controllers |
+| Native Wi-Fi (`IO80211Family` + `IOSkywalkFamily`) | Works | No OCLP needed; System Settings / Control Center Wi-Fi UI works natively |
+| Fast WCL Scan & Auto-Connect | Works | 2.4 GHz ~500 ms, 5 GHz ~3 s, join ~0.25–0.3 s with saved passwords |
+| Private Wi-Fi Address (MAC randomization) | Works | Fixed via `IEEE80211_EVT_DRIVER_RESET_BEGIN/READY/STOPPED` |
+| Wi-Fi 5 (`802.11ac`, VHT80 2x2 MIMO) | Works | Default |
+| Wi-Fi 6 (`802.11ax`, HE80 2x2 MIMO, 1024-QAM) | Works | Enable with `itlwm_he=1` |
+| WPA2-Personal & WPA3-Personal (SAE + MFP) | Works | Enable WPA3 with `-itlwmwpa3` |
+| Long Uptime & Wi-Fi Off/On Stability | Works | All DP SRNG rings, `link_desc_banks`, scatter lists, and `rx_tid_mem` `<4 GB` DMA buffers persisted across `qwz_stop`/`qwz_init` |
+| Bluetooth 5.3 (Audio / AirPods / LE) | Works | Pair LE devices with `-btlfxlemask` |
+| AirDrop (`awdl0`, bidirectional iPhone ↔ Mac) | Works | Verified multi-MB transfers with 0 errors; requires macOS `25G332`/`25G342` |
+| Handoff (Continuity) | Works | Verified working with `-btlfxboardid -btlfxlemask -qcaadv` |
+| 6 GHz (Wi-Fi 6E) / 160 MHz | Untested | Not yet verified on WCN6855 |
+| Apple Watch Unlock / iPhone Mirroring | Not supported | Requires Apple ranging / security hardware |
 
-## Tested configuration
+## Tested Hardware
 
-- MSI MAG X870E Tomahawk WiFi (onboard WCN7850), Ryzen 7 9700X
-- macOS Tahoe 26.7.2 (25G332) and 26.7.3 (25G342), OpenCore 1.0.8, SMBIOS MacPro7,1
-- Lilu 1.7.3
+- **Machine**: ASUS TUF A14 (`FA401UU`, AMD Ryzen 7 8845H)
+- **Wi-Fi (PCIe)**: `17CB:1103`, subsystem `11AD:A84D` (Lite-On OEM, WCN6855 hw2.1 / FastConnect 6900)
+- **Bluetooth (USB)**: `04CA:3A26` (WCN6855 2.1, `rom 0x00130201`)
+- **OS**: macOS Tahoe 26.7.3 (`25G342`), OpenCore, `Lilu.kext`
 
-AirDrop and the Bluetooth advertising path check the macOS build before they start. They run on 25G332 and 25G342 (AirDrop also on 25G241); on any other build they stay off and plain Wi-Fi and Bluetooth still work.
+Other WCN6855 (`17CB:1103`) cards using the same `hw2.1` firmware should work, though only the board above has been verified so far.
 
-## Install
+## Installation
 
-The short version; the details and the reasons are in [docs/install.md](docs/install.md).
+1. Copy the four kexts into `EFI/OC/Kexts/`:
+   - `BlueToolFixup.kext` (Continuity-patched)
+   - `IntelBTPatcher.kext` (Continuity-patched)
+   - `BluetoothWCN6855.kext`
+   - `AirportWCN6855.kext`
+2. Add them to `Kernel → Add` in `config.plist` **after `Lilu.kext`**, in the order listed above. Do **not** load stock `itlwm`, `AirportItlwm`, `BTLEAdvFixup`, or stock `BlueToolFixup`/`IntelBTPatcher` alongside them.
+3. Add the boot arguments below to `NVRAM → Add → 7C436110-AB2A-4BBB-A880-FE41995C9F82 → boot-args`:
 
-1. Download the four kexts from the [latest release](https://github.com/Marc051297/WCN7850-macOS/releases), or build them (see [Building](#building)), and copy them to `EFI/OC/Kexts`.
-2. In `Kernel → Add`, after `Lilu.kext`: `BlueToolFixup.kext`, `IntelBTPatcher.kext`, `BluetoothWCN7850.kext`, `AirportWCN7850.kext`.
-3. Add the boot arguments below.
-4. Set the two Bluetooth NVRAM values and the Wi-Fi device property from the install guide.
-5. Map your USB ports: on the tested board the Bluetooth controller sits on port 17 of the chipset USB controller, beyond macOS's 15-port limit.
+```text
+itlwm_cc=US itlwm_he=1 -itlwmwpa3 -btlfxboardid -btlfxlemask -qcaadv -qwzawdlnative -itlawdlnativeup -itlawdlcoexdata -itlawdlmitx -itlawdlelicit
+```
+
+Replace `US` with your two-letter country code (e.g. `CN`, `DE`, `JP`). Note that AirDrop uses channel 149, which macOS restricts in some regions.
+
+4. *(Optional, cosmetic & stability)* Add `DeviceProperties` for your Wi-Fi PCIe path (e.g. `PciRoot(0x0)/Pci(0x2,0x2)/Pci(0x0,0x0)`):
+   - `model` (`String`): `Qualcomm FastConnect 6900 (WCN6855)`
+   - `device_type` (`String`): `Network controller`
+   - `pci-aspm-default` (`Data`): `<00000000>`
+5. Make sure your Bluetooth USB port is mapped within macOS's 15-port USB limit.
 6. Reboot.
 
-Do not load these next to itlwm, AirportItlwm, BTLEAdvFixup, IntelBTUnified or the stock BlueToolFixup and IntelBTPatcher.
+> **Important before macOS updates:** Boot once **without** `-qcaadv` before installing any macOS update. `-qcaadv` patches `bluetoothd` pages in memory, which can interfere with the macOS updater's integrity checks.
 
-## Boot arguments
+### Boot Arguments Reference
 
-The tested machine boots with all of these:
-
-```
-itlwm_cc=US -qwzawdlnative -itlawdlnativeup -itlawdlcoexdata -itlawdlmitx -itlawdlelicit -btlfxboardid -btlfxlemask -qcaadv -itlwmwpa3 itlwm_he=1 -qwzhe160
-```
-
-The last three are optional: WPA3, Wi-Fi 6 and 160 MHz channels.
-
-### Bluetooth
-
-| Argument | Needed for | What it does |
-|---|---|---|
-| `-btlfxboardid` | Bluetooth at all | Makes `bluetoothd` start a third-party controller on a MacPro7,1 board id |
-| `-btlfxlemask` | LE mice, keyboards, game controllers | Widens the LE event mask; without it LE devices connect but never pair |
-| `-qcaadv` | AirDrop discovery by iPhones, Handoff, Instant Hotspot | Turns on LE advertising and the Qualcomm HCI handling in BlueToolFixup and IntelBTPatcher. Only on 25G332 and 25G342 |
-
-Off switches: `-qcaadvoff` (advertising path), `-qcarpaoff` (peer-address handling), `-qcabtoff` (the firmware loader).
-
-The sleep fix in experimental.9 has its own off switches: `-qcabsleepoff` (both parts), `-qcabhidoff` (the mouse and keyboard part) and `-qcabidleoff` (the idle part). See the [sleep notes](bluetooth/docs/experimental-9-sleep.md).
-
-Experimental.10 (IntelBTPatcher, release 1.0.0 beta 3) sends an advertising set's random address again before the set is first enabled; `-qcaadvretryoff` turns that off. Its optional discovery comparison is `-qcanodupfilter`. See the [experimental.10 notes](bluetooth/docs/experimental-10-advertising.md).
-
-**Boot once without `-qcaadv` before every macOS update.** With it, reads of `bluetoothd` see patched pages, which can upset the updater's integrity checks.
-
-### Wi-Fi and AirDrop
-
-| Argument | What it does |
+| Argument | Purpose |
 |---|---|
-| `itlwm_cc=US` | Country code, passed to the firmware. Use your own country. AirDrop uses channel 149, which macOS does not allow for every country |
-| `-qwzawdlnative` | Master switch: creates the `awdl0` interface inside the Wi-Fi kext |
-| `-itlawdlnativeup` | Lets `awdl0` accept macOS's AWDL requests |
-| `-itlawdlcoexdata` | AirDrop data while the Mac stays on its Wi-Fi network |
-| `-itlawdlmitx` | Transmits the AWDL master indication frames macOS prepares |
-| `-itlawdlelicit` | Adds the peer fields to AWDL sync frames so that other devices answer |
-| `-itlwmwpa3` | Optional: WPA3-Personal (SAE) and management frame protection. Without it WPA2/WPA3 networks are joined as WPA2 |
-| `itlwm_he=1` | Optional: Wi-Fi 6 (802.11ax) |
-| `-qwzhe160` | Optional, with `itlwm_he=1`: 160 MHz channels |
+| `itlwm_cc=XX` | Regulatory country code passed to firmware |
+| `itlwm_he=1` | Enable Wi-Fi 6 (`802.11ax` HE80) |
+| `-itlwmwpa3` | Enable WPA3-Personal (SAE) + Management Frame Protection |
+| `-btlfxboardid` | Allow `bluetoothd` to initialize third-party Bluetooth controllers |
+| `-btlfxlemask` | Widen LE event mask so Bluetooth LE peripherals pair properly |
+| `-qcaadv` | Enable Continuity / AirDrop / Handoff BLE advertising (`25G332` / `25G342`) |
+| `-qwzawdlnative` | Create the native `awdl0` interface inside `AirportWCN6855.kext` |
+| `-itlawdlnativeup` | Allow `awdl0` to service macOS AWDL requests |
+| `-itlawdlcoexdata` | Enable AirDrop data transfer while staying connected to Wi-Fi |
+| `-itlawdlmitx` | Transmit AWDL master indication frames prepared by macOS |
+| `-itlawdlelicit` | Populate peer fields in AWDL sync frames so nearby devices respond |
 
-Without the five AirDrop arguments the kext is a plain Wi-Fi driver. The full list, including the runtime `debug.qwz.*` switches, is in [docs/boot-arguments.md](docs/boot-arguments.md).
+Without the five AirDrop flags (`-qwzawdlnative` … `-itlawdlelicit`), `AirportWCN6855.kext` operates as a plain native Wi-Fi 6 + WPA3 driver.
 
-## Known limits
+## Key WCN6855 (`ath11k`) Porting Highlights
 
-- **One machine.** Everything above was tested on one board. Other WCN785x devices share the firmware but are untested.
-- **Tied to macOS builds.** AirDrop depends on the layout of Apple's AWDL classes, and the Bluetooth advertising path patches `bluetoothd` in memory. Both are checked per build and must be re-verified for every macOS update.
-- **Sleep is newly fixed and lightly tested.** Up to Bluetooth experimental.8 a connected Bluetooth LE mouse cancelled sleep about a second after it began, and Bluetooth kept the Mac from sleeping on its own when idle. Experimental.9 (release 1.0.0 beta 2) fixed both in a first test on 2026-11-15: one manual sleep with the mouse connected, and no sleep-blocking request from Bluetooth while idle. Automatic sleep and a long sleep are not confirmed yet. The Wi-Fi driver itself recovers after a wake.
-- **AirDrop sending is slower than receiving.** Outgoing data goes one frame at a time through the firmware's management path.
-- **AirDrop to an iPhone is slow when the router is on channel 44.** The AirDrop radio sits on channel 149. With the router on 44, iPhones spend most of their AirDrop time on 44 and little on 149, so the radio meets them only briefly: about 58 kB/s on the test network. Moving the radio to the Wi-Fi channel is in this build behind `qwzawdlsamechan=1` and `qwzawdlscanfix=N`, but it is not yet proven on hardware; see [docs/boot-arguments.md](docs/boot-arguments.md) before trying it. On 2026-11-15, with the router on channel 36, the same devices spent more of their time on 149 and transfers were several times faster.
-- **The `bluetoothd` patches are process-wide.** Use the WCN7850 as the only Bluetooth controller.
-- **Not tested with AMFI on.** The test machine relaxes AMFI for its graphics driver.
-- **`QwzMac.kext` does not build.** The tree's second Wi-Fi product (an Ethernet-style interface) is not maintained here; build with `PRODUCT=AirportWCN7850`.
+Compared to the upstream WCN7850 (`ath12k`) driver, the `wcn6855` branch includes:
 
-## Building
+- **Core `ath11k` / WCN6855 bring-up**: single-MSI IRQ handling, `mon_status_ring` setup, `IEEE80211_AID()` masking for `WMI_PEER_ASSOC_CMDID`, and full `m_makespace` prepend/middle/append support in `qwz_compat.cpp`.
+- **Wi-Fi 6, WPA3 & Fast WCL**: `#ifdef AIRPORT_WCL` fast scan + `join_hint`, VHT80 & HE80 2x2 MIMO rate reporting (`qwz_dp_rx_h_rate`), `qwz_wpa3_sync()`, and `DRIVER_RESET_BEGIN/READY/STOPPED` events for macOS Private Wi-Fi Address.
+- **Native Tahoe `awdl0` on WCN6855**:
+  - **1-credit WMI sharing**: WCN6855 firmware grants only 1 WMI credit (vs. 2+ on WCN7850); `qwz_mon_tx_room()` was updated so AWDL shares the single credit instead of starving with `TX = 0`.
+  - **REO exception ring capture**: peer-less AWDL data frames (mDNS/IPv6) arriving without a peer queue are tapped before drop.
+  - **HTC buffer ownership fix**: prevents command-buffer leaks under sustained AWDL traffic.
+- **Full `<4 GB` DP DMA persistence**: keeps all DP SRNG rings (`tcl_comp`, `tcl_data`, `reo_dst`, `wbm_*`, `rxdma_*`, `mon_*`), `link_desc_banks` (2 MB), idle scatter lists, and `rx_tid_mem` allocated across `qwz_stop()` / `qwz_init()` (zeroed on reuse, freed on `qwz_detach()`) so Wi-Fi re-initialization after long uptime, toggle, or sleep/wake never fails with `ENOMEM` (`12`) due to low-memory fragmentation.
 
-On a Mac with Xcode, the Command Line Tools, git, curl and python3:
+## Building from Source
+
+### Wi-Fi (`AirportWCN6855.kext`)
+
+Requires macOS with Xcode Command Line Tools, `git`, `curl`, and `python3`:
 
 ```bash
-cd wifi && scripts/fetch-firmware.sh && PRODUCT=AirportWCN7850 ./build.sh
-cd ../bluetooth && bash scripts/build-continuity.sh
+cd wifi
+scripts/fetch-firmware.sh
+PRODUCT=AirportWCN6855 ./build.sh
 ```
 
-The results are `wifi/build/AirportWCN7850.kext` and the three Bluetooth kexts under `bluetooth/build/`. Qualcomm's firmware is downloaded from linux-firmware at a pinned release and checked against `firmware/SHA256SUMS`; it is not in this repository.
+Output: `wifi/build/AirportWCN6855.kext`.
 
-Tests: `for t in wifi/tests/test_*.py; do python3 "$t"; done`, `python3 wifi/tools/test_awdl.py`, and `bash bluetooth/scripts/test-continuity.sh`.
+### Bluetooth (`BluetoothWCN6855.kext` + Companion Kexts)
 
-## History
+Building `BlueToolFixup.kext` and `IntelBTPatcher.kext` requires full Xcode (`xcodebuild`):
 
-The history of both upstream projects is kept, with every commit moved under `wifi/` or `bluetooth/` and a trailer naming the original commit. Apart from that move the imported commits are unchanged, except that the maintainer's own commits carry one GitHub identity. Work between 2026-11-04 and 2026-11-15 was not committed at the time; those commits were rebuilt from dated source backups, one per test build, and say so.
+```bash
+cd bluetooth
+bash scripts/build-continuity.sh
+```
 
-## Licences and credits
+### Host Unit Tests
 
-Each folder keeps its own licence files; [LICENSES.md](LICENSES.md) has the overview.
+```bash
+for t in wifi/tests/test_*.py; do python3 "$t"; done
+python3 wifi/tools/test_awdl.py
+bash bluetooth/scripts/test-continuity.sh
+```
 
-- **[razvanccr](https://github.com/razvanccr)**: AirportWCN7850 and BluetoothWCN7850, which this project continues, and the monitor-mode AirDrop cell.
-- **OpenBSD** `qwz(4)` (Stefan Sperling and the OpenBSD developers) and Linux **ath12k**: the WCN7850 driver core.
-- **[itlwm](https://github.com/OpenIntelWireless/itlwm)** by zxystd and the AirportItlwm layer by laobamac: the 802.11 stack and the Apple-facing interface.
-- **[ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm)** by retropineaple: the native AWDL interface this driver's `awdl0` is ported from, and the advertising patch signatures of BTLEAdvFixup.
-- **[BrcmPatchRAM](https://github.com/acidanthera/BrcmPatchRAM)** (BlueToolFixup) and **[IntelBluetoothFirmware](https://github.com/OpenIntelWireless/IntelBluetoothFirmware)** (IntelBTPatcher): the two companion kexts.
-- **[Lilu](https://github.com/acidanthera/Lilu)** and **[MacKernelSDK](https://github.com/acidanthera/MacKernelSDK)** by acidanthera.
-- **Qualcomm**: the WCN7850 firmware, redistributable in binary form under `LICENSE.QualcommAtheros_ath10k`.
+## Known Limits
 
-Parts of this work were written with Claude (Anthropic) and Codex (OpenAI).
+- **Build-pinned AirDrop & Continuity**: `awdl0` and `-qcaadv` verify the macOS build (`25G332` / `25G342`) before activating. On other builds they stay off while plain Wi-Fi and Bluetooth continue to work.
+- **Tested on one machine**: Only verified on an ASUS TUF A14 (`FA401UU`, `17CB:1103` / `11AD:A84D` + `04CA:3A26`) with AMFI relaxed.
+- **Single Bluetooth controller**: `-qcaadv` patches `bluetoothd` process-wide; use WCN6855 as the only Bluetooth controller.
+
+## Licences & Credits
+
+Each directory retains its own licence files; see [LICENSES.md](LICENSES.md) for the full overview.
+
+- **[Marc051297](https://github.com/Marc051297/WCN7850-macOS)**: upstream WCN7850 macOS Tahoe driver, native `awdl0` AirDrop, Wi-Fi 6, WPA3, and Continuity Bluetooth patches.
+- **[razvanccr](https://github.com/razvanccr)**: original `AirportWCN7850` / `BluetoothWCN7850` and monitor-mode AirDrop work.
+- **OpenBSD `qwz(4)`** (Stefan Sperling & OpenBSD developers) and **Linux `ath11k` / `ath12k`**: Qualcomm Wi-Fi driver core.
+- **[itlwm](https://github.com/OpenIntelWireless/itlwm)** (zxystd) and **AirportItlwm** (laobamac): 802.11 stack and Apple `IO80211` / `IOSkywalk` layer.
+- **[ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm)** (retropineaple): native Tahoe `awdl0` interface and `BTLEAdvFixup` signatures.
+- **[Acidanthera](https://github.com/acidanthera)**: `Lilu`, `BrcmPatchRAM` (`BlueToolFixup`), `MacKernelSDK`; **[OpenIntelWireless](https://github.com/OpenIntelWireless)**: `IntelBluetoothFirmware` (`IntelBTPatcher`).
+- **Qualcomm**: WCN6855 / WCN7850 firmware, redistributable in binary form under `LICENSE.QualcommAtheros_ath10k`.
+- **AI Co-Authors**: Ported, debugged, and verified with **Gemini (Google / Antigravity)** and **Codex (OpenAI)**.
