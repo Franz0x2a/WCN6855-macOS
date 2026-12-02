@@ -526,6 +526,7 @@ qwz_stop(struct ifnet *ifp)
 	}
 
 	sc->sc_flags &= ~QWZ_FLAG_ROAMING;
+	ic->ic_flags &= ~(IEEE80211_F_BGSCAN | IEEE80211_F_ASCAN);
 
 	sc->scan.state = ATH11K_SCAN_IDLE;
 	sc->vdev_id_11d_scan = QWZ_11D_INVALID_VDEV_ID;
