@@ -1113,7 +1113,7 @@ UInt32 AirportItlwm::outputPacket(mbuf_t m, void *param)
 
 const OSString * AirportItlwm::newVendorString() const
 {
-    return OSString::withCString("Qualcomm");
+    return OSString::withCString("Apple");
 }
 
 const OSString * AirportItlwm::newModelString() const

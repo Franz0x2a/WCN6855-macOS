@@ -215,8 +215,29 @@ qwz_free_peers(struct qwz_softc *sc)
 	}
 }
 
+static int qwz_init_impl(struct ifnet *);
+
 int
 qwz_init(struct ifnet *ifp)
+{
+	struct qwz_softc *sc = (struct qwz_softc *)(ifp->if_softc);
+	struct ieee80211com *ic = &sc->sc_ic;
+	int rv;
+
+	if (ic->ic_event_handler)
+		ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_RESET_BEGIN, NULL);
+	rv = qwz_init_impl(ifp);
+	if (ic->ic_event_handler)
+		ic->ic_event_handler(ic, rv ? IEEE80211_EVT_DRIVER_STOPPED :
+		    IEEE80211_EVT_DRIVER_READY, NULL);
+	if (rv && ic->ic_event_handler)
+		ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_INIT_FAILED,
+		    (void *)(uintptr_t)rv);
+	return rv;
+}
+
+static int
+qwz_init_impl(struct ifnet *ifp)
 {
 	int error;
 	struct qwz_softc *sc = (struct qwz_softc *)(ifp->if_softc);
@@ -505,6 +526,16 @@ qwz_stop(struct ifnet *ifp)
 	qwz_core_deinit(sc);
 
 	qwz_vif_purge(sc);
+
+#ifdef AIRPORT_WCL
+	ic->ic_wcl_scan_requested = false;
+	ic->ic_wcl_scan_active = false;
+	ic->ic_wcl_scan_ssid_length = 0;
+	ic->ic_wcl_scan_ssid_count = 0;
+	ic->ic_wcl_scan_idle = false;
+	if (ic->ic_event_handler)
+		ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_STOPPED, NULL);
+#endif
 
 	splx(s);
 }
@@ -26379,13 +26410,13 @@ qwz_wmi_start_scan_init(struct qwz_softc *sc, struct scan_req_params *arg)
 		arg->scan_priority = WMI_SCAN_PRIORITY_MEDIUM;
 	else
 		arg->scan_priority = WMI_SCAN_PRIORITY_LOW;
-	arg->dwell_time_active = 35;
+	arg->dwell_time_active = 40;
 	arg->dwell_time_active_2g = 0;
 	arg->dwell_time_passive = 110;
 	arg->dwell_time_active_6g = 40;
 	arg->dwell_time_passive_6g = 30;
-	arg->min_rest_time = 25;
-	arg->max_rest_time = 100;
+	arg->min_rest_time = 30;
+	arg->max_rest_time = 200;
 	arg->repeat_probe_time = 0;
 	arg->probe_spacing_time = 0;
 	arg->idle_time = 0;
@@ -26831,6 +26862,12 @@ qwz_scan(struct qwz_softc *sc, int bgscan)
 	scan_timeout += ATH11K_MAC_SCAN_CMD_EVT_OVERHEAD;
 
 	ret = qwz_start_scan(sc, arg);
+#ifdef AIRPORT_WCL
+	if (ic->ic_wcl_join_requested)
+		qwz_log("qwz: join scan start -> %d (nch %u hint %d active %u passive %u rest %u/%u)\n",
+		    ret, arg->num_chan, join_hint, arg->dwell_time_active,
+		    arg->dwell_time_passive, arg->min_rest_time, arg->max_rest_time);
+#endif
 	if (ret) {
 		if (ret != ESHUTDOWN) {
 			printf("%s: failed to start hw scan: %d\n",
